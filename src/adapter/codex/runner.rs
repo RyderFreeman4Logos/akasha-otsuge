@@ -425,7 +425,7 @@ impl Handle<'_> {
                 let name = request.tool().to_owned();
                 let response = tokio::time::timeout(
                     self.spec.deadline().remaining(),
-                    self.context.execute(self.spec.lease(), request),
+                    self.spec.read_context(self.context, request),
                 )
                 .await;
                 self.spec.check()?;

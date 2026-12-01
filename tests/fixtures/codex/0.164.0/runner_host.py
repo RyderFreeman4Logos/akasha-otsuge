@@ -228,6 +228,25 @@ if scenario in ('research', 'code_policy') or scenario.startswith(('delegate_', 
     short = paged_read or scenario in ('editor_context_gap', 'conclusion_context_gap', 'conclusion_read_partial_retry')
     text = tool('context_read', {'handle':page['events'][0]['handle'],'start':0,'max_bytes':1 if short else 1024})
     assert text['kind'] == 'text'
+    if scenario in ('conclusion_last_reads', 'conclusion_extra_read'):
+        remaining = text['remaining_reads']
+        assert remaining == 125 and seen_sources
+        # Each search consumes a page read and checks up to four originals, even for a miss.
+        while remaining > 5:
+            reply = tool('context_search', {'query':'absent-budget-probe', 'limit':4})
+            assert reply['kind'] == 'page' and not reply['value']['events']
+            assert remaining - 5 <= reply['remaining_reads'] < remaining - 1
+            remaining = reply['remaining_reads']
+        while remaining > 1:
+            reply = tool('context_read', {'handle':page['events'][0]['handle'], 'start':0, 'max_bytes':1024})
+            assert reply['kind'] == 'text' and reply['remaining_reads'] == remaining - 1
+            remaining = reply['remaining_reads']
+        assert remaining == 1
+        if scenario == 'conclusion_extra_read':
+            last = tool('context_describe', {})
+            assert last['kind'] == 'description' and last['remaining_reads'] == 0
+            denied = tool('context_describe', {})
+            assert denied['kind'] == 'error' and denied['value']['code'] == 'BUDGET_EXHAUSTED'
     if scenario == 'conclusion_pagination':
         assert text['value']['text'] == 'Run the synthetic native hook fixture.'
     if short: assert text['value']['truncated'] is True

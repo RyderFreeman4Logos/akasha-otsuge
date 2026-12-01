@@ -379,7 +379,7 @@ impl Handle<'_> {
                 let request: ContextRequest =
                     serde_json::from_value(request).map_err(|_| ErrorCode::InvalidArgument)?;
                 let name = request.tool();
-                let response = self.context.execute(self.spec.lease(), request).await?;
+                let response = self.spec.read_context(self.context, request).await?;
                 self.spec.check()?;
                 (
                     serde_json::to_value(response).map_err(|_| ErrorCode::ProtocolInvalid)?,

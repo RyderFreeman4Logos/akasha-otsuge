@@ -198,6 +198,13 @@ impl RunLease {
     pub fn depth(&self) -> u32 {
         self.depth
     }
+    pub(crate) fn remaining_reads(&self) -> Result<u64> {
+        Ok(self
+            .budget
+            .limits()
+            .reads
+            .saturating_sub(self.budget.usage()?.reads))
+    }
     pub fn charge_read(&self, bytes: u64) -> Result<()> {
         let mut state = self
             .budget
