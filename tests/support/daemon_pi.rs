@@ -133,11 +133,14 @@ fn pi_registration_binding_and_backfill_survive_restart_with_current_grants() {
     daemon.start();
     assert_eq!(native(&daemon, register)["data"], registered["data"]);
     assert_eq!(native(&daemon, bind.clone())["data"], bound["data"]);
-    assert_eq!(native(&daemon, consult)["data"]["job_id"], consult_id);
+    assert_eq!(
+        native(&daemon, consult.clone())["data"]["job_id"],
+        consult_id
+    );
     let public = daemon.cli(&["consult", "show", consult_id]);
     assert_eq!(public["data"]["status"], "error", "{public}");
     assert_eq!(public["data"]["error"]["code"], "ADAPTER_UNSUPPORTED");
-    let extra = json!({"type":"message","id":"recovered","parentId":manifest["ids"]["tool"],"timestamp":"2026-10-29T00:00:00Z","message":{"role":"user","content":"Recovered after interruption","timestamp":1793232000000_i64}});
+    let extra = json!({"type":"message","id":"recovered","parentId":manifest["ids"]["tool"],"timestamp":"2026-10-29T00:00:00Z","message":{"role":"user","content":user["message"]["content"],"timestamp":1793232000000_i64}});
     std::fs::write(&transcript, format!("{original}{extra}\n")).unwrap();
     let mut wait = super::job_wait::JobWait::default();
     loop {
@@ -157,6 +160,53 @@ fn pi_registration_binding_and_backfill_survive_restart_with_current_grants() {
         daemon.cli(&["consult", "user-message", consult_id])["data"],
         original_turn
     );
+    // The same text appears twice. A native model bash tool result continues the
+    // second user turn. A user-issued bang command is a new input of its own.
+    let previous = json!({"type":"message","id":"previous-call","parentId":"recovered",
+        "message":{"role":"assistant","stopReason":"toolUse","content":[
+            {"type":"toolCall","id":"run","name":"bash","arguments":{"command":"pwd"}}]}});
+    let result = json!({"type":"message","id":"result","parentId":"previous-call",
+        "message":{"role":"toolResult","toolCallId":"run","toolName":"bash","content":"fixture output"}});
+    let bang = json!({"type":"message","id":"bang","parentId":"recovered",
+        "message":{"role":"bashExecution","command":"pwd","output":"fixture output"}});
+    let mut transcript_file = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&transcript)
+        .unwrap();
+    for event in [previous, result, bang] {
+        writeln!(transcript_file, "{event}").unwrap();
+    }
+    for (parent, id) in [("result", "second-consult"), ("bang", "after-bang")] {
+        let entry = json!({"type":"message","id":id,"parentId":parent,
+            "message":{"role":"assistant","stopReason":"toolUse","content":[
+                {"type":"toolCall","id":id,"name":"akasha_consult","arguments":{"hint":"review"}}]}});
+        writeln!(transcript_file, "{entry}").unwrap();
+        let mut invocation = consult.clone();
+        for key in ["leaf_id", "turn_id", "tool_call_id"] {
+            invocation["call"][key] = json!(id);
+        }
+        let admitted = native(&daemon, invocation);
+        let handle = admitted["data"]["job_id"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{admitted}"));
+        if parent == "result" {
+            let next = daemon.cli(&["consult", "user-message", handle])["data"].clone();
+            assert_eq!(next["text"], original_turn["text"]);
+            assert_ne!(next["sources"][0]["event_id"], span["event_id"]);
+            assert_eq!(next["sources"][0]["content_sha256"], span["content_sha256"]);
+        } else {
+            let output = daemon
+                .command()
+                .args(["consult", "user-message", handle])
+                .output()
+                .unwrap();
+            assert!(!output.status.success());
+            assert_eq!(
+                serde_json::from_slice::<Value>(&output.stderr).unwrap()["error"]["code"],
+                "BINDING_UNAVAILABLE"
+            );
+        }
+    }
     let cancelled = native(
         &daemon,
         json!({"op":"sync","registration":token,"until_entry":"never-arrives"}),

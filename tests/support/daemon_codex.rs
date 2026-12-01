@@ -1021,9 +1021,13 @@ fn consult_user_message_refuses_an_older_turn_and_a_compacted_original() {
                     .map(|line| serde_json::from_str(line).unwrap())
                     .collect();
                 if compacted {
-                    rows[8]["type"] = json!("compacted");
-                    rows[8]["payload"] =
-                        json!({"message":"Run the synthetic native hook fixture."});
+                    let captured = include_str!("../fixtures/codex/0.164.0/root.jsonl")
+                        .lines()
+                        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+                        .find(|row| row["type"] == "compacted")
+                        .unwrap();
+                    rows[8]["type"] = captured["type"].clone();
+                    rows[8]["payload"] = captured["payload"].clone();
                 } else {
                     rows[7]["payload"]["internal_chat_message_metadata_passthrough"]["turn_id"] =
                         json!("previous-turn");

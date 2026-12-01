@@ -78,7 +78,9 @@ no Runner start and works before a research receipt exists. It checks current
 access to the stored invocation, caller workspace, profile and source scope.
 
 Pi 1.4.0 follows the authenticated tool-call entry's parent chain to the
-nearest user message in the same turn. Codex 0.164.0 matches the native turn
+nearest user message in the same turn. A model tool result can link the call
+to its user message. A user-issued `!` shell action is a separate input and
+stops this lookup. Codex 0.164.0 matches the native turn
 ID and user-text metadata on the captured response item. The read supports a
 single plain-text message up to 4,096 UTF-8 bytes. It checks up to 64 events
 and 64 KiB of raw event data. A capture gap, compaction boundary, ambiguous
