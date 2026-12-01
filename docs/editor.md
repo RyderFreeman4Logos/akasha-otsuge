@@ -128,6 +128,11 @@ After sync succeeds, a later agent can search by topic with the project’s `sco
 A native Consult uses the scope of its own host binding.
 Use a fresh key for a new lookup. If the job is queued or running, repeat the `job show` command.
 
+In Codex with separate approvals for `search` and `job show`, a compound Bash block can return `DAEMON_UNAVAILABLE`.
+Use two standalone shell calls with your scope file and a fresh key.
+For example, first run `akasha-otsuge search 'spreadsheet' --scope /absolute/scope.json --idempotency-key lookup-42`.
+Then run `akasha-otsuge job show lookup-42` as its own call. Read the records in `result.output` when the job succeeds.
+
 ```bash
 set -euo pipefail
 akasha-otsuge search 'spreadsheet' --scope "$PWD/scope.json" \
