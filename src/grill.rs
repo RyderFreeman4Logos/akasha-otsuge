@@ -18,6 +18,15 @@ pub struct Plan {
     pub resume_from: Option<String>,
 }
 
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Choice {
+    pub job_id: String,
+    pub question_id: String,
+    pub role: String,
+    pub reason: String,
+}
+
 impl Plan {
     pub(crate) fn sources(
         &self,

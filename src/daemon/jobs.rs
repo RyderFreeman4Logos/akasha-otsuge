@@ -19,6 +19,8 @@ mod extraction;
 mod extraction_tests;
 #[path = "grill.rs"]
 mod grill;
+#[path = "grill_choice.rs"]
+mod grill_choice;
 #[cfg(test)]
 #[path = "grill_tests.rs"]
 mod grill_tests;

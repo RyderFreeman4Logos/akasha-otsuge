@@ -5,12 +5,21 @@ use akasha_otsuge::storage::Storage;
 use sha2::{Digest, Sha256};
 
 fn fixture(extra: &str) -> (Daemon, Value) {
+    fixture_with_source(extra, |daemon| {
+        seed_source(
+            daemon,
+            "grill-input",
+            "Only if offline, use keyword search.",
+        )
+    })
+}
+
+fn fixture_with_source(
+    extra: &str,
+    seed: impl FnOnce(&Daemon) -> akasha_otsuge::domain::SourceSpan,
+) -> (Daemon, Value) {
     let mut daemon = Daemon::new();
-    let source = seed_source(
-        &daemon,
-        "grill-input",
-        "Only if offline, use keyword search.",
-    );
+    let source = seed(&daemon);
     let home = daemon.root.join("native-home");
     std::fs::create_dir(&home).unwrap();
     let binary = daemon.root.join("codex");
@@ -99,6 +108,215 @@ fn auto_grill_isolates_initial_roles_and_preserves_disagreements_and_sources() {
         }
         store.close().await.unwrap();
     });
+}
+
+#[test]
+fn agent_can_choose_a_source_backed_decision_and_keep_the_discussion_unchanged() {
+    for (mode, tentative, authority) in [
+        ("automatic", false, "delegated_approved"),
+        ("automatic", true, "candidate"),
+        ("manual", false, "candidate"),
+        ("policy", false, "candidate"),
+    ] {
+        let config = format!("max_rounds=1\n[review]\nmode='{mode}'");
+        let (daemon, plan) = if tentative {
+            fixture(&config)
+        } else {
+            fixture_with_source(&config, super::review_tests::tool_original)
+        };
+        submit(&daemon, "discussion", &plan);
+        let job = finished(&daemon, "discussion");
+        let original = &job["result"]["candidates"][0];
+        let original_id = original["memory_id"].as_str().unwrap();
+        let exported = daemon.cli(&["memory", "export", original_id]);
+        assert_eq!(exported["data"]["record"]["draft"]["kind"], "hypothesis");
+        let args = [
+            "grill",
+            "choose",
+            "discussion",
+            "q1",
+            "expert",
+            "--reason",
+            "Try the reversible offline option.",
+            "--idempotency-key",
+            "select-q1",
+        ];
+        let selected = daemon.cli(&args)["data"].clone();
+        let memory_id = selected["memory_id"].as_str().unwrap();
+        assert_ne!(memory_id, original_id);
+        assert_eq!(selected["authority"], authority);
+        let chosen = daemon.cli(&["memory", "export", memory_id])["data"].clone();
+        let record = &chosen["record"];
+        assert_eq!(record["draft"]["kind"], "decision");
+        for field in [
+            "claim",
+            "scope",
+            "assumptions",
+            "conditions",
+            "source_spans",
+        ] {
+            assert_eq!(
+                record["draft"][field],
+                exported["data"]["record"]["draft"][field]
+            );
+        }
+        assert!(
+            record["draft"]["rationale"]
+                .as_str()
+                .unwrap()
+                .contains(args[6])
+        );
+        assert_eq!(record["approval"], Value::Null);
+        assert_eq!(record["provenance"]["actor"]["kind"], "agent");
+        assert_eq!(daemon.cli(&args)["data"], selected);
+        assert_eq!(
+            daemon.cli(&["memory", "export", original_id])["data"],
+            exported["data"]
+        );
+        assert_eq!(daemon.cli(&["job", "show", "discussion"])["data"], job);
+
+        let reject = |question, role, reason, key| {
+            let result = daemon
+                .command()
+                .args([
+                    "grill",
+                    "choose",
+                    "discussion",
+                    question,
+                    role,
+                    "--reason",
+                    reason,
+                    "--idempotency-key",
+                    key,
+                ])
+                .output()
+                .unwrap();
+            assert!(!result.status.success());
+            String::from_utf8(result.stderr).unwrap() + &String::from_utf8(result.stdout).unwrap()
+        };
+        assert!(
+            reject("q2", "expert", "Missing original.", "empty")
+                .contains("GRILL_DECISION_NOT_AVAILABLE")
+        );
+        assert!(
+            reject("q1", "reviewer", "Different choice.", "select-q1")
+                .contains("IDEMPOTENCY_CONFLICT")
+        );
+        assert!(
+            reject("q1", "reviewer", "Different choice.", "competing")
+                .contains("REVISION_CONFLICT")
+        );
+        daemon.cli(&["access", "revoke"]);
+        assert!(reject("q1", "expert", args[6], "select-q1").contains("READ_DENIED"));
+    }
+}
+
+#[test]
+fn principal_can_choose_the_other_role_and_correct_the_choice_across_resume() {
+    let (daemon, plan) = fixture_with_source(
+        "max_rounds=1\n[review]\nmode='automatic'",
+        super::review_tests::tool_original,
+    );
+    submit(&daemon, "discussion", &plan);
+    let job = finished(&daemon, "discussion");
+    let refs = job["result"]["candidates"].as_array().unwrap();
+    let expert = refs[0]["memory_id"].as_str().unwrap();
+    let reviewer = refs[2]["memory_id"].as_str().unwrap();
+    let patch = |id: &str, claim, key| {
+        let before = daemon.cli(&["memory", "export", id])["data"].clone();
+        let mut draft = before["record"]["draft"].clone();
+        draft["claim"] = json!(claim);
+        let path = daemon.root.join("correct.json");
+        let plan = json!({"scope":draft["scope"], "changes":[{"memory_id":id,
+            "expected_revision":before["revision"]["commit_seq"], "draft":draft}],
+            "reason":"Narrow the working claim to the recorded offline condition.",
+            "evidence":[draft["source_spans"][0]],"expires_at_ms":u64::MAX});
+        std::fs::write(&path, serde_json::to_vec(&plan).unwrap()).unwrap();
+        daemon.cli(&[
+            "memory",
+            "patch",
+            path.to_str().unwrap(),
+            "--idempotency-key",
+            key,
+        ]);
+    };
+    patch(
+        expert,
+        "Try keyword-only during offline tests.",
+        "edit-expert",
+    );
+    let choose = [
+        "grill",
+        "choose",
+        "discussion",
+        "q1",
+        "reviewer",
+        "--reason",
+        "Trial with an offline escape hatch.",
+        "--idempotency-key",
+        "chosen",
+    ];
+    let selected = daemon.cli(&choose)["data"].clone();
+    let id = selected["memory_id"].as_str().unwrap();
+    let before = daemon.cli(&["memory", "export", id])["data"].clone();
+    let original = daemon.cli(&["memory", "export", reviewer])["data"].clone();
+    assert_eq!(
+        before["record"]["draft"]["claim"],
+        original["record"]["draft"]["claim"]
+    );
+    assert_eq!(
+        before["record"]["draft"]["source_spans"],
+        original["record"]["draft"]["source_spans"]
+    );
+    patch(id, "Use hybrid only while online.", "correct-choice");
+    let corrected = daemon.cli(&["memory", "export", id])["data"].clone();
+    assert_eq!(corrected["record"]["provenance"]["origin"], "memory_edit");
+    assert_eq!(corrected["record"]["authority"], "delegated_approved");
+    assert_eq!(
+        corrected["record"]["previous_adoption"],
+        selected["revision"]
+    );
+    assert_eq!(daemon.cli(&choose)["data"], selected);
+    assert_eq!(
+        daemon.cli(&["memory", "export", reviewer])["data"],
+        original
+    );
+
+    daemon.cli(&[
+        "grill",
+        "resume",
+        "discussion",
+        "--idempotency-key",
+        "continued",
+    ]);
+    assert_eq!(finished(&daemon, "continued")["state"], "succeeded");
+    for (job, role, error) in [
+        ("discussion", "expert", "GRILL_CANDIDATE_ALREADY_REVIEWED"),
+        ("continued", "reviewer", "REVISION_CONFLICT"),
+    ] {
+        let rejected = daemon
+            .command()
+            .args([
+                "grill",
+                "choose",
+                job,
+                "q1",
+                role,
+                "--reason",
+                "Try again.",
+                "--idempotency-key",
+                "new-choice",
+            ])
+            .output()
+            .unwrap();
+        assert!(!rejected.status.success());
+        assert!(
+            (String::from_utf8(rejected.stderr).unwrap()
+                + &String::from_utf8(rejected.stdout).unwrap())
+                .contains(error)
+        );
+    }
+    assert_eq!(daemon.cli(&["memory", "export", id])["data"], corrected);
 }
 
 #[test]

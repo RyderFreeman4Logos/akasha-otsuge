@@ -437,7 +437,7 @@ fn operator_confirmation_rechecks_permissions_and_config_before_committing() {
     );
 }
 
-fn tool_original(daemon: &Daemon) -> SourceSpan {
+pub(super) fn tool_original(daemon: &Daemon) -> SourceSpan {
     runtime().block_on(async {
         let store = Storage::open(&storage_config(daemon)).await.unwrap();
         let domain = Domain::new(&store);

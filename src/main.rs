@@ -34,6 +34,7 @@ Commands:
   model run PLAN_JSON --idempotency-key ID
   extract run PLAN_JSON --idempotency-key ID
   grill run PLAN_JSON --idempotency-key ID
+  grill choose JOB_ID QUESTION_ID expert|reviewer --reason TEXT --idempotency-key ID
   grill resume JOB_ID --idempotency-key ID
   index sync --idempotency-key ID
   index rebuild --idempotency-key ID
@@ -425,6 +426,25 @@ async fn execute(args: Vec<std::ffi::OsString>) -> Result<u8> {
                 idempotency_key: (*id).into(),
             })
         }
+        [
+            "grill",
+            "choose",
+            job,
+            question,
+            role,
+            "--reason",
+            reason,
+            "--idempotency-key",
+            id,
+        ] => Some(Command::GrillChoose {
+            choice: akasha_otsuge::grill::Choice {
+                job_id: (*job).into(),
+                question_id: (*question).into(),
+                role: (*role).into(),
+                reason: (*reason).into(),
+            },
+            idempotency_key: (*id).into(),
+        }),
         ["grill", "resume", previous, "--idempotency-key", id] => Some(Command::GrillResume {
             job_id: (*previous).into(),
             idempotency_key: (*id).into(),

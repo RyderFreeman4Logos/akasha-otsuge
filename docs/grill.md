@@ -90,5 +90,40 @@ proposals; they never overwrite a previously reviewed or edited record.
 [Acceptance evidence][source-mvp018] includes real Pi and
 Pi/Codex samples, precise source identities and the retained failures.
 
+## Record an agent's working decision
+
+A principal agent can choose a recommendation after a successful discussion,
+even when the roles disagree or retain assumptions. Read the latest expert and
+reviewer outputs listed in `job show JOB_ID` with the `show` command above.
+Each report's `answers[].question` identifies its question. Choose a role that
+returned a `decision` for that question with at least one original citation.
+
+```sh
+akasha-otsuge grill choose JOB_ID QUESTION_ID expert --reason 'Try this reversible option first.' --idempotency-key choice-1
+```
+
+The response includes the new `memory_id`, revision and authority. Its draft
+keeps the selected recommendation, conditions, assumptions, strongest
+objection and discussion sources. The stored reason identifies the selecting
+agent's choice and the original proposal revision. The current review policy
+applies to this new action. Automatic mode permits delegated adoption under the
+usual domain restrictions. Manual and policy modes put this decision in review.
+
+The same key and input replay the original selection. A competing selection
+for the same scoped question and original inputs conflicts, including after
+`grill resume`. Subsequent corrections use `memory export` and `memory patch`
+on the returned ID with its current revision and the correction's original
+source. To make the revision available to a subsequent topic search, run
+`index sync --idempotency-key ID` and wait for `job show ID` to report success.
+[Search and index progress](retrieval.md)
+
+For a resolved discussion, automatic policy can already have adopted both role
+proposals for one question. `job show JOB_ID` lists their IDs and published
+revisions in `result.candidates`. Export them and match the question ID in
+`draft.rationale` and the role output in `draft.source_spans`. For a correction
+to that shared decision, use one atomic patch with all applicable active IDs
+and their current revisions. Check current adoption with `memory show` when a
+newer candidate is awaiting review. [Memory editing](editor.md)
+
 <!-- Source links for the Linux archive -->
 [source-mvp018]: <benchmarks/results/mvp018/README.md>
