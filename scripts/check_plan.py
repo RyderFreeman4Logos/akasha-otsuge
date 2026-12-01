@@ -69,14 +69,22 @@ def validate_index(root, data, remote=None):
     require(covered == {f"REQ-{i:02}" for i in range(1, 25)}, "incomplete substantive coverage")
     if remote is not None:
         by_number = {i["number"]: i for i in remote if "pull_request" not in i}
+        dependency_headings = {
+            "## Blocked by", "## Blocked by (completed)", "## Dependencies",
+            "## Dependencies — all completed", "## 已满足的依赖",
+        }
         for issue in issues:
             actual = by_number[issue["number"]]
             require(actual["html_url"] == issue["url"] and actual["title"] == issue["title"],
                     f"remote issue mismatch: {issue['plan_id']}")
             require(actual["milestone"]["number"] == data["milestone"], "wrong milestone")
-            require("## Blocked by" in actual["body"], "missing dependency section")
-            require(all(by_id[d]["url"] in actual["body"] for d in issue["dependencies"]),
-                    "missing remote dependency link")
+            sections = re.split(r"(?=^#{1,2} )", actual["body"], flags=re.MULTILINE)
+            section = next((part for part in sections
+                            if part.partition("\n")[0].strip() in dependency_headings), None)
+            require(section is not None, f"missing dependency section: {issue['plan_id']}")
+            urls = set(re.findall(r"https://github\.com/[\w.-]+/[\w.-]+/issues/\d+(?=[\s)>?#]|$)", section))
+            require(all(by_id[d]["url"] in urls for d in issue["dependencies"]),
+                    f"missing remote dependency link: {issue['plan_id']}")
 
 
 def main():
