@@ -155,6 +155,13 @@ if scenario in ('research', 'code_policy') or scenario.startswith(('delegate_', 
             'items':[item['memory']['revision']['key']['id'] for item in value.get('items', [])],
             'changed':value.get('changed'),'originals':len(value.get('originals', []))}))
         return response
+    if scenario == 'conclusion_found':
+        instructions = request['params']['baseInstructions']
+        for field in ('value.sources[]', 'value.source for code_read',
+                      'value.originals[].reference', 'value.proposal.sources[]',
+                      'content_sha256', 'output_sha256', 'memory_id and revision',
+                      'value.memories[]'):
+            assert field in instructions, field
     if scenario == 'conclusion_diag_empty_proposal_page':
         empty = tool('memory_search', {'query':'decision', 'proposals':True})
         assert empty['value'] == {'proposals':[], 'next':None}
