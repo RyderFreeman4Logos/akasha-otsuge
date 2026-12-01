@@ -61,7 +61,8 @@
         "lexical_watermark": 763364,
         "vector_watermark": 388704
       },
-      "jobs_match_first_cold_open": true
+      "jobs_match_first_cold_open": true,
+      "recovery_receipt_utc": "2026-12-01T06:38:56.248572+00:00"
     },
     "stop_acknowledgment": {
       "state": "draining"
@@ -80,7 +81,8 @@
         "error": "PROVIDER_INTERRUPTED",
         "retrieval_target_seq": 23152769
       }
-    }
+    },
+    "controller_terminal_utc": "2026-12-01T06:32:35.656+00:00"
   },
   "second_segment": {
     "job": "full-original-index-resume-nov27-r1-s0002",
