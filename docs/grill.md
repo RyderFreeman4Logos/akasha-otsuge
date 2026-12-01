@@ -113,7 +113,9 @@ The same key and input replay the original selection. A competing selection
 for the same scoped question and original inputs conflicts, including after
 `grill resume`. Subsequent corrections use `memory export` and `memory patch`
 on the returned ID with its current revision and the correction's original
-source.
+source. To make the revision available to a subsequent topic search, run
+`index sync --idempotency-key ID` and wait for `job show ID` to report success.
+[Search and index progress](retrieval.md)
 
 For a resolved discussion, automatic policy can already have adopted both role
 proposals for one question. `job show JOB_ID` lists their IDs and published
