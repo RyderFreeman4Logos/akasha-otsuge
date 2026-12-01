@@ -84,6 +84,7 @@ impl Service {
         &self,
         job: &Job,
         full: bool,
+        check_selected: bool,
     ) -> Result<ReadResult<RecallReceipt>> {
         if job.state != "succeeded" {
             return Err(Error("RESULT_UNAVAILABLE"));
@@ -98,7 +99,7 @@ impl Service {
         .as_str()
         .ok_or(Error("JOB_CORRUPT"))?;
         Ok(Domain::new(&self.storage)
-            .recall_receipt(&self.job_read_context(job)?, receipt)
+            .read_recall_receipt(&self.job_read_context(job)?, receipt, check_selected)
             .await?)
     }
 
@@ -126,27 +127,16 @@ impl Service {
                 )
             {
                 result["search_fallback"] = json!({
-                    "instructions":"From an authorized shell on the same daemon, search active memories with a scope file limited to the original task. Choose a fresh key and read the returned search job ID.",
+                    "instructions":"From an authorized shell on the same daemon, search the task scope with a fresh key. Read the returned job again while pending. On STALE_RECALL, run a fresh search. The check covers only the original selection.",
                     "search":"akasha-otsuge search QUERY --scope /absolute/scope.json --idempotency-key NEW_ID",
-                    "read_result":"akasha-otsuge job show SEARCH_JOB_ID"
+                    "read_result":"akasha-otsuge job show SEARCH_JOB_ID --check-selected"
                 });
             }
             return Ok(result);
         }
-        let receipt = self.read_consult_receipt(&job, answer_fields).await?;
+        let receipt = self.read_consult_receipt(&job, answer_fields, true).await?;
         let context = self.job_read_context(&job)?;
         let domain = Domain::new(&self.storage);
-        let now = i64::try_from(ipc::now_ms()?).map_err(|_| Error("CLOCK_INVALID"))?;
-        for reference in &receipt.data.record.selected {
-            let crate::domain::MemoryState::Active(current) =
-                domain.get(&context, &reference.key.id, None).await?.data
-            else {
-                return Err(Error("STALE_RECALL"));
-            };
-            if current.memory.revision != *reference || !current.memory.record.draft.valid_at(now) {
-                return Err(Error("STALE_RECALL"));
-            }
-        }
         for proposal in &receipt.data.record.proposals {
             domain
                 .current_candidate(&context, &receipt.data.record.scope, proposal)
@@ -174,7 +164,7 @@ impl Service {
         let _guard = self.admission.lock().await;
         let job = self.consult_job(id)?;
         Ok(serde_json::to_value(
-            self.read_consult_receipt(&job, full).await?,
+            self.read_consult_receipt(&job, full, false).await?,
         )?)
     }
 
@@ -187,7 +177,7 @@ impl Service {
     ) -> Result<Value> {
         let _guard = self.admission.lock().await;
         let job = self.consult_job(id)?;
-        let receipt = self.read_consult_receipt(&job, false).await?;
+        let receipt = self.read_consult_receipt(&job, false, false).await?;
         let span = receipt
             .data
             .record

@@ -193,6 +193,8 @@ pub enum Command {
     },
     JobShow {
         id: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        check_selected: bool,
     },
     ConsultShow {
         id: String,

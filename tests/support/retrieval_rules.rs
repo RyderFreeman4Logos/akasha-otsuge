@@ -152,6 +152,10 @@ fn applicable_rules_survive_query_mismatch_but_never_widen_a_read_grant() {
     assert_eq!(raced["state"], "failed", "{raced}");
     assert_eq!(raced["error"], "READ_DENIED");
     assert!(raced["result"].is_null());
+    assert_eq!(
+        daemon.cli(&["job", "show", "rules-race", "--check-selected"])["data"],
+        raced
+    );
     let status = daemon.command().args(["index", "status"]).output().unwrap();
     assert!(
         !status.status.success(),
@@ -161,20 +165,21 @@ fn applicable_rules_survive_query_mismatch_but_never_widen_a_read_grant() {
         serde_json::from_slice::<Value>(&status.stderr).unwrap()["error"]["code"],
         "READ_DENIED"
     );
-    let replay = daemon
-        .command()
-        .args(["receipt", "replay", receipt])
-        .output()
-        .unwrap();
-    assert!(
-        !replay.status.success(),
-        "receipt leaked a global rule after grant narrowed"
-    );
-    assert!(replay.stdout.is_empty());
-    assert_eq!(
-        serde_json::from_slice::<Value>(&replay.stderr).unwrap()["error"]["code"],
-        "READ_DENIED"
-    );
+    for command in [
+        &["receipt", "replay", receipt][..],
+        &["job", "show", "rules-full", "--check-selected"],
+    ] {
+        let denied = daemon.command().args(command).output().unwrap();
+        assert!(
+            !denied.status.success(),
+            "global rule escaped the narrowed grant"
+        );
+        assert!(denied.stdout.is_empty());
+        assert_eq!(
+            serde_json::from_slice::<Value>(&denied.stderr).unwrap()["error"]["code"],
+            "READ_DENIED"
+        );
+    }
     daemon.cli(&[
         "search",
         "离线",

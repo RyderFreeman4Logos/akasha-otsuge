@@ -442,6 +442,15 @@ fn patch_filters_old_search_versions_but_preserves_receipts_and_original_bytes()
     ]);
     let prior = finished(&daemon, "old-search");
     assert_eq!(prior["state"], "succeeded", "{prior}");
+    let checked = daemon.cli(&["job", "show", "old-search", "--check-selected"]);
+    assert_eq!(
+        checked["data"]["result"]["retrieval_mode"],
+        "checked_selection"
+    );
+    assert_eq!(
+        checked["data"]["result"]["output"],
+        prior["result"]["output"]
+    );
     let prior_output: Value =
         serde_json::from_str(prior["result"]["output"].as_str().unwrap()).unwrap();
     assert_eq!(
@@ -471,6 +480,10 @@ fn patch_filters_old_search_versions_but_preserves_receipts_and_original_bytes()
     let receipt = submit(&daemon, "indexed-edit", &edit);
     assert!(receipt.get("error").is_none(), "{receipt}");
     assert_eq!(original(), bytes);
+    let checked_old = json!({"op":"job_show","id":"old-search","check_selected":true});
+    let stale = rpc(&daemon, "stale-selected", checked_old.clone());
+    assert_eq!(stale["error"]["code"], "STALE_RECALL");
+    assert!(stale.get("data").is_none());
     daemon.cli(&[
         "search",
         "fixture",
@@ -517,6 +530,27 @@ fn patch_filters_old_search_versions_but_preserves_receipts_and_original_bytes()
         output["items"][0]["memory"]["revision"]["commit_seq"],
         receipt["data"]["commit_seq"]
     );
+    daemon.cli(&["daemon", "stop"]);
+    daemon.wait();
+    daemon.start();
+    let historical = rpc(
+        &daemon,
+        "old-client",
+        json!({"op":"job_show","id":"old-search"}),
+    );
+    assert_eq!(historical["data"]["result"], prior["result"]);
+    let stale = rpc(&daemon, "cold-stale", checked_old.clone());
+    assert_eq!(stale["error"]["code"], "STALE_RECALL");
+    assert!(stale.get("data").is_none());
+    let checked = daemon.cli(&["job", "show", "fresh-search", "--check-selected"]);
+    assert_eq!(
+        checked["data"]["result"]["output"],
+        fresh["result"]["output"]
+    );
+    daemon.cli(&["access", "revoke"]);
+    let denied = rpc(&daemon, "revoked", checked_old);
+    assert_eq!(denied["error"]["code"], "READ_DENIED");
+    assert!(denied.get("data").is_none());
 }
 
 #[test]

@@ -20,7 +20,7 @@ akasha-otsuge index rebuild --idempotency-key rebuild-1
 akasha-otsuge job show build-1
 akasha-otsuge index status
 akasha-otsuge search '离线 load_config v2.3.1' --scope /absolute/scope.json --idempotency-key query-1
-akasha-otsuge job show query-1
+akasha-otsuge job show query-1 --check-selected
 akasha-otsuge receipt replay 'search/<request-hash>'
 akasha-otsuge show SOURCE_ID --revision COMMIT_SEQ --range BYTE_START BYTE_END
 ```
@@ -29,9 +29,18 @@ Add `--config` or `--socket` before the command when using nondefault paths.
 Sync/search return accepted job handles; inspect the job for its terminal state.
 `job cancel ID` uses the same durable cancellation path as other jobs. Reusing an
 idempotency key returns its original operation; use a new key for a new sync or
-query after content/configuration changes. `job show` returns the archived output
-with `retrieval_mode: receipt_replay`, not a fresh search. `receipt replay` writes
+query after content/configuration changes. Plain `job show` on a completed search returns
+the archived output with `retrieval_mode: receipt_replay`. `receipt replay` writes
 the exact archived bytes without adding a newline and records transport delivery.
+
+Before acting on a search result, read `job show SEARCH_JOB_ID --check-selected`.
+While queued or running, repeat the same read. A failed job retains its error.
+On success, `result.retrieval_mode` is `checked_selection`. Each selected item
+and rule must still have the same active, valid revision. A changed selection
+returns `STALE_RECALL`. A denied grant prevents delivery. Sync and search with
+fresh keys to find a replacement. The output, ranking, coverage and any
+`no_hit` describe the original `search_read_seq`. The check at `checked_at_seq`
+does not discover later additions.
 
 To pause ongoing indexing, cancel its job; completed prefix checkpoints remain.
 Set `runtime.paused = true` and reload to stop new admissions/claims, including

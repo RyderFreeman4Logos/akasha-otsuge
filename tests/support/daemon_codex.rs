@@ -1383,7 +1383,7 @@ fn consult_runner_failure_points_to_explicit_scoped_search() {
     );
     assert_eq!(
         guidance["read_result"],
-        "akasha-otsuge job show SEARCH_JOB_ID"
+        "akasha-otsuge job show SEARCH_JOB_ID --check-selected"
     );
     assert_eq!(daemon.cli(&["job", "list"])["data"]["items"], before);
 }

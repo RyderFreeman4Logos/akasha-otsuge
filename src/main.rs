@@ -41,7 +41,8 @@ Commands:
   index status [--build-epoch]
   search QUERY --scope JSON_FILE --idempotency-key ID
   show SOURCE_ID --revision COMMIT --range START_BYTE END_BYTE
-  job show|cancel ID
+  job show ID [--check-selected]
+  job cancel ID
   job list [--after KEY]
   consult show JOB_ID [--answer-fields]
   consult user-message JOB_ID
@@ -509,7 +510,10 @@ async fn execute(args: Vec<std::ffi::OsString>) -> Result<u8> {
                 idempotency_key: (*id).into(),
             })
         }
-        ["job", "show", id] => Some(Command::JobShow { id: (*id).into() }),
+        ["job", "show", id] | ["job", "show", id, "--check-selected"] => Some(Command::JobShow {
+            id: (*id).into(),
+            check_selected: command.len() == 4,
+        }),
         ["outcome", "run", _, "--", _, ..] => None,
         ["outcome", "log", id, index, flags @ ..] => {
             let flags = options(flags, &["--start"])?;

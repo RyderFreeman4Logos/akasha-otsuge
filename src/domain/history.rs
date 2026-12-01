@@ -287,7 +287,7 @@ impl Domain<'_> {
             .transpose()
     }
 
-    fn authorize_memory(&self, context: &ReadContext, memory: &str) -> Result<()> {
+    pub(super) fn authorize_memory(&self, context: &ReadContext, memory: &str) -> Result<()> {
         if !id(memory) {
             return Err(error("INVALID_MEMORY"));
         }
