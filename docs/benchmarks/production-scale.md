@@ -1,8 +1,9 @@
 # Production corpus pilot
 
 MVP-024 acceptance is tracked in [#65](https://github.com/RyderFreeman4Logos/akasha-otsuge/issues/65).
-The earlier storage spike is not production-daemon acceptance. Full scale,
-concurrency, vector coverage and ordinary recovery remain pending.
+The interrupted original-store checkpoint has seven measured authority, client and index fault cases.
+Full index coverage, final-generation recovery and the timed concurrency profiles remain open.
+[Original-store fault observations](results/mvp024-original-authority-faults/README.md)
 
 ## Full import and disk use
 

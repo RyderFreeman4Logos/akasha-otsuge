@@ -1,0 +1,832 @@
+{
+  "head": "8fb2b3d034576f788c5c3329f91c8356a71e0a46",
+  "tree": "f287386d92e437ed9aa901ee6654022779656e17",
+  "run": 45951157733,
+  "artifact_id": 15177218325,
+  "archive_sha256": "3dd01c09f237631e1c201c82ddd3b9915d8ec54e1f38b7534e251a8a4b11e7d6",
+  "elf_sha256": "d9d47f0b33b4f3c3886b9ff4d51a496f3f8670a0c6c111fc812d7853cb3933a2",
+  "context": {
+    "corpus_original_utf8_bytes": 50001003051,
+    "starting_lexical_rows": 304941,
+    "starting_vector_rows": 124494,
+    "upper_limit_bytes": 201326592,
+    "control_volume_limit_bytes": 25165824
+  },
+  "experiments": {
+    "full-volume": {
+      "private_trace_sha256": "aeeec67540c5d254922ceaf4f105042b5219aa97f2ad275d166a97c9210de5e9",
+      "private_driver_sha256": "e5762f66133a1acfd7c47ec28954ee49b4fc569409d54888ad14617721dc256a",
+      "began_utc": "2026-12-01T06:33:30.293209+00:00",
+      "steps": [
+        {
+          "event": "ready",
+          "utc": "2026-12-01T06:33:31.272434+00:00",
+          "tag": "initial",
+          "upper_used": 32137216,
+          "daemon_memory": {
+            "high_bytes": 536870912,
+            "max_bytes": 671088640,
+            "oom_kills": 0
+          }
+        },
+        {
+          "utc": "2026-12-01T06:33:31.295111+00:00",
+          "event": "ack-before-full",
+          "commit": 23152767,
+          "sha256": "d42a5af5996307f49af5dde39f12394b8d036f3765c81d66acdd8c8e87e125a5",
+          "upper_used": 32174080
+        },
+        {
+          "utc": "2026-12-01T06:33:31.323375+00:00",
+          "event": "write-rejected",
+          "code": "RESOURCE_BUSY",
+          "exit": 4,
+          "free": 0,
+          "previous_commit": 23152767
+        },
+        {
+          "utc": "2026-12-01T06:33:31.329680+00:00",
+          "event": "native-errno",
+          "samples": [],
+          "free_after_release": 169152512
+        },
+        {
+          "utc": "2026-12-01T06:33:31.329702+00:00",
+          "event": "refusal-mode",
+          "mode": "preemptive-admission",
+          "kernel_enospc_on_private_fill": true
+        },
+        {
+          "event": "ready",
+          "utc": "2026-12-01T06:33:31.798953+00:00",
+          "tag": "after-reclaim",
+          "upper_used": 33075200,
+          "daemon_memory": {
+            "high_bytes": 536870912,
+            "max_bytes": 671088640,
+            "oom_kills": 0
+          }
+        },
+        {
+          "event": "ready",
+          "utc": "2026-12-01T06:33:32.337315+00:00",
+          "tag": "after-retry",
+          "upper_used": 31805440,
+          "daemon_memory": {
+            "high_bytes": 536870912,
+            "max_bytes": 671088640,
+            "oom_kills": 0
+          }
+        },
+        {
+          "utc": "2026-12-01T06:33:35.387453+00:00",
+          "event": "pass",
+          "confirmed_history": {
+            "21": "66e30fb1256a92653ddee996acc82f29379fd940cb3798c8e8e456fab2f0ff17",
+            "23152767": "d42a5af5996307f49af5dde39f12394b8d036f3765c81d66acdd8c8e87e125a5",
+            "23152776": "fe025178bdc50fa8083d5dfa22efd57baa725f3e359d18adf93b0ab7486680fc"
+          },
+          "retry_receipt": {
+            "commit_seq": 23152776,
+            "config_generation": 3,
+            "policy_revision": "memory-patch/b7346e830a7e37cb325effdf6a9e044917338697cf49570f3d4867e74d3a60b6",
+            "request_id": "original-fault-diskfull-dec01-0",
+            "request_sha256": "d2e450c06e7ab783ffdbeeff75ce4145088b191bbadd60f4a203ee5cf6840ea5",
+            "revisions": [
+              {
+                "commit_seq": 23152776,
+                "key": {
+                  "id": "corpus/3252d3166bf56e131c55be3f426b674c5c9231529388877eac9d0f048c772e97/0",
+                  "kind": "memory"
+                }
+              },
+              {
+                "commit_seq": 23152776,
+                "key": {
+                  "id": "adoption/a06adaf3aac561896c11046b1a15defbe7826ebfbe87c243399a0215e60cb4bb",
+                  "kind": "state"
+                }
+              },
+              {
+                "commit_seq": 23152776,
+                "key": {
+                  "id": "memory-patch/e5d44408c18374c6861081e3e3f40bd03c3526df22ddecf3bdfcb10e9b3ec506",
+                  "kind": "state"
+                }
+              },
+              {
+                "commit_seq": 23152776,
+                "key": {
+                  "id": "scope/13e71e72c41d13a0b28a9d08a8c777023c4464ba1e0f5991c424d2b526389501/a06adaf3aac561896c11046b1a15defbe7826ebfbe87c243399a0215e60cb4bb",
+                  "kind": "state"
+                }
+              }
+            ]
+          },
+          "original_reopened": true,
+          "shutdown_used": 31789056,
+          "faults": [
+            "upper-full-preemptive-resource-busy"
+          ],
+          "full_derived_generation": false
+        }
+      ]
+    },
+    "authority-corruption": {
+      "private_trace_sha256": "cb57c3d4bece6acd7fb104d2f19e23b1ce7a280a590d11bf7dd15bad4471acb9",
+      "private_driver_sha256": "939622cf9559413bbe31f21d125a74baf4abd2577e88b08c8eb01f0afaefa25a",
+      "began_utc": "2026-12-01T06:37:13.404273+00:00",
+      "steps": [
+        {
+          "utc": "2026-12-01T06:37:13.476703+00:00",
+          "event": "authority-format-rejected",
+          "exit": 1,
+          "code": "UNSUPPORTED_STORAGE_FORMAT",
+          "published_socket": false,
+          "original_digest": "615ae7ea1856893dac20302ece012f522e630acd31b549cef0b1603a51fd6788"
+        },
+        {
+          "event": "ready",
+          "utc": "2026-12-01T06:37:14.303130+00:00",
+          "tag": "restored-format",
+          "upper_used": 32145408,
+          "daemon_memory": {
+            "high_bytes": 536870912,
+            "max_bytes": 671088640,
+            "oom_kills": 0
+          }
+        },
+        {
+          "event": "ready",
+          "utc": "2026-12-01T06:37:14.827918+00:00",
+          "tag": "fresh-revision",
+          "upper_used": 33275904,
+          "daemon_memory": {
+            "high_bytes": 536870912,
+            "max_bytes": 671088640,
+            "oom_kills": 0
+          }
+        },
+        {
+          "utc": "2026-12-01T06:37:14.991390+00:00",
+          "event": "decoded-owned-value",
+          "key": {
+            "kind": "memory",
+            "id": "corpus/3252d3166bf56e131c55be3f426b674c5c9231529388877eac9d0f048c772e97/0"
+          },
+          "commit": 23152767,
+          "digest": "5d51cee893ba9cc6dd9e959ae2324349743af611cbe06bf83193a9a29c2e62c8"
+        },
+        {
+          "utc": "2026-12-01T06:37:14.991555+00:00",
+          "event": "new-physical-value",
+          "candidates": [
+            [
+              "00000000000000005959.vlog",
+              13850537,
+              300000
+            ]
+          ],
+          "scanned_bytes": 300000,
+          "locations": [
+            [
+              "authority/kv/vlog/00000000000000005959.vlog",
+              13827907
+            ]
+          ]
+        },
+        {
+          "event": "ready",
+          "utc": "2026-12-01T06:37:15.360755+00:00",
+          "tag": "corrupted-revision",
+          "upper_used": 31776768,
+          "daemon_memory": {
+            "high_bytes": 536870912,
+            "max_bytes": 671088640,
+            "oom_kills": 0
+          }
+        },
+        {
+          "utc": "2026-12-01T06:37:18.354825+00:00",
+          "event": "scope-of-fault",
+          "historical_same_key": "rejected",
+          "unaffected_original_memory": "8c244458bc79d39174fef04b3f8670abb3a3ba4e4d1c855c2319b4c069703e23"
+        },
+        {
+          "utc": "2026-12-01T06:37:18.354867+00:00",
+          "event": "authority-value-rejected",
+          "code": "STORAGE_ERROR",
+          "exit": 1,
+          "sha256": "7134380961e170757e17d04bd6fd01fd9226193b25f87f5edb915008e784c795",
+          "affected_commit": 23152767,
+          "unaffected_original": "66e30fb1256a92653ddee996acc82f29379fd940cb3798c8e8e456fab2f0ff17"
+        },
+        {
+          "event": "ready",
+          "utc": "2026-12-01T06:37:19.095370+00:00",
+          "tag": "restored-revision",
+          "upper_used": 31768576,
+          "daemon_memory": {
+            "high_bytes": 536870912,
+            "max_bytes": 671088640,
+            "oom_kills": 0
+          }
+        },
+        {
+          "utc": "2026-12-01T06:37:22.166499+00:00",
+          "event": "pass",
+          "faults": [
+            "authority-format",
+            "confirmed-authority-value"
+          ],
+          "original_source_digests": [
+            "66e30fb1256a92653ddee996acc82f29379fd940cb3798c8e8e456fab2f0ff17"
+          ],
+          "recovered_commit": 23152767,
+          "restored_claim": "7134380961e170757e17d04bd6fd01fd9226193b25f87f5edb915008e784c795",
+          "shutdown_used": 31772672,
+          "full_derived_generation": false
+        }
+      ]
+    },
+    "original-source-corruption": {
+      "private_trace_sha256": "3bb4689cbb45012dc63fc8b48378f7e44550b3af95983a21712ceabf8c61977f",
+      "private_driver_sha256": "90788d132b342d6c37dd5e14dfad66d40888ad31c0f3fa694e3d978f5e2504b6",
+      "began_utc": "2026-12-01T06:42:21.614540+00:00",
+      "steps": [
+        {
+          "event": "ready",
+          "utc": "2026-12-01T06:42:22.826945+00:00",
+          "tag": "original-before-fault",
+          "upper_used": 32137216,
+          "daemon_memory": {
+            "high_bytes": 536870912,
+            "max_bytes": 671088640,
+            "oom_kills": 0
+          }
+        },
+        {
+          "event": "ready",
+          "utc": "2026-12-01T06:42:23.377215+00:00",
+          "tag": "original-source-fault",
+          "upper_used": 49901568,
+          "daemon_memory": {
+            "high_bytes": 536870912,
+            "max_bytes": 671088640,
+            "oom_kills": 0
+          }
+        },
+        {
+          "utc": "2026-12-01T06:42:23.531231+00:00",
+          "event": "original-source-value-rejected",
+          "ordinal": 10,
+          "revision": 20,
+          "original_sha256": "66e30fb1256a92653ddee996acc82f29379fd940cb3798c8e8e456fab2f0ff17",
+          "vlog": "00000000000000000001.vlog",
+          "offset": 45196,
+          "uncorrupted_lower_byte": 169,
+          "damaged_byte": 168,
+          "control_ordinal": 1000042,
+          "control_sha256": "69e9a83f1c3be1710080fba03177581830b025296a67f33a8483c22e4d6174e8",
+          "code": "STORAGE_ERROR",
+          "exit": 1,
+          "scanned": 300000,
+          "copyup_bytes": 16777702
+        },
+        {
+          "event": "ready",
+          "utc": "2026-12-01T06:42:23.819727+00:00",
+          "tag": "restored-original-source",
+          "upper_used": 48517120,
+          "daemon_memory": {
+            "high_bytes": 536870912,
+            "max_bytes": 671088640,
+            "oom_kills": 0
+          }
+        },
+        {
+          "utc": "2026-12-01T06:42:26.626196+00:00",
+          "event": "pass",
+          "faults": [
+            "existing-original-raw-source-revision-corruption"
+          ],
+          "original_sha256": "66e30fb1256a92653ddee996acc82f29379fd940cb3798c8e8e456fab2f0ff17",
+          "restored_original": true,
+          "shutdown_used": 48513024,
+          "full_derived_generation": false
+        }
+      ]
+    },
+    "client-provider-reload": {
+      "private_trace_sha256": "bbbd0ba07a295ebb83cc5b384fc4d85e29d39593aebeb6b06b08d0cb80bbc70e",
+      "private_driver_sha256": "7b31212940319a1365976105a457c341fe9dae0ead2232b70c408a664b79facb",
+      "began_utc": "2026-12-01T06:39:15.721793+00:00",
+      "steps": [
+        {
+          "event": "ready",
+          "utc": "2026-12-01T06:39:16.698021+00:00",
+          "tag": "initial",
+          "upper_used": 32141312,
+          "daemon_memory": {
+            "high_bytes": 536870912,
+            "max_bytes": 671088640,
+            "oom_kills": 0
+          }
+        },
+        {
+          "utc": "2026-12-01T06:39:16.721597+00:00",
+          "event": "oversize-cli",
+          "bytes": 67020,
+          "bound": 65536,
+          "code": "MESSAGE_TOO_LARGE",
+          "exit": 1,
+          "original_head": 21
+        },
+        {
+          "utc": "2026-12-01T06:39:16.741895+00:00",
+          "event": "client-close-before-response",
+          "confirmed_independently_before_retry": 23152767,
+          "sha256": "a99a5c14b318fd910e8818f0338d912ae65dcfe88d897b965ffb6e5ee7afbbb8",
+          "duplicate_commit": 23152767
+        },
+        {
+          "utc": "2026-12-01T06:39:16.805759+00:00",
+          "event": "invalid-reload-during-provider-call",
+          "rejected": "rejected",
+          "active_generation": 3,
+          "job_generation": 3,
+          "job_digest": "b7346e830a7e37cb325effdf6a9e044917338697cf49570f3d4867e74d3a60b6",
+          "restore": "applied"
+        },
+        {
+          "utc": "2026-12-01T06:39:16.805813+00:00",
+          "event": "provider-exited",
+          "provider_exit": 19,
+          "job": "private-provider-exits-dec01",
+          "state": "failed",
+          "code": "PROVIDER_TRANSPORT",
+          "served_model": "retained-1536-0d421b732adb498d9a3aba4882ff0ad6062c55e3869410c894411b9c7c45a1eb"
+        },
+        {
+          "event": "ready",
+          "utc": "2026-12-01T06:39:17.314471+00:00",
+          "tag": "fresh-reopen",
+          "upper_used": 33189888,
+          "daemon_memory": {
+            "high_bytes": 536870912,
+            "max_bytes": 671088640,
+            "oom_kills": 0
+          }
+        },
+        {
+          "utc": "2026-12-01T06:39:17.495973+00:00",
+          "event": "pass",
+          "faults": [
+            "documented-oversize-client-input",
+            "authenticated-client-close-without-response",
+            "invalid-reload-during-running-provider",
+            "local-provider-exit-and-recovery"
+          ],
+          "upper_used": 31797248,
+          "duplicate_commit": 23152767,
+          "recovered_job": "private-provider-restarted-dec01",
+          "full_derived_generation": false
+        }
+      ]
+    },
+    "precommit-crash": {
+      "private_trace_sha256": "797e1d0532529129f1be3c996c4e3801565e92fc660158ce0081c17151131e3d",
+      "private_driver_sha256": "4378eb2f1754e694769804b005ebd47b3396bc380a8deb8e22f6a3f232b4009d",
+      "began_utc": "2026-12-01T06:47:18.906156+00:00",
+      "steps": [
+        {
+          "event": "ready",
+          "utc": "2026-12-01T06:47:20.059553+00:00",
+          "tag": "precommit",
+          "upper_used": 32141312,
+          "daemon_memory": {
+            "high_bytes": 536870912,
+            "max_bytes": 671088640,
+            "oom_kills": 0
+          }
+        },
+        {
+          "utc": "2026-12-01T06:47:20.081322+00:00",
+          "event": "durable-before",
+          "wal": {
+            "00000000000000002108.wal": {
+              "bytes": 9737030,
+              "tail_sha256": "b4d123c85419afceef583e27523a28e6d18cf5a19e4ed0726552609a9bfa6785",
+              "tail_bytes": 768
+            },
+            "00000000000000002109.wal": {
+              "bytes": 11992,
+              "tail_sha256": "eed07669a8c03bc86888d84eecef672aebc46122c8b729df89c46a4d44b12b67",
+              "tail_bytes": 768
+            }
+          },
+          "revision": 21,
+          "source": "66e30fb1256a92653ddee996acc82f29379fd940cb3798c8e8e456fab2f0ff17",
+          "patch_lookup": "PATCH_NOT_FOUND",
+          "request_sha256": "4e2dcb01594d0d561188a7d9c6c654ff36d3194e58540d125c799a35584b6742"
+        },
+        {
+          "utc": "2026-12-01T06:47:20.127671+00:00",
+          "event": "kernel-cut",
+          "mode": "precommit",
+          "syscall": "fsync",
+          "held_before_kernel_dispatch": true,
+          "write_bytes": null,
+          "client_response_bytes": 0,
+          "wal": {
+            "00000000000000002108.wal": {
+              "bytes": 9737030,
+              "tail_sha256": "b4d123c85419afceef583e27523a28e6d18cf5a19e4ed0726552609a9bfa6785",
+              "tail_bytes": 768
+            },
+            "00000000000000002109.wal": {
+              "bytes": 11992,
+              "tail_sha256": "eed07669a8c03bc86888d84eecef672aebc46122c8b729df89c46a4d44b12b67",
+              "tail_bytes": 768
+            }
+          },
+          "fd_role": "value log"
+        },
+        {
+          "utc": "2026-12-01T06:47:28.165645+00:00",
+          "event": "durable-after-kill",
+          "wal": {
+            "00000000000000002108.wal": {
+              "bytes": 9737030,
+              "tail_sha256": "b4d123c85419afceef583e27523a28e6d18cf5a19e4ed0726552609a9bfa6785",
+              "tail_bytes": 768
+            },
+            "00000000000000002109.wal": {
+              "bytes": 11992,
+              "tail_sha256": "eed07669a8c03bc86888d84eecef672aebc46122c8b729df89c46a4d44b12b67",
+              "tail_bytes": 768
+            }
+          },
+          "deltas": {}
+        },
+        {
+          "event": "ready",
+          "utc": "2026-12-01T06:47:29.069515+00:00",
+          "tag": "cold-after-kill",
+          "upper_used": 33181696,
+          "daemon_memory": {
+            "high_bytes": 536870912,
+            "max_bytes": 671088640,
+            "oom_kills": 0
+          }
+        },
+        {
+          "utc": "2026-12-01T06:47:29.219337+00:00",
+          "event": "precommit-absent",
+          "code": "PATCH_NOT_FOUND",
+          "revision": 21,
+          "sha256": "66e30fb1256a92653ddee996acc82f29379fd940cb3798c8e8e456fab2f0ff17"
+        },
+        {
+          "event": "ready",
+          "utc": "2026-12-01T06:47:29.599451+00:00",
+          "tag": "confirm-idempotence",
+          "upper_used": 31789056,
+          "daemon_memory": {
+            "high_bytes": 536870912,
+            "max_bytes": 671088640,
+            "oom_kills": 0
+          }
+        },
+        {
+          "utc": "2026-12-01T06:47:32.786844+00:00",
+          "event": "pass",
+          "faults": [
+            "precommit"
+          ],
+          "recovered_receipt": {
+            "commit_seq": 23152770,
+            "config_generation": 3,
+            "policy_revision": "memory-patch/b7346e830a7e37cb325effdf6a9e044917338697cf49570f3d4867e74d3a60b6",
+            "request_id": "private-original-phase-precommit",
+            "request_sha256": "37f9d57a623c934b8c5107b75512917fdb7bf4ccc9312c4fb57122ceca971c6b",
+            "revisions": [
+              {
+                "commit_seq": 23152770,
+                "key": {
+                  "id": "corpus/3252d3166bf56e131c55be3f426b674c5c9231529388877eac9d0f048c772e97/0",
+                  "kind": "memory"
+                }
+              },
+              {
+                "commit_seq": 23152770,
+                "key": {
+                  "id": "adoption/a06adaf3aac561896c11046b1a15defbe7826ebfbe87c243399a0215e60cb4bb",
+                  "kind": "state"
+                }
+              },
+              {
+                "commit_seq": 23152770,
+                "key": {
+                  "id": "memory-patch/126e8e5d7203a5eb81fd40a9deb6187cc85d9d30b05702ac4a17fdfdfc0a2e4a",
+                  "kind": "state"
+                }
+              },
+              {
+                "commit_seq": 23152770,
+                "key": {
+                  "id": "scope/13e71e72c41d13a0b28a9d08a8c777023c4464ba1e0f5991c424d2b526389501/a06adaf3aac561896c11046b1a15defbe7826ebfbe87c243399a0215e60cb4bb",
+                  "kind": "state"
+                }
+              }
+            ]
+          },
+          "sha256": "f2136de95b78a1ea94b9cd97000b71e7e6f7cbc19c6425fac638f2ce970f47d4",
+          "upper_bytes": 31789056,
+          "full_derived_generation": false
+        }
+      ]
+    },
+    "postcommit-crash": {
+      "private_trace_sha256": "10ea50980d785c91ec496226f3aabf3f60692aef2e3c73ff749acd2bcb6f944d",
+      "private_driver_sha256": "d902dd01a36099b724bc7fd6bfb82b5ecc1e99d58fea7c9a9b55301a0bc54347",
+      "began_utc": "2026-12-01T07:09:06.079033+00:00",
+      "steps": [
+        {
+          "event": "ready",
+          "utc": "2026-12-01T07:09:09.796444+00:00",
+          "tag": "postcommit",
+          "upper_used": 32141312,
+          "daemon_memory": {
+            "high_bytes": 536870912,
+            "max_bytes": 671088640,
+            "oom_kills": 0
+          }
+        },
+        {
+          "utc": "2026-12-01T07:09:09.826711+00:00",
+          "event": "durable-before",
+          "wal": {
+            "00000000000000002108.wal": {
+              "bytes": 9737030,
+              "tail_sha256": "b4d123c85419afceef583e27523a28e6d18cf5a19e4ed0726552609a9bfa6785",
+              "tail_bytes": 768
+            },
+            "00000000000000002109.wal": {
+              "bytes": 11992,
+              "tail_sha256": "7eae8602a9b57fe2ce38ffdd904ca5b6b934a527e768e095e36cf6f45bf63a1d",
+              "tail_bytes": 768
+            }
+          },
+          "revision": 21,
+          "source": "66e30fb1256a92653ddee996acc82f29379fd940cb3798c8e8e456fab2f0ff17",
+          "patch_lookup": "PATCH_NOT_FOUND",
+          "request_sha256": "43e0df0917babcc12968377edba15eed33d11b40a7f04a623f9573cff93bca91"
+        },
+        {
+          "utc": "2026-12-01T07:09:09.883906+00:00",
+          "event": "connected-peer-at-send",
+          "private_peer_pair_verified": true
+        },
+        {
+          "utc": "2026-12-01T07:09:09.884197+00:00",
+          "event": "kernel-cut",
+          "mode": "postcommit",
+          "syscall": "sendto",
+          "held_before_kernel_dispatch": true,
+          "write_bytes": 4,
+          "client_response_bytes": 0,
+          "wal": {
+            "00000000000000002108.wal": {
+              "bytes": 9737030,
+              "tail_sha256": "b4d123c85419afceef583e27523a28e6d18cf5a19e4ed0726552609a9bfa6785",
+              "tail_bytes": 768
+            },
+            "00000000000000002109.wal": {
+              "bytes": 15619,
+              "tail_sha256": "9b058663496abdfc330eebf13c9990d6e538b80cdab37ed519ee719f87a7f64b",
+              "tail_bytes": 768
+            }
+          },
+          "fd_role": "connected client stream"
+        },
+        {
+          "utc": "2026-12-01T07:09:17.922556+00:00",
+          "event": "durable-after-kill",
+          "wal": {
+            "00000000000000002108.wal": {
+              "bytes": 9737030,
+              "tail_sha256": "b4d123c85419afceef583e27523a28e6d18cf5a19e4ed0726552609a9bfa6785",
+              "tail_bytes": 768
+            },
+            "00000000000000002109.wal": {
+              "bytes": 15619,
+              "tail_sha256": "9b058663496abdfc330eebf13c9990d6e538b80cdab37ed519ee719f87a7f64b",
+              "tail_bytes": 768
+            }
+          },
+          "deltas": {
+            "00000000000000002109.wal": {
+              "offset": 11992,
+              "bytes": 3627,
+              "sha256": "c56ee1bd8b69062bf883e7f5a94f0bf1a273407054f05ff7ef4150eaab5332c6"
+            }
+          }
+        },
+        {
+          "event": "ready",
+          "utc": "2026-12-01T07:09:19.220774+00:00",
+          "tag": "cold-after-kill",
+          "upper_used": 33026048,
+          "daemon_memory": {
+            "high_bytes": 536870912,
+            "max_bytes": 671088640,
+            "oom_kills": 0
+          }
+        },
+        {
+          "utc": "2026-12-01T07:09:19.376640+00:00",
+          "event": "postcommit-present",
+          "before_retry": 23152767,
+          "sha256": "10883a42a74ad5bdf99e7861afa011725823f00369ad92b86f7829a0c963e74c",
+          "record_sha256": "1e6de7511c6e976d21bb5ba78647da2f0cb6a6f19d6f51ebf248ad0d7dfbe1e5"
+        },
+        {
+          "event": "ready",
+          "utc": "2026-12-01T07:09:19.744225+00:00",
+          "tag": "confirm-idempotence",
+          "upper_used": 31768576,
+          "daemon_memory": {
+            "high_bytes": 536870912,
+            "max_bytes": 671088640,
+            "oom_kills": 0
+          }
+        },
+        {
+          "utc": "2026-12-01T07:09:22.923421+00:00",
+          "event": "pass",
+          "faults": [
+            "postcommit"
+          ],
+          "recovered_receipt": {
+            "commit_seq": 23152767,
+            "config_generation": 3,
+            "policy_revision": "memory-patch/b7346e830a7e37cb325effdf6a9e044917338697cf49570f3d4867e74d3a60b6",
+            "request_id": "private-original-phase-postcommit",
+            "request_sha256": "db95c6a3e03f6f36a3a99ffcac3279b8ad24e789ea2267ac9b6d6662be16c526",
+            "revisions": [
+              {
+                "commit_seq": 23152767,
+                "key": {
+                  "id": "corpus/3252d3166bf56e131c55be3f426b674c5c9231529388877eac9d0f048c772e97/0",
+                  "kind": "memory"
+                }
+              },
+              {
+                "commit_seq": 23152767,
+                "key": {
+                  "id": "adoption/a06adaf3aac561896c11046b1a15defbe7826ebfbe87c243399a0215e60cb4bb",
+                  "kind": "state"
+                }
+              },
+              {
+                "commit_seq": 23152767,
+                "key": {
+                  "id": "memory-patch/327ebe99c40d6bd571bd45dc630b363a9c003d105511e73c184b904e22f022e6",
+                  "kind": "state"
+                }
+              },
+              {
+                "commit_seq": 23152767,
+                "key": {
+                  "id": "scope/13e71e72c41d13a0b28a9d08a8c777023c4464ba1e0f5991c424d2b526389501/a06adaf3aac561896c11046b1a15defbe7826ebfbe87c243399a0215e60cb4bb",
+                  "kind": "state"
+                }
+              }
+            ]
+          },
+          "sha256": "10883a42a74ad5bdf99e7861afa011725823f00369ad92b86f7829a0c963e74c",
+          "upper_bytes": 31764480,
+          "full_derived_generation": false
+        }
+      ]
+    },
+    "index-applied-before-watermark": {
+      "private_trace_sha256": "37bfcdf96731d2b9309c3fcaa0182457aaa66b20f63507ff4422581dbd265a80",
+      "private_driver_sha256": "a0e18d9c8ad7a5fce1b2d7031d8e36ab3e50a8df143bde4fdbd6a865abbce149",
+      "began_utc": "2026-12-01T06:54:00.102768+00:00",
+      "steps": [
+        {
+          "event": "ready",
+          "utc": "2026-12-01T06:54:06.578332+00:00",
+          "tag": "original-preindex",
+          "upper_used": 32137216,
+          "daemon_memory": {
+            "high_bytes": 536870912,
+            "max_bytes": 671088640,
+            "oom_kills": 0
+          }
+        },
+        {
+          "utc": "2026-12-01T06:54:06.674602+00:00",
+          "event": "admitted-window",
+          "baseline": {
+            "generation": "lexical-icu-v1-35dbc64efc8d1569d4c30c64e6dcf99689034feb54a697c569b2fbf8834352b4",
+            "indexed_rows": 304941,
+            "lexical_watermark": 736100
+          },
+          "physical_watch": "first new manifest, then pre-WAL write stop",
+          "upper_free": 169185280
+        },
+        {
+          "utc": "2026-12-01T06:54:08.395978+00:00",
+          "event": "native-published-pre-watermark",
+          "before": {
+            "name": "18446744073709530759.manifest",
+            "version": 20856,
+            "rows": 304941,
+            "physical_rows": 304941,
+            "deleted_rows": 0,
+            "fragments": 596,
+            "bytes": 61357,
+            "sha256": "167b51cd83f977a7e14ae970772de1cb47ed871006cf5f55129bb5a01003570a"
+          },
+          "after": {
+            "name": "18446744073709530758.manifest",
+            "version": 20857,
+            "rows": 304957,
+            "physical_rows": 304957,
+            "deleted_rows": 0,
+            "fragments": 597,
+            "bytes": 58595,
+            "sha256": "8bb13c23a43f71f254fc21cbcabb92715bb43a937e2b7d2359ef27b22179a7cb"
+          },
+          "wal_write_bytes": 936,
+          "upper_used": 32231424
+        },
+        {
+          "event": "ready",
+          "utc": "2026-12-01T06:54:09.362899+00:00",
+          "tag": "cold-at-interrupted-window",
+          "upper_used": 41553920,
+          "daemon_memory": {
+            "high_bytes": 536870912,
+            "max_bytes": 671088640,
+            "oom_kills": 0
+          }
+        },
+        {
+          "utc": "2026-12-01T06:54:09.381126+00:00",
+          "event": "cold-watermark",
+          "state": {
+            "generation": "lexical-icu-v1-35dbc64efc8d1569d4c30c64e6dcf99689034feb54a697c569b2fbf8834352b4",
+            "indexed_rows": 304941,
+            "lexical_watermark": 736100
+          },
+          "failed_job": "PROVIDER_INTERRUPTED",
+          "physical_visible_rows": 304957
+        },
+        {
+          "event": "ready",
+          "utc": "2026-12-01T06:54:09.907072+00:00",
+          "tag": "cold-replayed-window",
+          "upper_used": 31952896,
+          "daemon_memory": {
+            "high_bytes": 536870912,
+            "max_bytes": 671088640,
+            "oom_kills": 0
+          }
+        },
+        {
+          "utc": "2026-12-01T06:54:13.110982+00:00",
+          "event": "pass",
+          "faults": [
+            "index-application-before-watermark"
+          ],
+          "before": {
+            "generation": "lexical-icu-v1-35dbc64efc8d1569d4c30c64e6dcf99689034feb54a697c569b2fbf8834352b4",
+            "indexed_rows": 304941,
+            "lexical_watermark": 736100
+          },
+          "after": {
+            "generation": "lexical-icu-v1-35dbc64efc8d1569d4c30c64e6dcf99689034feb54a697c569b2fbf8834352b4",
+            "indexed_rows": 304957,
+            "lexical_watermark": 736132
+          },
+          "recovered_native": {
+            "name": "18446744073709530757.manifest",
+            "version": 20858,
+            "rows": 304957,
+            "physical_rows": 304957,
+            "deleted_rows": 0,
+            "fragments": 597,
+            "bytes": 58601,
+            "sha256": "629949392d4d829f9e6ca18fea276c451ce3c1eb48109f03c2c1b894b2105e65"
+          },
+          "upper_used": 31940608,
+          "final_generation": false
+        }
+      ]
+    }
+  }
+}
