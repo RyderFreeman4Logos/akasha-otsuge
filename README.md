@@ -4,9 +4,9 @@ A local, traceable memory system for coding agents, written in Rust.
 
 Claude Code、Codex、Hermes Agent 和 pi 可以从原始记录找回以前的决定、当时的依据，以及用户后来改了什么。
 
-**grillme（无人值守的 Auto-Grill）** 用于委托尚未定案的设计问题。你可以选用宿主支持的前沿模型。提问、提案和复核可以使用同一 CLI 的隔离会话，也可以分给不同的 CLI。讨论有共享预算，可以续接。启用自动策略后，主 Agent 可以把有原文支持的建议记为委托决定，保留假设、适用条件和反对理由。[讨论与续接](docs/grill.md) · [采纳决定](docs/grill.md#record-an-agents-working-decision)
+**grillme（无人值守的 Auto-Grill）** 用于委托尚未定案的设计问题。你可以选用宿主支持的前沿模型。提问、提案和复核可以使用同一 CLI 的隔离会话，也可以分给不同的 CLI。讨论有共享预算，可以续接。启用自动策略后，主 Agent 可以依据原文选定方案。记录注明这项工作决定由 Agent 受托作出（`delegated_approved`），并保留假设、适用条件和反对理由。[讨论与续接](docs/grill.md) · [记录工作决定](docs/grill.md#record-an-agents-working-decision)
 
-如果结果偏离你的偏好，直接在会话里说明要改什么、适用于哪里。在一个合成案例中，Grok 4.7 先选了 JSON。模拟用户随后要求运营表格用带 `key/value` 表头的 TSV，应用客户端继续用 JSON。测试提供了已采集的纠正原文引用，主 Agent 据此用工具修订了决定。另一段会话历史经过三次受控压缩后，主 Agent 通过 CLI 直接检索到例外，写出的两种输出均通过了检查。[纠正操作](docs/editor.md#apply-a-correction-from-the-current-conversation) · [实测与成本](https://github.com/RyderFreeman4Logos/akasha-otsuge/issues/153#issuecomment-7305986771)
+如果结果偏离你的偏好，直接在会话里说明要改什么、适用于哪里。在一个合成案例中，Grok 4.7 先选了 JSON。模拟用户随后要求运营表格用带 `key/value` 表头的 TSV，应用客户端继续用 JSON。测试提供了已采集的纠正原文引用，主 Agent 据此用工具修订了决定。另一段会话历史经过三次受控压缩后，主 Agent 通过 CLI 直接检索到例外并写了代码。预先固定的测试分别用原有指标和新增可选指标检查两个调用方，四项均通过。[纠正操作](docs/editor.md#apply-a-correction-from-the-current-conversation) · [实测与成本](https://github.com/RyderFreeman4Logos/akasha-otsuge/issues/153#issuecomment-7305986771)
 
 Linux 用户可查阅[二进制包安装、升级与卸载](docs/linux-install.md)，并在其中选择自己的宿主 CLI。
 
