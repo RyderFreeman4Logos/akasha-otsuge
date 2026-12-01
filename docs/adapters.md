@@ -80,6 +80,12 @@ failed status. See [Disk retrieval](retrieval.md) for the scope file format.
 The installed Codex hook forwards Consult follow-ups only. A sandbox that
 cannot reach the daemon needs an already-authorized CLI operator for search.
 
+Successful research tool replies include `remaining_reads`, the shared backend
+reads left when that request completes. A `context_search` page can charge for
+each original it inspects, including nonmatches. A researcher can conclude from
+an expanded current revision and its applicable originals once they answer the
+caller’s question.
+
 Research runners return a structured `found`, `no_hit` or `incomplete` conclusion.
 Selected source references must match actual reads; selected memory revisions must
 have been expanded with their originals. A no-hit conclusion requires a search.

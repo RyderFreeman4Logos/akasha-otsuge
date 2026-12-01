@@ -887,6 +887,31 @@ fn consult_progressive_research_keeps_source_versions_and_workspace_changes() {
 }
 
 #[test]
+fn consult_researcher_can_finish_on_read_evidence_before_the_shared_read_limit() {
+    for (scenario, reads, status) in [
+        ("conclusion_last_reads", 127, "found"),
+        ("conclusion_extra_read", 128, "incomplete"),
+    ] {
+        let (daemon, event, _) = consult_fixture(scenario);
+        let job = named_terminal(&daemon, event);
+        assert_eq!(job["state"], "succeeded", "{scenario}: {job}");
+        assert_eq!(job["run_trace"]["usage"]["reads"], reads);
+        let result = daemon.cli(&["consult", "show", job["id"].as_str().unwrap()]);
+        let public = &result["data"];
+        assert_eq!(public["status"], status, "{scenario}: {public}");
+        assert_eq!(public["evidence"].as_array().unwrap().len(), 1);
+        assert!(public["receipt_id"].is_string());
+        assert!(public.get("remaining_reads").is_none());
+        let gaps = if reads == 128 {
+            json!(["BUDGET_EXHAUSTED"])
+        } else {
+            json!([])
+        };
+        assert_eq!(public["gaps"], gaps);
+    }
+}
+
+#[test]
 fn consult_recognizes_full_context_read_across_pages_and_keeps_holes() {
     for (scenario, expected, gaps) in [
         ("conclusion_read_pages", "found", json!([])),

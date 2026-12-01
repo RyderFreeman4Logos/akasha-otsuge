@@ -571,9 +571,7 @@ impl Handle<'_> {
             self.spec
                 .capability()
                 .authorize(&request.token, self.spec.lease())?;
-            self.context
-                .execute(self.spec.lease(), request.request)
-                .await
+            self.spec.read_context(self.context, request.request).await
         }
         .await;
         let response = match result {

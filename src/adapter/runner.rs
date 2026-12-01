@@ -335,6 +335,14 @@ enum ResultKind {
     Extraction,
     Grill,
 }
+#[derive(Serialize)]
+pub(crate) struct RunnerToolReply {
+    #[serde(flatten)]
+    response: ContextResponse,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    remaining_reads: Option<u64>,
+}
+
 #[derive(Debug)]
 pub struct RunSpec {
     options: RunOptions,
@@ -424,6 +432,24 @@ impl RunSpec {
         self.result_kind = ResultKind::Research;
         self.config_generation = generation;
         self
+    }
+    pub(crate) async fn read_context(
+        &self,
+        context: &mut dyn ContextSource,
+        request: ContextRequest,
+    ) -> Result<RunnerToolReply> {
+        let response = context.execute(self.lease(), request).await?;
+        let remaining_reads = if matches!(self.result_kind, ResultKind::Research)
+            && !matches!(response, ContextResponse::Error(_))
+        {
+            Some(self.lease().remaining_reads()?)
+        } else {
+            None
+        };
+        Ok(RunnerToolReply {
+            response,
+            remaining_reads,
+        })
     }
     pub(crate) fn uses_structured_result(&self) -> bool {
         !matches!(self.result_kind, ResultKind::Answer)
