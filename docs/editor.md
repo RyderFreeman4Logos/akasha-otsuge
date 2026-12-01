@@ -73,14 +73,15 @@ event. If the source is missing or ambiguous, use the Editor below.
 The scoped search in a failed Consult's `search_fallback` can find an existing
 decision. A new chat message needs a read from the bound conversation.
 
-The example changes only the claim. Set it to the decision implied by the
-actual correction. Check the existing conditions, assumptions and rationale
-for any other change the user requested.
+This template changes the claim when its existing conditions still apply.
+Update stale conditions according to the user's correction and keep unverified
+engineering qualifications in `assumptions`. Check the rationale against the
+corrected decision.
 
 ```bash
 set -euo pipefail
 job=$(jq -er '.data.job_id' call.json)
-claim='Use TSV for the operations spreadsheet and JSON for application clients.'
+claim='Use TSV with a key/value header for the operations spreadsheet and JSON for application clients.'
 jq --arg claim "$claim" --slurpfile source source.json '
   .data | {scope: .record.draft.scope,
     changes: [{memory_id: .revision.key.id, expected_revision: .revision.commit_seq,
