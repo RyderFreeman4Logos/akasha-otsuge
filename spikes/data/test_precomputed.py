@@ -39,12 +39,13 @@ class PrecomputedInputs(unittest.TestCase):
 
     def test_exact_http_round_trip_and_unavailable_inputs(self):
         progress = []
-        lookup = Lookup(self.manifest, lambda n, total, state: progress.append((n, total)))
+        lookup = Lookup(self.manifest, lambda n, total, state: progress.append(
+            (n, total, state["eligible_inputs"], state["oversized_inputs"])))
         httpd = server(lookup)
         thread = threading.Thread(target=httpd.serve_forever)
         thread.start()
         try:
-            self.assertEqual(progress, [(1, 2), (2, 2)])
+            self.assertEqual(progress, [(1, 2, 2, 1), (2, 2, 3, 1)])
             self.assertEqual(lookup.snapshot()["eligible_inputs"], 3)
             self.assertEqual(lookup.snapshot()["oversized_inputs"], 1)
             def post(value):
