@@ -40,8 +40,22 @@ impl Service {
             return Ok(json!({"status":"pending","job_id":id,"receipt_id":null}));
         }
         if job.state != "succeeded" {
-            return Ok(json!({"status":"error","job_id":id,"receipt_id":null,
-                "error":{"code":job.error.as_deref().ok_or(Error("JOB_CORRUPT"))?}}));
+            let code = job.error.as_deref().ok_or(Error("JOB_CORRUPT"))?;
+            let mut result =
+                json!({"status":"error","job_id":id,"receipt_id":null,"error":{"code":code}});
+            if job.state == "failed"
+                && matches!(
+                    code,
+                    "PROTOCOL_INVALID" | "RUNNER_FAILED" | "RUNNER_INCOMPLETE" | "RUNNER_TIMEOUT"
+                )
+            {
+                result["search_fallback"] = json!({
+                    "instructions":"From an authorized shell on the same daemon, search active memories with a scope file limited to the original task. Choose a fresh key and read the returned search job ID.",
+                    "search":"akasha-otsuge search QUERY --scope /absolute/scope.json --idempotency-key NEW_ID",
+                    "read_result":"akasha-otsuge job show SEARCH_JOB_ID"
+                });
+            }
+            return Ok(result);
         }
         let receipt = self.read_consult_receipt(&job, false).await?;
         let context = self.job_read_context(&job)?;
