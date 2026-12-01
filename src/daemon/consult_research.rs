@@ -17,7 +17,9 @@ mod incidents;
 #[path = "consult_run.rs"]
 mod runs;
 
+#[derive(Default)]
 struct CapturedRead {
+    range_error_from: Option<usize>,
     truncated: bool,
     total_bytes: usize,
     ranges: Vec<(usize, usize)>,
@@ -196,13 +198,25 @@ impl<'a> Research<'a> {
             .captured_reads
             .values()
             .any(|read| read.truncated && !covers_text(read.total_bytes, read.ranges.clone()));
-        self.conclusion_gaps(answer, incomplete.then_some("context_read_budget"))
+        let range_error = self
+            .captured_reads
+            .values()
+            .any(|read| read.range_error_from.is_some());
+        self.conclusion_gaps(
+            answer,
+            [
+                incomplete.then_some("context_read_budget"),
+                range_error.then_some("INVALID_ARGUMENT"),
+            ]
+            .into_iter()
+            .flatten(),
+        )
     }
 
     fn conclusion_gaps(
         &self,
         answer: &crate::adapter::ResearchConclusion,
-        read_gap: Option<&str>,
+        read_gaps: impl IntoIterator<Item = &'static str>,
     ) -> Result<Vec<String>> {
         let mut gaps = self.gaps.clone();
         if self.incident.is_some() {
@@ -236,7 +250,7 @@ impl<'a> Research<'a> {
             )
             .chain((!answer.conflicts.is_empty()).then_some("unresolved_conflict"))
             .chain((!self.proposal_cursors.is_empty()).then_some("proposal_page_remaining"))
-            .chain(read_gap)
+            .chain(read_gaps)
         {
             if !gaps.iter().any(|g| g == gap) {
                 if gaps.len() == 32 {
@@ -707,7 +721,7 @@ impl<'a> Research<'a> {
         }
         // Descendant limitations survive even when a later parent answer omits them.
         // Later reads can complete a document after a delegated answer returns.
-        self.gaps = self.conclusion_gaps(&conclusion, None)?;
+        self.gaps = self.conclusion_gaps(&conclusion, [])?;
         for gap in &conclusion.gaps {
             self.diagnostics.record(Stage::Conclusion, None, gap);
         }
@@ -785,7 +799,17 @@ impl ContextSource for Research<'_> {
                             error.0,
                             bounds.rejection,
                         );
-                        self.gap(error.0);
+                        if error.0 == "INVALID_ARGUMENT"
+                            && bounds.rejection.is_some()
+                            && let Some(handle) = capture_handle
+                                .as_ref()
+                                .filter(|h| self.captured.has_handle(h))
+                        {
+                            let read = self.captured_reads.entry(handle.clone()).or_default();
+                            read.range_error_from = Some(read.ranges.len());
+                        } else {
+                            self.gap(error.0);
+                        }
                         ContextResponse::Error(adapter_error(error))
                     }
                 };
@@ -811,16 +835,15 @@ impl ContextSource for Research<'_> {
                                 CapturedContext::new_read_sources(&self.sources, &text.sources)?;
                             self.captured.confirm_read(&text.sources)?;
                             self.sources.extend(sources);
-                            let read =
-                                self.captured_reads
-                                    .entry(handle)
-                                    .or_insert_with(|| CapturedRead {
-                                        truncated: false,
-                                        total_bytes: text.total_bytes,
-                                        ranges: Vec::new(),
-                                    });
+                            let read = self.captured_reads.entry(handle).or_default();
+                            read.total_bytes = text.total_bytes;
                             read.truncated |= text.truncated;
                             read.ranges.push((text.start, text.end));
+                            if let Some(from) = read.range_error_from
+                                && covers_text(read.total_bytes, read.ranges[from..].to_vec())
+                            {
+                                read.range_error_from = None;
+                            }
                         }
                     }
                     _ => (),
