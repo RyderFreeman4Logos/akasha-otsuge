@@ -24,7 +24,7 @@ Linux 用户可查阅[二进制包安装、升级与卸载](docs/linux-install.m
 
 [异步候选提取](docs/extraction.md)支持配置的文本模型或已有 CLI 认证，保留原文引用、条件和候选权限，并提供持久恢复与索引重建。
 
-[Auto-Grill](docs/grill.md)支持单个或组合 CLI 的独立角色讨论，保存原文、问题依赖与分歧，并在共享预算内停止和续接。
+[Auto-Grill](docs/grill.md) 支持单个或多个 CLI 在共享预算内讨论、保留分歧和续接。主代理可在自动策略下[采纳有原文依据的建议](docs/grill.md#record-an-agents-working-decision)，之后用纠正原文和当前修订号[更新这项决定](docs/editor.md#export-and-submit-a-patch)。
 
 [审核队列与人工校准](docs/review.md)提供独立 review 状态、精确版本的确认/修改/否决，以及三种生效策略和 scope 内的 taste 优先规则。
 
