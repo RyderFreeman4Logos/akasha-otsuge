@@ -12,7 +12,7 @@ binary = "/path/to/supported/codex"
 native_home = "/path/to/existing/profile"
 
 [access]
-read_roots = ["/path/to/existing/profile"]
+read_roots = ["/path/to/existing/profile", "/path/to/project"]
 
 [grill]
 interviewer = "existing"
@@ -30,18 +30,48 @@ Each role uses that executor's model, thinking arguments and timeout. See the
 Pi and Hermes require their installed Akasha adapter; installation in a disposable
 profile is sufficient for isolated testing. No fallback is implicit.
 
+For unattended adoption of eligible decisions, the owner can select automatic review on the intended daemon.
+This setting also applies to other eligible proposals. The default `policy` mode leaves working decisions in review.
+
+```toml
+[review]
+mode = "automatic"
+```
+
+See the [review policy](review.md#policy-and-applicability).
+
+## Start from the current request
+
+The principal agent needs a shell with access to the daemon for `grill` and `memory patch`.
+An installed Pi session can use its ordinary Bash tool. The Codex read-only hook forwards Consult commands only.
+On either host, allow the caller profile, session file and workspace in the daemon's read roots.
+
 Create `grill.json` with `question`, `scope` and `sources`. Scope and exact source
 span objects have the same format as [extraction](extraction.md). The question is
 limited to 4096 UTF-8 bytes. Supply 1–8 original spans totaling at most 12 KiB;
 source revisions/hashes, UTF-8 boundaries, scope and current permissions are
 validated. Internal Extraction/Auto-Grill sources cannot seed a new discussion.
 
-```sh
-akasha-otsuge grill run grill.json --idempotency-key discussion-1
-akasha-otsuge job show discussion-1
-akasha-otsuge job cancel discussion-1
-akasha-otsuge grill resume discussion-1 --idempotency-key discussion-2
+For a short design request in Pi, the agent calls the native `akasha_consult({})` tool in that turn.
+It saves the returned JSON as `call.json` in a private working directory. In Codex, the native hook command is `akasha-otsuge consult`.
+Use a daemon-authorized shell for the following commands.
+This example uses the user's message as both the design question and its evidence. Set the project to the intended decision scope.
+
+```bash
+set -euo pipefail
+request=$(jq -er '.data.job_id' call.json)
+akasha-otsuge consult user-message "$request" |
+  jq -e --arg owner "uid:$(id -u)" --arg project 'cache-reports' '
+    .data | {question: .text, sources: .sources, scope: {user: $owner, project: $project}}' > grill.json
+akasha-otsuge grill run grill.json --idempotency-key "grill-${request#consult/}" > run.json
+job=$(jq -er '.data.id' run.json)
+akasha-otsuge job show "$job" | jq -c '.data | {id,state,error}'
 ```
+
+If the Consult was only for the original, the agent can cancel it with `akasha-otsuge job cancel "$request"` after saving the plan.
+For more evidence or a host without this exact-turn read, use verified original spans from the [bound research result](adapters.md#consult-results-and-continuation).
+When the Grill job succeeds, [record the working decision](#record-an-agents-working-decision).
+To stop an active Grill, use `job cancel JOB_ID`. To continue a terminal discussion, use `grill resume JOB_ID --idempotency-key NEW_KEY`.
 
 The interviewer selects a finite dependency graph in prerequisite order. Expert
 and reviewer answer independently in round zero; neither sees the other's answer.

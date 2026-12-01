@@ -44,7 +44,8 @@ installed hook command `akasha-otsuge consult`. Save this call's response as
 `call.json` and the earlier `grill choose` response as `choice.json` in a
 private working directory. Use the same daemon socket or CLI profile as the
 host. An old job always identifies its own turn, even when its text matches
-the latest message.
+the latest message. The agent can also use a previous `memory export` as `choice.json`.
+If neither is available, [search by topic in the project scope](retrieval.md#commands) and export the applicable decision.
 
 For a short, plain-text user message on Pi or Codex, read its original
 immediately from the current job. The command works while research is pending
@@ -55,7 +56,7 @@ to verify the read.
 ```bash
 set -euo pipefail
 job=$(jq -er '.data.job_id' call.json)
-memory=$(jq -er '.data.memory_id' choice.json)
+memory=$(jq -er '.data.memory_id // .data.revision.key.id' choice.json)
 akasha-otsuge memory export "$memory" > before.json
 akasha-otsuge consult user-message "$job" |
   jq -e --arg job "$job" --rawfile turn correction.txt '
@@ -103,13 +104,43 @@ jq --arg claim "$claim" --slurpfile source source.json '
     reason: $claim, evidence: $source, expires_at_ms: ((now + 3600) * 1000 | floor)}' \
   before.json > patch.json
 key="correct-${job#consult/}"
-akasha-otsuge memory patch patch.json --idempotency-key "$key"
-akasha-otsuge patch show "$key"
+akasha-otsuge memory patch patch.json --idempotency-key "$key" | jq -e '.data.commit_seq'
+akasha-otsuge patch show "$key" > patch-audit.json
 ```
 
 Keep the saved patch and key for retries. If the target revision changed,
 export it again and review the new head before preparing a new patch.
-For a subsequent topic search, run `index sync` and wait for its job to succeed.
+
+### Use the corrected decision in later work
+
+Save the decision scope in the project’s private working directory. Submit an index sync for this correction.
+
+```bash
+set -euo pipefail
+job=$(jq -er '.data.job_id' call.json)
+sync="sync-${job#consult/}"
+jq -e '.data.record.draft.scope' before.json > scope.json
+akasha-otsuge index sync --idempotency-key "$sync" | jq -er '.data.id'
+akasha-otsuge job show "$sync" | jq -c '.data | {state,error}'
+```
+
+After sync succeeds, a later agent can search by topic with the project’s `scope.json`.
+A native Consult uses the scope of its own host binding.
+Use a fresh key for a new lookup. If the job is queued or running, repeat the `job show` command.
+
+```bash
+set -euo pipefail
+akasha-otsuge search 'spreadsheet' --scope "$PWD/scope.json" \
+  --idempotency-key "lookup-$(date +%s%N)" > lookup.json
+akasha-otsuge job show "$(jq -er '.data.id' lookup.json)" | jq -c '
+  .data | if .state == "succeeded" then (.result.output | fromjson |
+    {status,coverage,memories:[(.rules[],.items[]) | .memory | {id:.revision.key.id,
+      authority:.record.authority, draft:(.record.draft | {claim,conditions,assumptions})}]})
+  else {state,error} end'
+```
+
+Apply the matching decision to its intended consumer. For the example above, check both the spreadsheet and the application client.
+See [search scope and coverage](retrieval.md#query-and-authority).
 
 ## Ask a configured Runner to investigate
 
