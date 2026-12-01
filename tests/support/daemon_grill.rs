@@ -5,12 +5,21 @@ use akasha_otsuge::storage::Storage;
 use sha2::{Digest, Sha256};
 
 fn fixture(extra: &str) -> (Daemon, Value) {
+    fixture_with_source(extra, |daemon| {
+        seed_source(
+            daemon,
+            "grill-input",
+            "Only if offline, use keyword search.",
+        )
+    })
+}
+
+fn fixture_with_source(
+    extra: &str,
+    seed: impl FnOnce(&Daemon) -> akasha_otsuge::domain::SourceSpan,
+) -> (Daemon, Value) {
     let mut daemon = Daemon::new();
-    let source = seed_source(
-        &daemon,
-        "grill-input",
-        "Only if offline, use keyword search.",
-    );
+    let source = seed(&daemon);
     let home = daemon.root.join("native-home");
     std::fs::create_dir(&home).unwrap();
     let binary = daemon.root.join("codex");
@@ -103,12 +112,18 @@ fn auto_grill_isolates_initial_roles_and_preserves_disagreements_and_sources() {
 
 #[test]
 fn agent_can_choose_a_source_backed_decision_and_keep_the_discussion_unchanged() {
-    for (mode, authority) in [
-        ("automatic", "delegated_approved"),
-        ("manual", "candidate"),
-        ("policy", "candidate"),
+    for (mode, tentative, authority) in [
+        ("automatic", false, "delegated_approved"),
+        ("automatic", true, "candidate"),
+        ("manual", false, "candidate"),
+        ("policy", false, "candidate"),
     ] {
-        let (daemon, plan) = fixture(&format!("max_rounds=1\n[review]\nmode='{mode}'"));
+        let config = format!("max_rounds=1\n[review]\nmode='{mode}'");
+        let (daemon, plan) = if tentative {
+            fixture(&config)
+        } else {
+            fixture_with_source(&config, super::review_tests::tool_original)
+        };
         submit(&daemon, "discussion", &plan);
         let job = finished(&daemon, "discussion");
         let original = &job["result"]["candidates"][0];

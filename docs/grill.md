@@ -90,9 +90,6 @@ proposals; they never overwrite a previously reviewed or edited record.
 [Acceptance evidence][source-mvp018] includes real Pi and
 Pi/Codex samples, precise source identities and the retained failures.
 
-<!-- Source links for the Linux archive -->
-[source-mvp018]: <benchmarks/results/mvp018/README.md>
-
 ## Record an agent's working decision
 
 A principal agent can choose a recommendation after a successful discussion,
@@ -116,5 +113,15 @@ The same key and input replay the original selection. A competing selection
 for the same scoped question and original inputs conflicts, including after
 `grill resume`. Subsequent corrections use `memory export` and `memory patch`
 on the returned ID with its current revision and the correction's original
-source. If a discussion candidate has already been edited, adopted or reviewed,
-inspect its current revision before proceeding. [Memory editing](editor.md)
+source.
+
+For a resolved discussion, automatic policy can already have adopted both role
+proposals for one question. `job show JOB_ID` lists their IDs and published
+revisions in `result.candidates`. Export them and match the question ID in
+`draft.rationale` and the role output in `draft.source_spans`. For a correction
+to that shared decision, use one atomic patch with all applicable active IDs
+and their current revisions. Check current adoption with `memory show` when a
+newer candidate is awaiting review. [Memory editing](editor.md)
+
+<!-- Source links for the Linux archive -->
+[source-mvp018]: <benchmarks/results/mvp018/README.md>
