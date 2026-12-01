@@ -234,6 +234,10 @@ impl Service {
                 plan,
                 idempotency_key,
             } => self.submit_grill(idempotency_key, plan).await,
+            Command::GrillChoose {
+                choice,
+                idempotency_key,
+            } => self.choose_grill(choice, idempotency_key).await,
             Command::GrillResume {
                 job_id,
                 idempotency_key,

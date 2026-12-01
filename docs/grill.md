@@ -92,3 +92,29 @@ Pi/Codex samples, precise source identities and the retained failures.
 
 <!-- Source links for the Linux archive -->
 [source-mvp018]: <benchmarks/results/mvp018/README.md>
+
+## Record an agent's working decision
+
+A principal agent can choose a recommendation after a successful discussion,
+even when the roles disagree or retain assumptions. Read the latest expert and
+reviewer outputs listed in `job show JOB_ID` with the `show` command above.
+Each report's `answers[].question` identifies its question. Choose a role that
+returned a `decision` for that question with at least one original citation.
+
+```sh
+akasha-otsuge grill choose JOB_ID QUESTION_ID expert --reason 'Try this reversible option first.' --idempotency-key choice-1
+```
+
+The response includes the new `memory_id`, revision and authority. Its draft
+keeps the selected recommendation, conditions, assumptions, strongest
+objection and discussion sources. The stored reason identifies the selecting
+agent's choice and the original proposal revision. The current review policy
+applies to this new action. Automatic mode permits delegated adoption under the
+usual domain restrictions. Manual and policy modes put this decision in review.
+
+The same key and input replay the original selection. A competing selection
+for the same scoped question and original inputs conflicts, including after
+`grill resume`. Subsequent corrections use `memory export` and `memory patch`
+on the returned ID with its current revision and the correction's original
+source. If a discussion candidate has already been edited, adopted or reviewed,
+inspect its current revision before proceeding. [Memory editing](editor.md)

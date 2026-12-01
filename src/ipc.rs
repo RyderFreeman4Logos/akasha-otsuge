@@ -170,6 +170,10 @@ pub enum Command {
         plan: crate::grill::Plan,
         idempotency_key: String,
     },
+    GrillChoose {
+        choice: crate::grill::Choice,
+        idempotency_key: String,
+    },
     GrillResume {
         job_id: String,
         idempotency_key: String,

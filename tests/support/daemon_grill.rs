@@ -102,6 +102,101 @@ fn auto_grill_isolates_initial_roles_and_preserves_disagreements_and_sources() {
 }
 
 #[test]
+fn agent_can_choose_a_source_backed_decision_and_keep_the_discussion_unchanged() {
+    for (mode, authority) in [
+        ("automatic", "delegated_approved"),
+        ("manual", "candidate"),
+        ("policy", "candidate"),
+    ] {
+        let (daemon, plan) = fixture(&format!("max_rounds=1\n[review]\nmode='{mode}'"));
+        submit(&daemon, "discussion", &plan);
+        let job = finished(&daemon, "discussion");
+        let original = &job["result"]["candidates"][0];
+        let original_id = original["memory_id"].as_str().unwrap();
+        let exported = daemon.cli(&["memory", "export", original_id]);
+        assert_eq!(exported["data"]["record"]["draft"]["kind"], "hypothesis");
+        let args = [
+            "grill",
+            "choose",
+            "discussion",
+            "q1",
+            "expert",
+            "--reason",
+            "Try the reversible offline option.",
+            "--idempotency-key",
+            "select-q1",
+        ];
+        let selected = daemon.cli(&args)["data"].clone();
+        let memory_id = selected["memory_id"].as_str().unwrap();
+        assert_ne!(memory_id, original_id);
+        assert_eq!(selected["authority"], authority);
+        let chosen = daemon.cli(&["memory", "export", memory_id])["data"].clone();
+        let record = &chosen["record"];
+        assert_eq!(record["draft"]["kind"], "decision");
+        for field in [
+            "claim",
+            "scope",
+            "assumptions",
+            "conditions",
+            "source_spans",
+        ] {
+            assert_eq!(
+                record["draft"][field],
+                exported["data"]["record"]["draft"][field]
+            );
+        }
+        assert!(
+            record["draft"]["rationale"]
+                .as_str()
+                .unwrap()
+                .contains(args[6])
+        );
+        assert_eq!(record["approval"], Value::Null);
+        assert_eq!(record["provenance"]["actor"]["kind"], "agent");
+        assert_eq!(daemon.cli(&args)["data"], selected);
+        assert_eq!(
+            daemon.cli(&["memory", "export", original_id])["data"],
+            exported["data"]
+        );
+        assert_eq!(daemon.cli(&["job", "show", "discussion"])["data"], job);
+
+        let reject = |question, role, reason, key| {
+            let result = daemon
+                .command()
+                .args([
+                    "grill",
+                    "choose",
+                    "discussion",
+                    question,
+                    role,
+                    "--reason",
+                    reason,
+                    "--idempotency-key",
+                    key,
+                ])
+                .output()
+                .unwrap();
+            assert!(!result.status.success());
+            String::from_utf8(result.stderr).unwrap() + &String::from_utf8(result.stdout).unwrap()
+        };
+        assert!(
+            reject("q2", "expert", "Missing original.", "empty")
+                .contains("GRILL_DECISION_NOT_AVAILABLE")
+        );
+        assert!(
+            reject("q1", "reviewer", "Different choice.", "select-q1")
+                .contains("IDEMPOTENCY_CONFLICT")
+        );
+        assert!(
+            reject("q1", "reviewer", "Different choice.", "competing")
+                .contains("REVISION_CONFLICT")
+        );
+        daemon.cli(&["access", "revoke"]);
+        assert!(reject("q1", "expert", args[6], "select-q1").contains("READ_DENIED"));
+    }
+}
+
+#[test]
 fn auto_grill_stops_at_start_budget_and_explicit_resume_retains_parent() {
     let (daemon, plan) = fixture("max_runner_starts=2");
     assert!(submit(&daemon, "limited", &plan).get("error").is_none());
