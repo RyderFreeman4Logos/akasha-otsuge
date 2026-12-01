@@ -75,7 +75,13 @@ fn parse_query(command: &str) -> Result<Option<ipc::Command>> {
     };
     let number = |s: &str| s.parse::<usize>().map_err(|_| Error("INVALID_ARGUMENT"));
     Ok(Some(match words.as_slice() {
-        ["akasha-otsuge", "consult", "show", job] => ipc::Command::ConsultShow { id: id(job)? },
+        ["akasha-otsuge", "consult", "show", job]
+        | ["akasha-otsuge", "consult", "show", job, "--answer-fields"] => {
+            ipc::Command::ConsultShow {
+                id: id(job)?,
+                answer_fields: words.len() == 5,
+            }
+        }
         ["akasha-otsuge", "consult", "user-message", job] => {
             ipc::Command::ConsultUserMessage { id: id(job)? }
         }
@@ -417,7 +423,14 @@ pub async fn handle(socket: &Path, binary: &Path, state: &Path, payload: &[u8]) 
     let response = if let Some(query) = query {
         if let ipc::Command::JobCancel { id } = query {
             send_command(socket, ipc::Command::JobCancel { id: id.clone() }).await?;
-            send_command(socket, ipc::Command::ConsultShow { id }).await?
+            send_command(
+                socket,
+                ipc::Command::ConsultShow {
+                    id,
+                    answer_fields: false,
+                },
+            )
+            .await?
         } else {
             send_command(socket, query).await?
         }
@@ -433,7 +446,14 @@ pub async fn handle(socket: &Path, binary: &Path, state: &Path, payload: &[u8]) 
         )
         .await?;
         let id = job["id"].as_str().ok_or(Error("JOB_CORRUPT"))?.into();
-        send_command(socket, ipc::Command::ConsultShow { id }).await?
+        send_command(
+            socket,
+            ipc::Command::ConsultShow {
+                id,
+                answer_fields: false,
+            },
+        )
+        .await?
     };
     publish_call(
         &path,

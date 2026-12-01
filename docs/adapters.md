@@ -57,6 +57,7 @@ A binding diagnostic is not a completed Consult.
 
 ```sh
 akasha-otsuge consult show JOB_ID
+akasha-otsuge consult show JOB_ID --answer-fields
 akasha-otsuge consult user-message JOB_ID
 akasha-otsuge consult receipt JOB_ID
 akasha-otsuge consult receipt JOB_ID --full
@@ -126,10 +127,18 @@ with a zero-based index into the receipt's `record.sources`. The full output's
 
 If the complete conclusion still exceeds the budget, Consult returns the scoped
 receipt handle. `consult receipt JOB_ID --full` retrieves the immutable full
-result. When space permits, `read_answer_fields` supplies a shell command that
-uses jq to parse `.data.data.output` as JSON and select the complete answer,
-scope, conditions, conflicts and gaps. Select `memories` or `code` there when
-their qualifications matter. A budget too small for the scoped handle returns
+result. When space permits, `read_answer_fields` supplies
+`consult show JOB_ID --answer-fields`. It returns the full answer, status, scope,
+conditions, conflicts and gaps after the same live checks as `consult show`.
+A superseded or expired selection fails with `STALE_RECALL`. Revoked access
+also fails. The command writes errors to stderr with a nonzero exit status.
+
+Use that same `consult show` option to read a current decision from an older
+job ID. Older saved commands containing `consult receipt --full` still replay
+the historical answer and its original qualifications. Historical replay can
+include conditions that a later correction removed.
+
+A budget too small for the scoped handle returns
 `OUTPUT_LIMIT`. Native result and receipt byte limits also apply.
 
 `consult receipt` includes the recorded and currently validated sequence metadata.

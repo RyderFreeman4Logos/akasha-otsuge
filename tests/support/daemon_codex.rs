@@ -841,19 +841,19 @@ fn consult_progressive_research_keeps_source_versions_and_workspace_changes() {
             serde_json::to_value(receipt).unwrap()
         });
     daemon.start();
-    let current = daemon
-        .command()
-        .args(["consult", "show", job["id"].as_str().unwrap()])
-        .output()
-        .unwrap();
-    assert!(
-        !current.status.success(),
-        "superseded memory was returned as current"
-    );
-    assert_eq!(
-        serde_json::from_slice::<Value>(&current.stderr).unwrap()["error"]["code"],
-        "STALE_RECALL"
-    );
+    let id = job["id"].as_str().unwrap();
+    for args in [
+        vec!["consult", "show", id],
+        vec!["consult", "show", id, "--answer-fields"],
+    ] {
+        let current = daemon.command().args(args).output().unwrap();
+        assert!(!current.status.success());
+        assert!(current.stdout.is_empty());
+        assert_eq!(
+            serde_json::from_slice::<Value>(&current.stderr).unwrap()["error"]["code"],
+            "STALE_RECALL"
+        );
+    }
     let historical = daemon.cli(&["consult", "receipt", job["id"].as_str().unwrap()]);
     assert_eq!(
         historical["data"]["data"]["output"],
@@ -1157,11 +1157,9 @@ fn consult_public_result(hint: Option<&str>) {
                 .unwrap()
                 .ends_with(&format!("{id} 0"))
         );
-        assert!(
-            result["read_answer_fields"]
-                .as_str()
-                .unwrap()
-                .contains(".data.data.output|fromjson")
+        assert_eq!(
+            result["read_answer_fields"],
+            format!("akasha-otsuge consult show {id} --answer-fields")
         );
         let first = daemon.cli(&["consult", "original", id, "0"]);
         assert_eq!(first["data"]["reference"], originals[0]);
@@ -1181,6 +1179,19 @@ fn consult_public_result(hint: Option<&str>) {
         assert!(result.get("answer").is_none());
     } else {
         assert_eq!(expanded, result);
+    }
+    let fields = daemon.cli(&["consult", "show", id, "--answer-fields"])["data"].clone();
+    let keys = [
+        "status",
+        "answer",
+        "scope",
+        "conditions",
+        "conflicts",
+        "gaps",
+    ];
+    assert_eq!(fields.as_object().unwrap().len(), keys.len());
+    for key in keys {
+        assert_eq!(fields[key], expanded[key], "{key}");
     }
     let index = receipt["data"]["record"]["sources"]
         .as_array()
@@ -1213,6 +1224,7 @@ fn consult_public_result(hint: Option<&str>) {
     for args in [
         vec!["job", "show", id],
         vec!["consult", "show", id],
+        vec!["consult", "show", id, "--answer-fields"],
         vec!["consult", "receipt", id],
         vec!["consult", "receipt", id, "--full"],
         vec!["consult", "original", id, &index],
@@ -1220,6 +1232,7 @@ fn consult_public_result(hint: Option<&str>) {
     ] {
         let output = daemon.command().args(args).output().unwrap();
         assert!(!output.status.success());
+        assert!(output.stdout.is_empty());
         assert_eq!(
             serde_json::from_slice::<Value>(&output.stderr).unwrap()["error"]["code"],
             "READ_DENIED"
@@ -1815,6 +1828,7 @@ fn consult_hook_submits_and_expands_durable_results_inside_the_read_only_sandbox
         format!("akasha-otsuge consult original {id} 0"),
         format!("akasha-otsuge consult user-message {id}"),
         format!("akasha-otsuge job cancel {id}"),
+        format!("akasha-otsuge consult show {id} --answer-fields"),
     ]
     .into_iter()
     .enumerate()
@@ -1827,6 +1841,9 @@ fn consult_hook_submits_and_expands_durable_results_inside_the_read_only_sandbox
             let full: Value =
                 serde_json::from_str(value["data"]["output"].as_str().unwrap()).unwrap();
             assert!(full["answer"].as_str().unwrap().chars().count() > 5000);
+        } else if command.ends_with("--answer-fields") {
+            assert!(value["answer"].as_str().unwrap().chars().count() > 5000);
+            assert!(value.get("evidence").is_none());
         }
         payload["hook_event_name"] = json!("PostToolUse");
         hook(&daemon, &payload);
