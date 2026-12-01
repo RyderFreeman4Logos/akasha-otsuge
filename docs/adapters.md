@@ -70,6 +70,16 @@ from the immutable RecallReceipt body and exclude the private plan, execution
 trace and usage. The same handle works after a daemon restart. `job show` retains
 management diagnostics separately.
 
+For a protocol error, failed runner, incomplete runner, or runner timeout, the
+public error includes `search_fallback`. From a shell with access to the same
+daemon, use the ordinary `search` command with an absolute scope JSON file for
+the current task and a fresh idempotency key. Read the returned search job ID
+with `job show`. Search checks current read permissions and returns indexed
+active memories at its own retrieval snapshot. The original Consult keeps its
+failed status. See [Disk retrieval](retrieval.md) for the scope file format.
+The installed Codex hook forwards Consult follow-ups only. A sandbox that
+cannot reach the daemon needs an already-authorized CLI operator for search.
+
 Research runners return a structured `found`, `no_hit` or `incomplete` conclusion.
 Selected source references must match actual reads; selected memory revisions must
 have been expanded with their originals. A no-hit conclusion requires a search.

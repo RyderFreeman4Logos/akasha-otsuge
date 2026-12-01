@@ -1220,6 +1220,31 @@ fn consult_public_failure_reports_error_without_a_receipt() {
 }
 
 #[test]
+fn consult_runner_failure_points_to_explicit_scoped_search() {
+    let (daemon, event, _) = consult_fixture("malformed_final");
+    let job = named_terminal(&daemon, event);
+    assert_eq!(job["error"], "PROTOCOL_INVALID");
+    let id = job["id"].as_str().unwrap();
+    let before = daemon.cli(&["job", "list"])["data"]["items"].clone();
+    assert!(before.is_array());
+    let result = daemon.cli(&["consult", "show", id])["data"].clone();
+    assert_eq!(result["status"], "error");
+    assert_eq!(result["job_id"], id);
+    assert_eq!(result["error"], json!({"code":"PROTOCOL_INVALID"}));
+    assert!(result["receipt_id"].is_null());
+    let guidance = &result["search_fallback"];
+    assert_eq!(
+        guidance["search"],
+        "akasha-otsuge search QUERY --scope /absolute/scope.json --idempotency-key NEW_ID"
+    );
+    assert_eq!(
+        guidance["read_result"],
+        "akasha-otsuge job show SEARCH_JOB_ID"
+    );
+    assert_eq!(daemon.cli(&["job", "list"])["data"]["items"], before);
+}
+
+#[test]
 fn consult_code_rechecks_read_policy_before_return() {
     consult_code_policy(false, false);
 }
