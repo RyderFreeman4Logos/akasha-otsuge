@@ -95,13 +95,22 @@ conditions, assumptions and validity. Delegates use the same contract; their
 private execution traces stay separate.
 
 The public body includes its receipt and job IDs within `consult.max_result_chars`
-Unicode characters. If the complete answer and references exceed that budget,
-the body contains an incomplete result and a `detail_receipt_id`. The full answer,
-including its conditions and evidence, remains in a separate immutable receipt;
-`consult receipt JOB_ID --full` expands it. JSON and individual source references
-are never cut to fit. A budget too small even for the scoped handle fails with
-`OUTPUT_LIMIT`; the native result and serialized receipt also retain hard size
-bounds.
+Unicode characters. When its source list makes the result too long, Consult first
+tries to return the whole answer with its scope, conditions, conflicts, gaps,
+selected memory details and code observations. This compact result has status
+`incomplete`, gap `result_budget`, and a `detail_receipt_id`. Its
+`available_original_count` counts every original in the receipt, including
+sources attached to adopted memories. Run `consult original JOB_ID SOURCE_INDEX`
+with a zero-based index into the receipt's `record.sources`. The full output's
+`evidence` array identifies the spans the research result selected.
+
+If the complete conclusion still exceeds the budget, Consult returns the scoped
+receipt handle. `consult receipt JOB_ID --full` retrieves the immutable full
+result. When space permits, `read_answer_fields` supplies a shell command that
+uses jq to parse `.data.data.output` as JSON and select the complete answer,
+scope, conditions, conflicts and gaps. Select `memories` or `code` there when
+their qualifications matter. A budget too small for the scoped handle returns
+`OUTPUT_LIMIT`. Native result and receipt byte limits also apply.
 
 `consult receipt` includes the recorded and currently validated sequence metadata.
 `consult show` additionally checks each selected memory's current adopted revision

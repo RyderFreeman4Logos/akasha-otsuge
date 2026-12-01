@@ -312,6 +312,14 @@ if scenario.startswith('delegate_'):
             assert result['kind'] == 'research' and result['value']['answer'] == 'bounded-context'
 if scenario == 'code_policy':
     assert tool('code_read', {'path':'notes.rs','start':0,'max_bytes':1024})['value']['text'] == 'memory needle\n'
+    if hint == 'many-originals':
+        matches = tool('context_search', {'query':'Run the synthetic native hook fixture.', 'limit':4})
+        handle = matches['value']['events'][0]['handle']
+        whole = tool('context_read', {'handle':handle,'start':0,'max_bytes':1024})
+        assert whole['value']['text'].startswith('Run the synthetic native hook fixture.')
+        for start in range(20):
+            result = tool('context_read', {'handle':handle, 'start':start, 'max_bytes':1})
+            assert result['kind'] == 'text' and result['value']['sources']
     (root / 'code-read-ready').touch()
     end = time.monotonic() + 15
     while not (root / 'code-read-release').exists():
@@ -428,6 +436,10 @@ if scenario.startswith('conclusion_') or 'status' in turn_request['params']['out
     conclusion = dict(answer=json.loads(final['params']['turn']['items'][0]['text'])['answer'],
         status='found' if seen_sources or seen_memories else 'incomplete', sources=seen_sources,
         memories=seen_memories, conditions=[], conflicts=[], gaps=[] if seen_sources or seen_memories else ['no_evidence'])
+    if scenario == 'code_policy' and hint == 'many-originals':
+        conclusion.update(answer='Use the recorded result only after the full check.',
+                          conditions=['Only for the tested input.'],
+                          conflicts=['The earlier observation differed.'],gaps=['original_gap'])
     if scenario.startswith('editor'):
         conclusion['answer'] = json.dumps(editor_report)
         if scenario.endswith('_gap') and not hint:
