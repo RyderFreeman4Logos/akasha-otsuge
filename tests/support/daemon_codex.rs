@@ -1009,18 +1009,23 @@ fn consult_conclusions_validate_evidence_no_hit_conditions_and_conflicts() {
 
 #[test]
 fn consult_public_result_expands_receipt_and_originals_without_private_trace() {
-    consult_public_result(false);
+    consult_public_result(None);
 }
 
 #[test]
 fn consult_public_large_result_preserves_complete_answer_and_conditions() {
-    consult_public_result(true);
+    consult_public_result(Some("long-output"));
 }
 
-fn consult_public_result(large: bool) {
+#[test]
+fn consult_public_result_keeps_a_complete_conclusion_with_indexed_originals() {
+    consult_public_result(Some("many-originals"));
+}
+
+fn consult_public_result(hint: Option<&str>) {
     let (mut daemon, mut event, _) = consult_fixture("code_policy");
-    if large {
-        event["args"]["hint"] = json!("long-output");
+    if let Some(hint) = hint {
+        event["args"]["hint"] = json!(hint);
     }
     let submitted = native(&daemon, event);
     let id = submitted["data"]["id"].as_str().unwrap();
@@ -1045,7 +1050,11 @@ fn consult_public_result(large: bool) {
     };
     assert_eq!(
         result["status"],
-        if large { "incomplete" } else { "found" },
+        if hint.is_some() {
+            "incomplete"
+        } else {
+            "found"
+        },
         "{result}"
     );
     assert!(result.to_string().chars().count() <= 4000);
@@ -1060,7 +1069,56 @@ fn consult_public_result(large: bool) {
     );
     let full = daemon.cli(&["consult", "receipt", id, "--full"])["data"].clone();
     let expanded: Value = serde_json::from_str(full["data"]["output"].as_str().unwrap()).unwrap();
-    if large {
+    if hint == Some("many-originals") {
+        assert!(full["data"]["output"].as_str().unwrap().chars().count() > 4000);
+        for key in [
+            "answer",
+            "scope",
+            "conditions",
+            "conflicts",
+            "memories",
+            "code",
+        ] {
+            assert_eq!(result[key], expanded[key], "{key}");
+        }
+        assert!(result.get("evidence").is_none());
+        let originals = receipt["data"]["record"]["sources"].as_array().unwrap();
+        assert!(originals.len() >= 20);
+        assert_eq!(result["available_original_count"], originals.len());
+        assert_eq!(
+            result["detail_receipt_id"],
+            full["data"]["record"]["receipt_id"]
+        );
+        assert!(
+            result["gaps"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("result_budget"))
+        );
+        for gap in expanded["gaps"].as_array().unwrap() {
+            assert!(result["gaps"].as_array().unwrap().contains(gap));
+        }
+        assert!(
+            result["gaps"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("original_gap"))
+        );
+        assert!(
+            result["read_first_original"]
+                .as_str()
+                .unwrap()
+                .ends_with(&format!("{id} 0"))
+        );
+        assert!(
+            result["read_answer_fields"]
+                .as_str()
+                .unwrap()
+                .contains(".data.data.output|fromjson")
+        );
+        let first = daemon.cli(&["consult", "original", id, "0"]);
+        assert_eq!(first["data"]["reference"], originals[0]);
+    } else if hint == Some("long-output") {
         assert_eq!(
             expanded["answer"],
             "说明".repeat(2500) + "；仅在全部测试通过时适用。"

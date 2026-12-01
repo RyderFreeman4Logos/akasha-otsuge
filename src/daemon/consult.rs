@@ -362,11 +362,11 @@ impl Service {
             let mut value: Value = serde_json::from_str(&full.output)?;
             value["receipt_id"] = json!(full.request_id);
             full.output = serde_json::to_string(&value)?;
-            draft.output = serde_json::to_string(&json!({
+            let handle = json!({
                 "status":"incomplete", "job_id":id, "receipt_id":receipt_id,
                 "scope":draft.scope, "gaps":["result_budget"], "detail_receipt_id":full.request_id,
-            }))?;
-            if draft.output.chars().count() > settings.max_result_chars
+            });
+            if handle.to_string().chars().count() > settings.max_result_chars
                 || full.output.len() > crate::adapter::MAX_FRAME_BYTES
             {
                 return Err(Error("OUTPUT_LIMIT"));
@@ -374,11 +374,37 @@ impl Service {
             domain
                 .prepare_consult_recall(&read_context, &full, &selected.proposals)
                 .await?;
+            let count = if !draft.sources.is_empty()
+                && answer.answer.chars().count() <= settings.max_result_chars
+            {
+                // Receipts also include the originals of selected adopted memories.
+                let receipt = domain
+                    .recall_receipt(&read_context, &full.request_id)
+                    .await?;
+                Some(receipt.data.record.sources.len())
+            } else {
+                None
+            };
+            let mut gaps = draft.coverage.gaps;
+            if !gaps.iter().any(|g| g == "result_budget") {
+                gaps.push("result_budget".into());
+            }
+            draft.output = delivery::compact_result(
+                value,
+                handle,
+                id,
+                &gaps,
+                count,
+                settings.max_result_chars,
+            );
             trace["detail_receipt_id"] = json!(full.request_id);
             draft.status = RecallStatus::Incomplete;
+            // A full 32-entry coverage list keeps every original gap. The truncation
+            // below still records result_budget even if it is the 33rd public gap.
+            gaps.truncate(32);
             draft.coverage = Coverage {
                 complete: false,
-                gaps: vec!["result_budget".into()],
+                gaps,
             };
             draft.truncation = Some(crate::domain::Truncation {
                 original_bytes: full.output.len() as u64,

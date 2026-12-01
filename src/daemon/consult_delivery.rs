@@ -1,6 +1,77 @@
 use super::*;
 use crate::domain::{OriginalRange, ReadResult, RecallReceipt};
 
+fn add_if_fits(body: &mut Value, key: &str, command: String, limit: usize) {
+    body[key] = json!(command);
+    if body.to_string().chars().count() > limit {
+        body.as_object_mut()
+            .expect("public Consult object")
+            .remove(key);
+    }
+}
+
+pub(super) fn compact_result(
+    mut full: Value,
+    mut handle: Value,
+    id: &str,
+    gaps: &[String],
+    original_count: Option<usize>,
+    limit: usize,
+) -> String {
+    let minimum = handle.clone();
+    handle["gaps"] = json!(gaps);
+    if handle.to_string().chars().count() > limit {
+        handle = minimum;
+    }
+    if let Some(count) = original_count {
+        // Keep every qualification in the full result, including future fields.
+        full.as_object_mut()
+            .expect("public Consult object")
+            .remove("evidence");
+        full["status"] = json!("incomplete");
+        full["receipt_id"] = handle["receipt_id"].clone();
+        full["detail_receipt_id"] = handle["detail_receipt_id"].clone();
+        full["gaps"] = json!(gaps);
+        full["available_original_count"] = json!(count);
+        if full.to_string().chars().count() <= limit {
+            handle = full;
+            add_if_fits(
+                &mut handle,
+                "read_first_original",
+                format!("akasha-otsuge consult original {id} 0"),
+                limit,
+            );
+        }
+    }
+    add_if_fits(
+        &mut handle,
+        "read_answer_fields",
+        format!(
+            "akasha-otsuge consult receipt {id} --full | jq -c '.data.data.output|fromjson|{{answer,scope,conditions,conflicts,gaps}}'"
+        ),
+        limit,
+    );
+    handle.to_string()
+}
+
+#[cfg(test)]
+#[test]
+fn the_smallest_scoped_handle_still_fits_its_exact_budget() {
+    let bare = json!({"status":"incomplete","job_id":"j","receipt_id":"r","scope":{"user":"测试"},
+                      "gaps":["result_budget"],"detail_receipt_id":"r/full"});
+    let limit = bare.to_string().chars().count();
+    let full = json!({"answer":"x".repeat(limit),"evidence":[]});
+    let output = compact_result(
+        full,
+        bare.clone(),
+        "j",
+        &["other_gap".into(), "result_budget".into()],
+        Some(12),
+        limit,
+    );
+    assert_eq!(output, bare.to_string());
+}
+
 impl Service {
     fn consult_job(&self, id: &str) -> Result<Job> {
         let (_, job) = self.job(id)?;
