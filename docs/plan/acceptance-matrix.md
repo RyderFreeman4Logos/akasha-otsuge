@@ -1,6 +1,6 @@
 # MVP-028 逐项验收记录
 
-核对日期为 2026-11-18 UTC。初版证据基线为 [a177d6e23568][baseline]。本表按产品契约列出 24 项结果。测试源码给出可运行入口，公开结果链接到报告或回执，各自保留实际运行的提交、环境和限制。[该提交的公开 CI][main-ci] 通过。正式发行包、同一发行提交的完整验收和下载复测均待 [#28][i28]，当前没有可填写的 release 产物。
+最近核对日期为 2026-12-01 UTC。初版证据基线为 [a177d6e23568][baseline]。本表按产品契约列出 24 项结果。测试源码给出可运行入口，公开结果链接到报告或回执，各自保留实际运行的提交、环境和限制。[该提交的公开 CI][main-ci] 通过。各版 Linux CI 下载件的成绩列在对应行。正式发行标签、附件校验和及同一发行提交的完整验收和下载复测仍待 [#28][i28]。
 
 “组件通过”表示已有公开运行覆盖该行的组件行为。“局部通过”列出已证实的部分和剩余判据。“发行待测”表示仍需从正式候选包执行。每行的发行状态均为待测。[验收组与产品门槛][docs-spec-09-md] · [MVP-028 原始验收][docs-spec-issues-mvp-028-md] · [计划与真实 Issue 索引][docs-plan-issues-index-md]
 
@@ -23,17 +23,17 @@
 | [REQ-15][docs-spec-01-md-l31] 配置热重载。校验、原子应用、版本号、失败保留旧配置；定义进行中任务语义及少数需重启项。 | [#2][i2] [#9][i9] [#19][i19] [#22][i22] [#23][i23] [#26][i26] | [热重载契约][tests-config-rs] | [在途与新任务的策略][docs-benchmarks-results-mvp019-readme-md] | 局部通过。运行中任务沿用旧代、新任务采用新代。Linux 候选包升级和回滚保留了排队任务、129 份原文和 30 个既有提交。[升级回执][pkg] |
 | [REQ-16][docs-spec-01-md-l32] 本地长超时。本地 provider 请求及本地 runner 默认 timeout 1700 秒；外层不得无意截短；排队、执行、取消语义明确。 | [#2][i2] [#9][i9] [#16][i16] [#24][i24] [#26][i26] [#27][i27] [#65][i65] | [Runner 剩余预算][tests-support-runner-bridge-deadlines-rs] | [生产 provider 墙钟][docs-providers-acceptance-md] | 局部通过。69b007e 下载件上，provider 在 1605.170 秒成功，超时对照在 1700.001 秒返回 PROVIDER_TIMEOUT，原生 Pi 经 1605 秒静默后成功。Claude 有单独长测。满载与最终发行身份待核对。[候选包实测][integrated-clocks] · [Claude][wall] |
 | [REQ-17][docs-spec-01-md-l33] CLI 与本地通信。CLI + daemon + 私有 IPC；MVP 核心不依赖 MCP 或 TCP 服务；调研轨迹不回灌主 Agent。 | [#8][i8] [#11][i11] [#12][i12] [#13][i13] [#14][i14] [#15][i15] [#26][i26] | [私有 socket、CLI][tests-daemon-rs] | [安装版 IPC 及跨 UID][docs-plan-progress-md-l186-l205] | 局部通过。私有 IPC、Linux 下载件的 Pi 流程及 Claude 单宿主已实测。27 次 Consult 工具回复共 39,666 个 UTF-8 字节，均只含公开结果。正式发行包待 #28。[调用方开销][caller-boundary] · [候选包][pkg] · [Claude][claude] |
-| [REQ-18][docs-spec-01-md-l34] 磁盘存储。不采用 SQLite 作为正式运行后端；先验证现代磁盘检索引擎；完整版本和数据不以缓存为唯一副本。 | [#3][i3] [#4][i4] [#10][i10] [#24][i24] [#65][i65] | [权威存储][tests-storage-rs] | [存储候选与历史 oracle][docs-benchmarks-storage-evidence-matrix-md] | 局部通过。单一权威后端及磁盘检索已有证据。#65 仍需生产规模的实际索引、内存和冷开记录。 |
-| [REQ-19][docs-spec-01-md-l35] 资源与并发。daemon 存储组默认 512MiB 目标、最高 2GiB 配置档；100 客户端、50GB 可检索数据验收；不足时磁盘/排队/背压。 | [#3][i3] [#8][i8] [#24][i24] [#65][i65] | [资源控制][tests-support-daemon-resources-rs] | [生产默认值与小规模对照][docs-benchmarks-results-mvp024-native-memory-readme-md] | 局部通过。候选包在小库建索引时从 2 GiB 降到 512 MiB，原任务成功，新请求得到可重试的背压。30 分钟小库对照中，成功原文写入的 P95 为 15.414 秒，该条从接收到首次领取耗时 15.105 秒。50 GB 原库的 100 客户端持续负载、延迟及积压仍待 #65。[四轮写入明细][queue-ranks] · [预算与恢复][installed-recovery] |
+| [REQ-18][docs-spec-01-md-l34] 磁盘存储。不采用 SQLite 作为正式运行后端；先验证现代磁盘检索引擎；完整版本和数据不以缓存为唯一副本。 | [#3][i3] [#4][i4] [#10][i10] [#24][i24] [#65][i65] | [权威存储][tests-storage-rs] | [存储候选与历史 oracle][docs-benchmarks-storage-evidence-matrix-md] | 局部通过。8fb2b3d 下载件写入 192 份原文，旧包读回全部原文及 302 个规范化片段。四次小库对照中，8 KiB 值日志阈值每次节省 17.22 MB 权威存储，历史点读 P95 从 446–484 增至 819–849 微秒。原库完整索引和冷开仍待 #65。[跨版本回读][merged-storage] · [空间与延迟对照][threshold-tradeoff] |
+| [REQ-19][docs-spec-01-md-l35] 资源与并发。daemon 存储组默认 512MiB 目标、最高 2GiB 配置档；100 客户端、50GB 可检索数据验收；不足时磁盘/排队/背压。 | [#3][i3] [#8][i8] [#24][i24] [#65][i65] | [资源控制][tests-support-daemon-resources-rs] | [生产默认值与小规模对照][docs-benchmarks-results-mvp024-native-memory-readme-md] | 局部通过。候选包在小库建索引时从 2 GiB 降到 512 MiB，原任务成功，新请求得到可重试的背压。30 分钟小库对照中，成功原文写入的 P95 为 15.414 秒，该条从接收到首次领取耗时 15.105 秒。713632d 和 8fb2b3d 下载件在 320/400 MiB 小库均完成 33,063 行词法索引，两条预期命中和一次跨范围未命中均符合预期。50 GB 原库的 100 客户端持续负载、延迟及积压仍待 #65。[低预算回归][low-budget] · [合入包复测][merged-storage] · [四轮写入明细][queue-ranks] · [预算与恢复][installed-recovery] |
 | [REQ-20][docs-spec-01-md-l36] 检索一致性。修订和派生任务原子登记；索引有进度；撤回版本不再错误返回；新修订可等待或查增量。 | [#3][i3] [#10][i10] [#17][i17] [#20][i20] [#24][i24] [#27][i27] [#65][i65] | [撤回和版本过滤][tests-support-retrieval-regressions-rs] | [队列重放及索引重建][docs-benchmarks-results-mvp017-readme-md] | 局部通过。小库的已发布词法和向量索引分别受损时，查询均返回 INDEX_IO。显式重建分别恢复了索引和限定范围的查询。规模并发与冻结评测仍待 #65 和 #27。[恢复回执][installed-recovery] |
 | [REQ-21][docs-spec-01-md-l37] 恢复与备份。持久确认、崩溃恢复、备份还原、磁盘满受控失败；不得静默丢失已确认写入。 | [#3][i3] [#4][i4] [#6][i6] [#7][i7] [#8][i8] [#17][i17] [#23][i23] [#24][i24] [#25][i25] [#65][i65] | [崩溃和备份][tests-storage-rs] | [备份、恢复及故障结果][docs-storage-validation-md] | 局部通过。恢复、已确认写入和还原有单组件证据。#65 待在规定规模、冷开及故障矩阵验证。 |
-| [REQ-22][docs-spec-01-md-l38] 迁移与退出。mempal 数据只读导入、幂等、来源与导入报告；中立格式导出，不强制继承旧实现。 | [#25][i25] [#26][i26] | [只读、幂等、增量][tests-support-mempal-incremental-rs] | [旧数据转换][docs-benchmarks-results-mvp025-mempal-final-readme-md] · [中立导入][neutral-import] | 局部通过。#25 的真实只读迁移、中立导出与重导入已合入。#26/#28 仍需从发行包重跑并保留原存储。 |
+| [REQ-22][docs-spec-01-md-l38] 迁移与退出。mempal 数据只读导入、幂等、来源与导入报告；中立格式导出，不强制继承旧实现。 | [#25][i25] [#26][i26] | [只读、幂等、增量][tests-support-mempal-incremental-rs] | [旧数据转换][docs-benchmarks-results-mvp025-mempal-final-readme-md] · [中立导入][neutral-import] | 局部通过。ed0ad0ee 下载件只读转换 29 张表、3,525,645 行，逐表摘要匹配，幂等重跑后归档与源库摘要均保持一致。688ab304 下载件另完成小库跨版本重放和中立备份恢复。最终发行附件仍待复测。[全源迁移][full-migration] · [跨版本重放][release-candidate] |
 | [REQ-23][docs-spec-01-md-l39] 证据与评测。需求—Issue—测试—提交可追踪；必要运行数据不塞回主上下文；使用真实任务评测。 | [#1][i1] [#2][i2] [#3][i3] [#10][i10] [#11][i11] [#21][i21] [#22][i22] [#24][i24] [#27][i27] [#65][i65] | [冻结集合校验][scripts-check-reference-py] | [参考集和勘误][docs-evaluation-reference-v1-errata-1-readme-md] | 局部通过。已冻结 60 项和 10 组混淆意图。27 组的主调用方分别使用 98,312（Direct）与 67,556（Consult）token，54 份匿名回答待盲评。另 33 项原始输入返回权限拒绝，#65 仍需规模数据。[成对结果][pairs] · [逐项开销][caller-boundary] |
-| [REQ-24][docs-spec-01-md-l40] 可安装 MVP。安装、首次配置、四宿主连接、日常操作和恢复文档完整；最终验收以可运行产品及证据为准。 | [#1][i1] [#26][i26] | [安装实物与 UID][scripts-check-daemon-command-py] | [本机安装版控制][docs-plan-progress-md-l186-l205] | 发行待测。干净 Linux 首装、升级、回滚、卸载和四宿主指南已有候选包回执。#26 等待 #65，#28 仍需从正式发行包下载重测。[安装和操作记录][pkg] |
+| [REQ-24][docs-spec-01-md-l40] 可安装 MVP。安装、首次配置、四宿主连接、日常操作和恢复文档完整；最终验收以可运行产品及证据为准。 | [#1][i1] [#26][i26] | [安装实物与 UID][scripts-check-daemon-command-py] | [本机安装版控制][docs-plan-progress-md-l186-l205] | 发行待测。Linux 首装及四宿主指南已有候选包回执。8fb2b3d 下载件完成升级、程序和配置回滚、失败存储保留与卸载后历史回读。#26 等待 #65 原规模实测，#28 等待正式发行附件重装。[安装记录][pkg] · [四宿主][release-candidate] · [升级与回滚][merged-install] |
 
 ## Issue 与合入提交
 
-下表把每行的计划事项接到实际合入的 PR 和不可变提交。一个事项有多个 PR 时列出实现和独立验收所需的主要合入点。下表记录初版基线的祖先。后续完成的 [#12 实接][claude] 及仍开放的 [#65][i65] 按各自回执核对。
+下表把每行的计划事项接到实际合入的 PR 和不可变提交。一个事项有多个 PR 时列出实现和独立验收所需的主要合入点。下表记录初版基线的祖先。[#12 已关闭][claude-close]。后续实测按对应候选包的提交和回执核对。
 
 | 计划事项 | 已合入的 PR 与提交 |
 | --- | --- |
@@ -65,18 +65,18 @@
 | [#65][i65] | [PR 66][p66] [9253a8b][c66] · [PR 67][p67] [b71b18d][c67] · [PR 70][p70] [63acf39][c70] · [PR 71][p71] [96e2b5f][c71] · [PR 72][p72] [c51f97b][c72] · [PR 73][p73] [1c6eed5][c73] · [PR 74][p74] [bf15768][c74] · [PR 75][p75] [a177d6e][c75] |
 | [#26][i26] [#27][i27] [#28][i28] | 本基线无已验收的发行、参考模型终评或安装复测产物。 |
 
-同一下载件已在单宿主 Pi 1.4.0、隔离存储和确定性本地协议响应下串联九步流程，包含真实软件编译、调查、重试和恢复。发行标签、真实模型评测及其余宿主仍依各自验收执行。[单宿主九步回执](../benchmarks/results/mvp028-pi-rehearsal/README.md)
+Pi 1.4.0 候选包演练在隔离存储和确定性本地协议响应下串联九步流程，包含真实软件编译、调查、重试和恢复。688ab304 下载件重跑了九步流程、四种独立宿主及四条交叉路径。[同包回执][release-candidate] · [单宿主九步回执](../benchmarks/results/mvp028-pi-rehearsal/README.md)
 
 ## 仍需执行的验收
 
 - 四宿主运行结果已公开。冻结评测中 27 组均未命中预期 Consult 状态，其余 33 个任务已用原始输入逐一复查，得到 33 个权限拒绝，V02 另缺一个前置条件。尚缺这些任务当时获准的审阅输入。保留全部 60 项和 10 组意图对照，待真人盲评 54 份匿名答案。正式包另行验证 C02、H04 和 C03 的权限回归。[正式包回归][scope-regressions]。安全、覆盖率至少 90%、实质无关至多 10% 和调用开销均按冻结规则计分。依赖 Daybreak 的测试暂缓。[来源与权限读回](https://github.com/RyderFreeman4Logos/akasha-otsuge/issues/27#issuecomment-6987978368) · [宿主矩阵][hosts] · [冻结实测][pairs] · [原始范围][docs-plan-todo-md-l1632-l1654]
 - 两次墙钟记录的路径不同。生产 daemon/provider 对 1605 秒延迟在 1605.030 秒成功，超时对照在 1700.001 秒失败。真实 pi 1.4.0 Runner 使用受控本地端点，1605 秒延迟在 1612.327485 秒成功，另有超时清理对照。69b007e 下载件又完成两条路径的独立重测，实测时间、原生进程和产物 SHA 见[候选包回执][integrated-clocks]。正式发行提交仍需逐项核对。[provider 原始结果][docs-providers-acceptance-md] · [pi Runner 长测][docs-benchmarks-results-mvp016-readme-md]
-- 规模与恢复。[#65][i65] 承接 [#24][i24]。保留已公开的存储试验、受控内存与生产前缀成绩。全部 2,791 个批次的原文输入摘要与写入回执已对齐，共 50,001,003,051 字节。写入器正常退出，控制器在退出内存核验失败后终止，七个后续阶段均未执行。随后逐文件核对了停库的 9,045 份文件，正式包使用 512 MiB 配置打开完整原库，四条抽查原文均与源摘要一致。[全量输入及退出记录][full-input]。11 月 25 日，正式包在镜像 SSD 上接下首次全量索引任务，目标序列为 23,119,806。停库时文件占用约为输入原文字节数的 2.194 倍。[磁盘占用与启动记录](../benchmarks/production-scale.md#full-import-and-disk-use)。仍需核验完整索引、100 个活跃客户端至少 30 分钟、512 MiB / 2 GiB 两档的资源组采样、吞吐与延迟、积压、降预算、冷开、磁盘满、崩溃恢复和正确性。[原始负载与门槛][docs-spec-08-md-l136-l154] · [生产样本范围][docs-benchmarks-production-scale-md]
-- 发行。Linux 下载件已完成干净首装、升级、回滚、卸载、恢复和 Pi 九步演练。Debian 12 已用 `2df37ab3` 下载件核验 CLI 错误输出及三个低磁盘场景，#115 已关闭。`688ab304` 下载件已核对 28 页指南、144 个链接目标和 65 个代码块，并完成四个独立宿主及四条跨宿主路径的验证。[归档指南][archive-guide] · [同包验收][release-candidate]。#26 等待 #65 原规模验收。[Debian 12 回执][debian-abi] · [整合构建][linux-integrated]。#28 待同一发行提交通过完整矩阵、发布不可变标签与校验和，再从正式下载件重测。[候选包][pkg] · [九步演练](../benchmarks/results/mvp028-pi-rehearsal/README.md) · [发行要求][docs-spec-09-md-l64-l78]
+- 规模与恢复。[#65][i65] 承接 [#24][i24]。保留已公开的存储试验、受控内存与生产前缀成绩。全部 2,791 个批次的原文输入摘要与写入回执已对齐，共 50,001,003,051 字节。写入器正常退出，控制器在退出内存核验失败后终止，七个后续阶段均未执行。随后逐文件核对了停库的 9,045 份文件，正式包使用 512 MiB 配置打开完整原库，四条抽查原文均与源摘要一致。[全量输入及退出记录][full-input]。首次索引前，停库文件占用约为原文输入的 2.194 倍。11 月 25 日接受的全量索引目标序列为 23,119,806，次日控制器以状态 1 退出，最后持久记录仍为运行中。[磁盘占用](../benchmarks/production-scale.md#full-import-and-disk-use) · [停机后读回][first-index-state]。12 月 1 日 06:24 UTC，8fb2b3d 下载件续跑目标序列 23,152,769，已观测到词法 305,645 / 11,564,715 行、向量 125,182 / 1,000,000 行。[续跑回执][resumed-index]。仍需核验完整索引及独立物理读回、100,000 次历史编辑、三段 100 客户端负载（低、高档每段至少 30 分钟）、512/640、1024/1280、2048/2048 MiB 三档资源采样、吞吐与延迟、积压、降预算、冷开、磁盘满、崩溃恢复和正确性。[原始负载与门槛][docs-spec-08-md-l136-l154] · [生产样本范围][docs-benchmarks-production-scale-md]
+- 发行。Linux 下载件已完成干净首装、升级、回滚、卸载、恢复和 Pi 九步演练。Debian 12 已用 `2df37ab3` 下载件核验 CLI 错误输出及三个低磁盘场景，#115 已关闭。`688ab304` 下载件已核对 28 页指南、144 个链接目标和 65 个代码块，并完成四个独立宿主及四条跨宿主路径的验证。[归档指南][archive-guide] · [同包验收][release-candidate]。8fb2b3d 下载件的安装路径和回滚见 REQ-24。#26 等待 #65 原规模验收。[Debian 12 回执][debian-abi] · [整合构建][linux-integrated]。#28 待同一发行提交通过完整矩阵、发布不可变标签与校验和，再从正式下载件重测。[候选包][pkg] · [九步演练](../benchmarks/results/mvp028-pi-rehearsal/README.md) · [发行要求][docs-spec-09-md-l64-l78]
 
 ## 已关闭事项复核
 
-初版核对时原计划 28 项中 24 项已标为 COMPLETED。17 项的 GitHub 关闭记录列有 PR，另外 7 项（[#1][i1], [#2][i2], [#6][i6], [#7][i7], [#10][i10], [#20][i20], [#25][i25]）已按上表人工核对合入提交。额外关闭的 [#50][i50] 是测试监督修正，见 [PR 51][p51] [6319cb5][c51]。原计划目前有 25 项标为 COMPLETED。这四个验收事项为 [#26][i26]、[#27][i27]、[#28][i28] 和 [#65][i65]。分项缺陷和当前状态见[开放事项](https://github.com/RyderFreeman4Logos/akasha-otsuge/issues?q=is%3Aissue+is%3Aopen)。
+初版核对时原计划 28 项中 24 项已标为 COMPLETED。17 项的 GitHub 关闭记录列有 PR，另外 7 项（[#1][i1], [#2][i2], [#6][i6], [#7][i7], [#10][i10], [#20][i20], [#25][i25]）已按上表人工核对合入提交。额外关闭的 [#50][i50] 是测试监督修正，见 [PR 51][p51] [6319cb5][c51]。原计划目前有 25 项标为 COMPLETED。[#141][low-budget]、[#144][native-prune] 和 [#146][merged-storage] 的分项回归均已关闭。8fb2b3d 下载件在 64 个受测目录上共打开 128 次，清除 64 个过期孤立文件并保留 64 个新文件。剩余四个验收事项为 [#26][i26]、[#27][i27]、[#28][i28] 和 [#65][i65]。分项缺陷和当前状态见[开放事项](https://github.com/RyderFreeman4Logos/akasha-otsuge/issues?q=is%3Aissue+is%3Aopen)。
 
 [#24][i24] 于 2026-11-11 07:31 UTC 随 [PR 64][p64] 关闭，该 PR 交付软件准入和 worker 预留。08:28 UTC 创建的 [#65][i65] 保留了未满足的生产内存、规模及恢复门槛。[#12][i12] 在 [PR 41][p41] 合入后保持开放，直至 Claude 单宿主通过原生端到端验收，已于 11 月 18 日关闭。[关闭依据][claude]后续关闭以每个原始判据、实际测试环境和可读取回执为依据，分项合入应更新对应行并保留未通过项。
 
@@ -297,3 +297,12 @@
 [full-input]: https://github.com/RyderFreeman4Logos/akasha-otsuge/issues/65#issuecomment-7168165199
 [archive-guide]: https://github.com/RyderFreeman4Logos/akasha-otsuge/issues/26#issuecomment-6996163976
 [release-candidate]: https://github.com/RyderFreeman4Logos/akasha-otsuge/issues/28#issuecomment-6997255557
+[claude-close]: https://github.com/RyderFreeman4Logos/akasha-otsuge/issues/12#issuecomment-6986786754
+[merged-storage]: https://github.com/RyderFreeman4Logos/akasha-otsuge/issues/146#issuecomment-7211709830
+[threshold-tradeoff]: https://github.com/RyderFreeman4Logos/akasha-otsuge/issues/65#issuecomment-7211133424
+[low-budget]: https://github.com/RyderFreeman4Logos/akasha-otsuge/issues/141#issuecomment-7210245655
+[full-migration]: https://github.com/RyderFreeman4Logos/akasha-otsuge/issues/28#issuecomment-6996205438
+[merged-install]: https://github.com/RyderFreeman4Logos/akasha-otsuge/issues/26#issuecomment-7211715962
+[first-index-state]: https://github.com/RyderFreeman4Logos/akasha-otsuge/issues/65#issuecomment-7210387622
+[resumed-index]: https://github.com/RyderFreeman4Logos/akasha-otsuge/issues/65#issuecomment-7302834890
+[native-prune]: https://github.com/RyderFreeman4Logos/akasha-otsuge/pull/145#issuecomment-7211283316
