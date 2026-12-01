@@ -196,6 +196,8 @@ pub enum Command {
     },
     ConsultShow {
         id: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        answer_fields: bool,
     },
     ConsultUserMessage {
         id: String,

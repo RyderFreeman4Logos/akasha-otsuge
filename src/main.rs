@@ -43,7 +43,7 @@ Commands:
   show SOURCE_ID --revision COMMIT --range START_BYTE END_BYTE
   job show|cancel ID
   job list [--after KEY]
-  consult show JOB_ID
+  consult show JOB_ID [--answer-fields]
   consult user-message JOB_ID
   outcome submit EVENT_JSON
   outcome show EVENT_ID
@@ -549,7 +549,12 @@ async fn execute(args: Vec<std::ffi::OsString>) -> Result<u8> {
             update: json_file(path)?,
             idempotency_key: (*id).into(),
         }),
-        ["consult", "show", id] => Some(Command::ConsultShow { id: (*id).into() }),
+        ["consult", "show", id] | ["consult", "show", id, "--answer-fields"] => {
+            Some(Command::ConsultShow {
+                id: (*id).into(),
+                answer_fields: command.len() == 4,
+            })
+        }
         ["consult", "user-message", id] => Some(Command::ConsultUserMessage { id: (*id).into() }),
         ["consult", "receipt", id] => Some(Command::ConsultReceipt {
             id: (*id).into(),

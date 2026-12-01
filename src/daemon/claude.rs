@@ -226,7 +226,7 @@ impl Service {
                     drop(_guard);
                     let job = service.submit_consult(invocation, native, args).await?;
                     service
-                        .show_consult(job["id"].as_str().ok_or(Error("JOB_CORRUPT"))?)
+                        .show_consult(job["id"].as_str().ok_or(Error("JOB_CORRUPT"))?, false)
                         .await
                 }
                 NativeEvent::Sync {

@@ -180,7 +180,7 @@ impl Service {
                     drop(guard);
                     let job = service.submit_consult(bound, native, args).await?;
                     return service
-                        .show_consult(job["id"].as_str().ok_or(Error("JOB_CORRUPT"))?)
+                        .show_consult(job["id"].as_str().ok_or(Error("JOB_CORRUPT"))?, false)
                         .await;
                 }
                 Ok(serde_json::to_value(bound.diagnostic())?)

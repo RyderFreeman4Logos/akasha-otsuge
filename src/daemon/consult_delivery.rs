@@ -46,9 +46,7 @@ pub(super) fn compact_result(
     add_if_fits(
         &mut handle,
         "read_answer_fields",
-        format!(
-            "akasha-otsuge consult receipt {id} --full | jq -c '.data.data.output|fromjson|{{answer,scope,conditions,conflicts,gaps}}'"
-        ),
+        format!("akasha-otsuge consult show {id} --answer-fields"),
         limit,
     );
     handle.to_string()
@@ -104,9 +102,16 @@ impl Service {
             .await?)
     }
 
-    pub(in crate::daemon) async fn show_consult(&self, id: &str) -> Result<Value> {
+    pub(in crate::daemon) async fn show_consult(
+        &self,
+        id: &str,
+        answer_fields: bool,
+    ) -> Result<Value> {
         let _guard = self.admission.lock().await;
         let job = self.consult_job(id)?;
+        if answer_fields && job.state != "succeeded" {
+            return Err(Error("RESULT_UNAVAILABLE"));
+        }
         if !job.terminal() {
             return Ok(json!({"status":"pending","job_id":id,"receipt_id":null}));
         }
@@ -128,7 +133,7 @@ impl Service {
             }
             return Ok(result);
         }
-        let receipt = self.read_consult_receipt(&job, false).await?;
+        let receipt = self.read_consult_receipt(&job, answer_fields).await?;
         let context = self.job_read_context(&job)?;
         let domain = Domain::new(&self.storage);
         let now = i64::try_from(ipc::now_ms()?).map_err(|_| Error("CLOCK_INVALID"))?;
@@ -147,7 +152,22 @@ impl Service {
                 .current_candidate(&context, &receipt.data.record.scope, proposal)
                 .await?;
         }
-        Ok(serde_json::from_str(&receipt.data.output)?)
+        let mut result: Value = serde_json::from_str(&receipt.data.output)?;
+        if answer_fields {
+            if !result["answer"].is_string() {
+                return Err(Error("RESULT_UNAVAILABLE"));
+            }
+            result
+                .as_object_mut()
+                .ok_or(Error("JOB_CORRUPT"))?
+                .retain(|field, _| {
+                    matches!(
+                        field.as_str(),
+                        "status" | "answer" | "scope" | "conditions" | "conflicts" | "gaps"
+                    )
+                });
+        }
+        Ok(result)
     }
 
     pub(in crate::daemon) async fn consult_receipt(&self, id: &str, full: bool) -> Result<Value> {
