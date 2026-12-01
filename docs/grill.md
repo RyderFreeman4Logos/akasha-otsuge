@@ -43,7 +43,7 @@ See the [review policy](review.md#policy-and-applicability).
 ## Start from the current request
 
 The principal agent needs a shell with access to the daemon for `grill` and `memory patch`.
-An installed Pi session can use its ordinary Bash tool. The Codex read-only hook forwards Consult commands only.
+An installed Pi session can use its ordinary Bash tool. The Codex read-only hook handles Consult and follow-ups on its jobs, including cancellation.
 On either host, allow the caller profile, session file and workspace in the daemon's read roots.
 
 Create `grill.json` with `question`, `scope` and `sources`. Scope and exact source
@@ -68,7 +68,7 @@ job=$(jq -er '.data.id' run.json)
 akasha-otsuge job show "$job" | jq -c '.data | {id,state,error}'
 ```
 
-If the Consult was only for the original, the agent can cancel it with `akasha-otsuge job cancel "$request"` after saving the plan.
+If the Consult was only for the original, the agent can cancel it with `akasha-otsuge job cancel "$(jq -er '.data.job_id' call.json)"` after saving the plan.
 For more evidence or a host without this exact-turn read, use verified original spans from the [bound research result](adapters.md#consult-results-and-continuation).
 When the Grill job succeeds, [record the working decision](#record-an-agents-working-decision).
 To stop an active Grill, use `job cancel JOB_ID`. To continue a terminal discussion, use `grill resume JOB_ID --idempotency-key NEW_KEY`.
