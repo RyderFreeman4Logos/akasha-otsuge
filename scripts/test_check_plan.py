@@ -34,18 +34,30 @@ class PlanValidationTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "requirement"):
             validate_index(ROOT, self.data)
 
-    def test_remote_missing_dependency_is_rejected(self):
+    def remote_issues(self):
         by_id = {i["plan_id"]: i for i in self.data["issues"]}
-        remote = [
+        return [
             {"number": i["number"], "html_url": i["url"], "title": i["title"],
              "milestone": {"number": self.data["milestone"]},
              "body": "## Blocked by\n" + "\n".join(by_id[d]["url"] for d in i["dependencies"])}
             for i in self.data["issues"]
         ]
+
+    def test_remote_dependency_headings_after_completion(self):
+        remote = self.remote_issues()
+        headings = ("Blocked by (completed)", "Dependencies", "Dependencies — all completed", "已满足的依赖")
+        for i, heading in enumerate(headings, start=1):
+            remote[i]["body"] = remote[i]["body"].replace("## Blocked by", f"## {heading}")
         validate_index(ROOT, self.data, remote)
-        remote[1]["body"] = "## Blocked by\n"
-        with self.assertRaisesRegex(ValueError, "remote dependency"):
-            validate_index(ROOT, self.data, remote)
+
+    def test_remote_missing_dependency_is_rejected(self):
+        remote = self.remote_issues()
+        required = remote[0]["html_url"]
+        for body in ("## Blocked by\n", f"## Dependencies\n{required}1", f"## Dependencies\n{required}/invalid",
+                     f"## Dependencies\n\n## History\n{required}"):
+            with self.subTest(body=body), self.assertRaisesRegex(ValueError, "dependency link: MVP-002"):
+                remote[1]["body"] = body
+                validate_index(ROOT, self.data, remote)
 
     def test_modified_snapshot_is_rejected(self):
         with tempfile.TemporaryDirectory() as temp:
