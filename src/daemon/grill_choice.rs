@@ -79,6 +79,15 @@ impl Service {
             let candidate_id = candidate["memory_id"]
                 .as_str()
                 .ok_or(Error("JOB_CORRUPT"))?;
+            if role != selected_role {
+                if domain
+                    .active(candidate_id)?
+                    .is_some_and(|m| m.record.draft.kind == MemoryKind::Decision)
+                {
+                    return Err(Error("GRILL_DECISION_ALREADY_ADOPTED"));
+                }
+                continue;
+            }
             let saved = domain.memory(candidate_id)?.ok_or(Error("JOB_CORRUPT"))?;
             if Some(saved.revision.commit_seq) != candidate["revision"].as_u64()
                 || saved.record.authority != Authority::Candidate
@@ -86,10 +95,7 @@ impl Service {
             {
                 return Err(Error("GRILL_CANDIDATE_ALREADY_REVIEWED"));
             }
-            if role == selected_role
-                && answer.kind == MemoryKind::Decision
-                && !answer.sources.is_empty()
-            {
+            if answer.kind == MemoryKind::Decision && !answer.sources.is_empty() {
                 selected = Some(saved);
             }
         }

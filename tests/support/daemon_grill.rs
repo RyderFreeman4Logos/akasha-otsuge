@@ -212,6 +212,114 @@ fn agent_can_choose_a_source_backed_decision_and_keep_the_discussion_unchanged()
 }
 
 #[test]
+fn principal_can_choose_the_other_role_and_correct_the_choice_across_resume() {
+    let (daemon, plan) = fixture_with_source(
+        "max_rounds=1\n[review]\nmode='automatic'",
+        super::review_tests::tool_original,
+    );
+    submit(&daemon, "discussion", &plan);
+    let job = finished(&daemon, "discussion");
+    let refs = job["result"]["candidates"].as_array().unwrap();
+    let expert = refs[0]["memory_id"].as_str().unwrap();
+    let reviewer = refs[2]["memory_id"].as_str().unwrap();
+    let patch = |id: &str, claim, key| {
+        let before = daemon.cli(&["memory", "export", id])["data"].clone();
+        let mut draft = before["record"]["draft"].clone();
+        draft["claim"] = json!(claim);
+        let path = daemon.root.join("correct.json");
+        let plan = json!({"scope":draft["scope"], "changes":[{"memory_id":id,
+            "expected_revision":before["revision"]["commit_seq"], "draft":draft}],
+            "reason":"Narrow the working claim to the recorded offline condition.",
+            "evidence":[draft["source_spans"][0]],"expires_at_ms":u64::MAX});
+        std::fs::write(&path, serde_json::to_vec(&plan).unwrap()).unwrap();
+        daemon.cli(&[
+            "memory",
+            "patch",
+            path.to_str().unwrap(),
+            "--idempotency-key",
+            key,
+        ]);
+    };
+    patch(
+        expert,
+        "Try keyword-only during offline tests.",
+        "edit-expert",
+    );
+    let choose = [
+        "grill",
+        "choose",
+        "discussion",
+        "q1",
+        "reviewer",
+        "--reason",
+        "Trial with an offline escape hatch.",
+        "--idempotency-key",
+        "chosen",
+    ];
+    let selected = daemon.cli(&choose)["data"].clone();
+    let id = selected["memory_id"].as_str().unwrap();
+    let before = daemon.cli(&["memory", "export", id])["data"].clone();
+    let original = daemon.cli(&["memory", "export", reviewer])["data"].clone();
+    assert_eq!(
+        before["record"]["draft"]["claim"],
+        original["record"]["draft"]["claim"]
+    );
+    assert_eq!(
+        before["record"]["draft"]["source_spans"],
+        original["record"]["draft"]["source_spans"]
+    );
+    patch(id, "Use hybrid only while online.", "correct-choice");
+    let corrected = daemon.cli(&["memory", "export", id])["data"].clone();
+    assert_eq!(corrected["record"]["provenance"]["origin"], "memory_edit");
+    assert_eq!(corrected["record"]["authority"], "delegated_approved");
+    assert_eq!(
+        corrected["record"]["previous_adoption"],
+        selected["revision"]
+    );
+    assert_eq!(daemon.cli(&choose)["data"], selected);
+    assert_eq!(
+        daemon.cli(&["memory", "export", reviewer])["data"],
+        original
+    );
+
+    daemon.cli(&[
+        "grill",
+        "resume",
+        "discussion",
+        "--idempotency-key",
+        "continued",
+    ]);
+    assert_eq!(finished(&daemon, "continued")["state"], "succeeded");
+    for (job, role, error) in [
+        ("discussion", "expert", "GRILL_CANDIDATE_ALREADY_REVIEWED"),
+        ("continued", "reviewer", "REVISION_CONFLICT"),
+    ] {
+        let rejected = daemon
+            .command()
+            .args([
+                "grill",
+                "choose",
+                job,
+                "q1",
+                role,
+                "--reason",
+                "Try again.",
+                "--idempotency-key",
+                "new-choice",
+            ])
+            .output()
+            .unwrap();
+        assert!(!rejected.status.success());
+        assert!(
+            (String::from_utf8(rejected.stderr).unwrap()
+                + &String::from_utf8(rejected.stdout).unwrap())
+                .contains(error)
+        );
+    }
+    assert_eq!(daemon.cli(&["memory", "export", id])["data"], corrected);
+}
+
+#[test]
 fn auto_grill_stops_at_start_budget_and_explicit_resume_retains_parent() {
     let (daemon, plan) = fixture("max_runner_starts=2");
     assert!(submit(&daemon, "limited", &plan).get("error").is_none());
