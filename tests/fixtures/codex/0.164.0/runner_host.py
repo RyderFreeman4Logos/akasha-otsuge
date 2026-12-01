@@ -182,6 +182,7 @@ if scenario in ('research', 'code_policy') or scenario.startswith(('delegate_', 
         for start, count in [(0,0), (0,16385), (size+1,1), (1,1), (size+1,1)]:
             rejected = read_range(start, count)
             assert rejected['kind'] == 'error' and rejected['value']['code'] == 'INVALID_ARGUMENT'
+        assert read_range(0, 16384)['value']['text'] == original['text']
     if scenario in ('conclusion_diag_tool', 'conclusion_diag_both'):
         for limit in (0, 17):
             rejected = tool('context_list', {'cursor':None,'limit':limit})
@@ -216,8 +217,15 @@ if scenario in ('research', 'code_policy') or scenario.startswith(('delegate_', 
         page = tool('context_list', {'cursor':None,'limit':4})['value']
     if 'history' in scenario:
         assert page['gaps'] == ['HISTORY_GAP'], page
-    paged_read = scenario in ('conclusion_read_pages', 'conclusion_read_hole')
-    short = paged_read or scenario in ('editor_context_gap', 'conclusion_context_gap')
+    if scenario in ('conclusion_read_wrong_original', 'conclusion_read_partial_retry', 'conclusion_read_retry_pages', 'conclusion_read_interrupted_retry'):
+        index = 1 if scenario == 'conclusion_read_wrong_original' else 0
+        handle = page['events'][index]['handle']
+        if scenario == 'conclusion_read_partial_retry':
+            assert tool('context_read', {'handle':handle,'start':0,'max_bytes':16384})['kind'] == 'text'
+        rejected = tool('context_read', {'handle':handle,'start':0,'max_bytes':16385})
+        assert rejected['kind'] == 'error' and rejected['value']['code'] == 'INVALID_ARGUMENT'
+    paged_read = scenario in ('conclusion_read_pages', 'conclusion_read_hole', 'conclusion_read_retry_pages', 'conclusion_read_interrupted_retry')
+    short = paged_read or scenario in ('editor_context_gap', 'conclusion_context_gap', 'conclusion_read_partial_retry')
     text = tool('context_read', {'handle':page['events'][0]['handle'],'start':0,'max_bytes':1 if short else 1024})
     assert text['kind'] == 'text'
     if scenario == 'conclusion_pagination':
@@ -225,11 +233,14 @@ if scenario in ('research', 'code_policy') or scenario.startswith(('delegate_', 
     if short: assert text['value']['truncated'] is True
     if paged_read:
         first = text['value']
+        if scenario == 'conclusion_read_interrupted_retry':
+            rejected = tool('context_read', {'handle':handle,'start':0,'max_bytes':0})
+            assert rejected['kind'] == 'error' and rejected['value']['code'] == 'INVALID_ARGUMENT'
         start = first['end'] + (scenario == 'conclusion_read_hole')
         last = tool('context_read', {'handle':page['events'][0]['handle'],'start':start,'max_bytes':1024})['value']
         assert first['start'] == 0 and last['start'] == start and last['end'] == first['total_bytes'] == last['total_bytes']
         assert last['sha256'] == first['sha256'] and not last['truncated']
-        if scenario == 'conclusion_read_pages':
+        if scenario in ('conclusion_read_pages', 'conclusion_read_retry_pages'):
             assert hashlib.sha256((first['text'] + last['text']).encode()).hexdigest() == first['sha256']
 if scenario in ('editor_delegate_gap', 'editor_delegate_conflict_gap', 'conclusion_delegate_gap') and not hint:
     child = tool('delegate', {'hint':'child-with-limitation'})

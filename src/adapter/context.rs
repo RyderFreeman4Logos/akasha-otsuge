@@ -222,6 +222,9 @@ impl<'a> CapturedContext<'a> {
             read_sources: Vec::new(),
         })
     }
+    pub(crate) fn has_handle(&self, handle: &str) -> bool {
+        self.handles.contains_key(handle)
+    }
     pub(crate) fn read_sources(&self) -> &[crate::domain::SourceSpan] {
         &self.read_sources
     }
