@@ -426,24 +426,41 @@ mod tests {
             )
             .await
             .unwrap();
-        let observe = |id: &str| service.dispatch("observe", Command::JobShow { id: id.into() });
+        let observe = |id: &str, check_selected| {
+            service.dispatch(
+                "observe",
+                Command::JobShow {
+                    id: id.into(),
+                    check_selected,
+                },
+            )
+        };
         let guard = service.admission.lock().await;
-        for (id, state) in [("capture", "running"), ("search", "queued")] {
-            let observed = tokio::time::timeout(Duration::from_millis(250), observe(id))
+        for (id, state, checked) in [
+            ("capture", "running", false),
+            ("search", "queued", false),
+            ("search", "queued", true),
+        ] {
+            let observed = tokio::time::timeout(Duration::from_millis(250), observe(id, checked))
                 .await
                 .expect("a committed job status can be read during a physical batch")
                 .unwrap();
             assert_eq!(observed["state"], state);
             assert_eq!(observed["id"], id);
         }
+        assert_eq!(
+            observe("capture", true).await.unwrap_err().0,
+            "INVALID_ARGUMENT"
+        );
         drop(guard);
         service
             .dispatch("revoke", Command::AccessSet { scope: None })
             .await
             .unwrap();
         for id in ["capture", "search"] {
-            assert_eq!(observe(id).await.unwrap_err().0, "READ_DENIED");
+            assert_eq!(observe(id, false).await.unwrap_err().0, "READ_DENIED");
         }
+        assert_eq!(observe("search", true).await.unwrap_err().0, "READ_DENIED");
         service.storage.close().await.unwrap();
     }
 
@@ -1133,7 +1150,7 @@ mod tests {
             let outcome = tokio::time::timeout(Duration::from_secs(5), execution).await;
             server.abort();
             let _ = server.await;
-            let terminal = service.show_job(name).await.unwrap();
+            let terminal = service.show_job(name, false).await.unwrap();
             let physical_sends = sends.load(Ordering::SeqCst);
             service.storage.close().await.unwrap();
             outcome.unwrap().unwrap();
@@ -1214,6 +1231,13 @@ pub(super) struct Job {
     result: Option<Value>,
 }
 impl Job {
+    fn is_search(&self) -> bool {
+        matches!(
+            self.retrieval_plan,
+            Some(crate::retrieval::Request::Search { .. })
+        )
+    }
+
     fn can_requeue(&self) -> bool {
         self.model_plan.is_none()
             && self.retrieval_plan.is_none()
@@ -1738,15 +1762,24 @@ impl Service {
         })
         .await
     }
-    pub(super) async fn show_job(&self, id: &str) -> Result<Value> {
+    pub(super) async fn show_job(&self, id: &str, check_selected: bool) -> Result<Value> {
+        let authorize = |job: &Job| {
+            self.authorize_job(job)?;
+            if check_selected && !job.is_search() {
+                return Err(Error("INVALID_ARGUMENT"));
+            }
+            Ok(())
+        };
         // Capture and pending retrieval jobs carry their complete visible state in one
         // committed revision. Check the live grant before returning that revision.
         match self.job(id) {
             Ok((_, job))
                 if job.binding.is_some()
-                    || (job.retrieval_plan.is_some() && job.result.is_none()) =>
+                    || (job.retrieval_plan.is_some()
+                        && job.result.is_none()
+                        && job.state != "succeeded") =>
             {
-                self.authorize_job(&job)?;
+                authorize(&job)?;
                 return Ok(serde_json::to_value(job)?);
             }
             Ok(_) | Err(Error("JOB_NOT_FOUND")) => {}
@@ -1756,8 +1789,12 @@ impl Service {
         // under admission so their existing multi-record checks remain serialized.
         let _guard = self.admission.lock().await;
         let (revision, job) = self.job(id)?;
-        self.authorize_job(&job)?;
+        authorize(&job)?;
         let mut value = serde_json::to_value(&job)?;
+        if check_selected && job.state != "succeeded" {
+            value["result"] = Value::Null;
+            return Ok(value);
+        }
         if job.consult_plan.is_some()
             && let Some(trace) = &job.result
         {
@@ -1778,18 +1815,26 @@ impl Service {
         {
             value["result"] = models::load_result(&self.storage, result, revision)?;
         }
-        if (job.consult_plan.is_some() && job.state == "succeeded"
-            || matches!(
-                job.retrieval_plan,
-                Some(crate::retrieval::Request::Search { .. })
-            ))
-            && let Some(receipt) = job.result.as_ref().and_then(|r| r["receipt_id"].as_str())
+        let receipt = job.result.as_ref().and_then(|r| r["receipt_id"].as_str());
+        if check_selected && receipt.is_none() {
+            return Err(Error("JOB_CORRUPT"));
+        }
+        if (job.is_search() || job.consult_plan.is_some() && job.state == "succeeded")
+            && let Some(receipt) = receipt
         {
-            let archived = Domain::new(&self.storage)
-                .recall_receipt(&self.job_read_context(&job)?, receipt)
-                .await?
-                .data;
-            value["result"] = json!({"receipt_id":receipt,"output":archived.output,"output_sha256":archived.record.output_sha256,"retrieval_mode":"receipt_replay"});
+            let read = Domain::new(&self.storage)
+                .read_recall_receipt(&self.job_read_context(&job)?, receipt, check_selected)
+                .await?;
+            let mode = if check_selected {
+                "checked_selection"
+            } else {
+                "receipt_replay"
+            };
+            value["result"] = json!({"receipt_id":receipt,"output":read.data.output,"output_sha256":read.data.record.output_sha256,"retrieval_mode":mode});
+            if check_selected {
+                value["result"]["search_read_seq"] = json!(read.read_seq);
+                value["result"]["checked_at_seq"] = json!(read.validated_at_seq);
+            }
         }
         Ok(value)
     }

@@ -131,19 +131,20 @@ Use a fresh key for a new lookup. If the job is queued or running, repeat the `j
 In Codex with separate approvals for `search` and `job show`, a compound Bash block can return `DAEMON_UNAVAILABLE`.
 Use two standalone shell calls with your scope file and a fresh key.
 For example, first run `akasha-otsuge search 'spreadsheet' --scope /absolute/scope.json --idempotency-key lookup-42`.
-Then run `akasha-otsuge job show lookup-42` as its own call. Read the records in `result.output` when the job succeeds.
+Then run `akasha-otsuge job show lookup-42 --check-selected` as its own call. Read the records in `result.output` when the job succeeds.
 
 ```bash
 set -euo pipefail
 akasha-otsuge search 'spreadsheet' --scope "$PWD/scope.json" \
   --idempotency-key "lookup-$(date +%s%N)" > lookup.json
-akasha-otsuge job show "$(jq -er '.data.id' lookup.json)" | jq -c '
+akasha-otsuge job show "$(jq -er '.data.id' lookup.json)" --check-selected | jq -c '
   .data | if .state == "succeeded" then (.result.output | fromjson |
     {status,coverage,memories:[(.rules[],.items[]) | .memory | {id:.revision.key.id,
       authority:.record.authority, draft:(.record.draft | {claim,conditions,assumptions})}]})
   else {state,error} end'
 ```
 
+On `STALE_RECALL`, sync the index and search again with fresh keys. The check covers the original selections. To discover additions since that search, including after a `no_hit`, run a fresh lookup against the updated index.
 Apply the matching decision to its intended consumer. For the example above, check both the spreadsheet and the application client.
 See [search scope and coverage](retrieval.md#query-and-authority).
 

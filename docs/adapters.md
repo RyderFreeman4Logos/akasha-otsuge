@@ -95,9 +95,11 @@ For a protocol error, failed runner, incomplete runner, or runner timeout, the
 public error includes `search_fallback`. From a shell with access to the same
 daemon, use the ordinary `search` command with an absolute scope JSON file for
 the current task and a fresh idempotency key. Read the returned search job ID
-with `job show`. Search checks current read permissions and returns indexed
-active memories at its own retrieval snapshot. The original Consult keeps its
-failed status. See [Disk retrieval](retrieval.md) for the scope file format.
+with `job show SEARCH_JOB_ID --check-selected`. Repeat that read while queued or
+running. It delivers the original selections only if they remain active and valid
+under the current grant. On `STALE_RECALL`, sync and search again with fresh keys.
+Discovering added memories also requires a new search. The original Consult
+keeps its failed status. See [Disk retrieval](retrieval.md) for the scope file format.
 The installed Codex hook forwards Consult follow-ups only. A sandbox that
 cannot reach the daemon needs an already-authorized CLI operator for search.
 

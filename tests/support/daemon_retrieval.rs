@@ -241,6 +241,31 @@ fn empty_library_returns_no_hit_with_an_explicit_memory_only_boundary() {
     assert!(output["items"].as_array().unwrap().is_empty());
     daemon.cli(&["daemon", "stop"]);
     daemon.wait();
+    seed_records(&daemon, &[("new-match", Some("alpha"), "missing entry")], 1);
+    daemon.start();
+    daemon.cli(&["index", "sync", "--idempotency-key", "latest-build"]);
+    assert_eq!(finished(&daemon, "latest-build")["state"], "succeeded");
+    let checked =
+        &daemon.cli(&["job", "show", "empty-search", "--check-selected"])["data"]["result"];
+    assert_eq!(checked["output"], job["result"]["output"]);
+    assert_eq!(checked["retrieval_mode"], "checked_selection");
+    assert!(
+        checked["search_read_seq"].as_u64().unwrap() < checked["checked_at_seq"].as_u64().unwrap()
+    );
+    daemon.cli(&[
+        "search",
+        "missing",
+        "--scope",
+        scope_file.to_str().unwrap(),
+        "--idempotency-key",
+        "new-search",
+    ]);
+    let fresh = finished(&daemon, "new-search");
+    let output: Value = serde_json::from_str(fresh["result"]["output"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        output["items"][0]["memory"]["revision"]["key"]["id"],
+        "new-match"
+    );
 }
 
 #[test]

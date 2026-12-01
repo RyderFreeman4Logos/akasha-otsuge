@@ -352,7 +352,7 @@ impl Service {
                 value["searched_content"] = json!("active_memories");
                 Ok(value)
             }
-            Command::JobShow { id } => self.show_job(&id).await,
+            Command::JobShow { id, check_selected } => self.show_job(&id, check_selected).await,
             Command::ConsultShow { id, answer_fields } => {
                 self.show_consult(&id, answer_fields).await
             }

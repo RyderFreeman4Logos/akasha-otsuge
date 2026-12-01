@@ -432,6 +432,15 @@ impl Domain<'_> {
         context: &ReadContext,
         receipt: &str,
     ) -> Result<ReadResult<RecallReceipt>> {
+        self.read_recall_receipt(context, receipt, false).await
+    }
+
+    pub(crate) async fn read_recall_receipt(
+        &self,
+        context: &ReadContext,
+        receipt: &str,
+        check_selected: bool,
+    ) -> Result<ReadResult<RecallReceipt>> {
         self.storage
             .serialized_read(|| {
                 self.permission(context, None)?;
@@ -457,9 +466,24 @@ impl Domain<'_> {
                 for span in &data.record.sources {
                     self.permission(context, Some(&self.span(span)?.payload.scope))?;
                 }
+                let validated_at_seq = self.storage.sequence()?;
+                if check_selected {
+                    let now = now_ms()?;
+                    for reference in &data.record.selected {
+                        self.authorize_memory(context, &reference.key.id)?;
+                        let current = self.adopted_at(&reference.key.id, validated_at_seq)?;
+                        if !current.is_some_and(|memory| {
+                            memory.revision == *reference
+                                && memory.record.lifecycle == Lifecycle::Active
+                                && memory.record.draft.valid_at(now)
+                        }) {
+                            return Err(error("STALE_RECALL"));
+                        }
+                    }
+                }
                 Ok(ReadResult {
                     read_seq: data.record.read_seq,
-                    validated_at_seq: self.storage.sequence()?,
+                    validated_at_seq,
                     retrieval_mode: RetrievalMode::ReceiptReplay,
                     data,
                 })
