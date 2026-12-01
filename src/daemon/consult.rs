@@ -12,6 +12,8 @@ mod editor;
 mod editor_tests;
 #[path = "consult_research.rs"]
 mod research;
+#[path = "consult_user_message.rs"]
+mod user_message;
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

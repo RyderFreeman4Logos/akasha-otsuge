@@ -354,6 +354,7 @@ impl Service {
             }
             Command::JobShow { id } => self.show_job(&id).await,
             Command::ConsultShow { id } => self.show_consult(&id).await,
+            Command::ConsultUserMessage { id } => self.consult_user_message(&id).await,
             Command::ConsultReceipt { id, full } => self.consult_receipt(&id, full).await,
             Command::ConsultOriginal { id, source, start } => {
                 let service = self.clone();

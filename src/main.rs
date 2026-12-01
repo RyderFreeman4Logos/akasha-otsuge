@@ -44,6 +44,7 @@ Commands:
   job show|cancel ID
   job list [--after KEY]
   consult show JOB_ID
+  consult user-message JOB_ID
   outcome submit EVENT_JSON
   outcome show EVENT_ID
   outcome run PLAN_JSON -- COMMAND [ARGS]
@@ -549,6 +550,7 @@ async fn execute(args: Vec<std::ffi::OsString>) -> Result<u8> {
             idempotency_key: (*id).into(),
         }),
         ["consult", "show", id] => Some(Command::ConsultShow { id: (*id).into() }),
+        ["consult", "user-message", id] => Some(Command::ConsultUserMessage { id: (*id).into() }),
         ["consult", "receipt", id] => Some(Command::ConsultReceipt {
             id: (*id).into(),
             full: false,

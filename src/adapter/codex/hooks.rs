@@ -76,6 +76,9 @@ fn parse_query(command: &str) -> Result<Option<ipc::Command>> {
     let number = |s: &str| s.parse::<usize>().map_err(|_| Error("INVALID_ARGUMENT"));
     Ok(Some(match words.as_slice() {
         ["akasha-otsuge", "consult", "show", job] => ipc::Command::ConsultShow { id: id(job)? },
+        ["akasha-otsuge", "consult", "user-message", job] => {
+            ipc::Command::ConsultUserMessage { id: id(job)? }
+        }
         ["akasha-otsuge", "consult", "receipt", job] => ipc::Command::ConsultReceipt {
             id: id(job)?,
             full: false,
@@ -106,7 +109,7 @@ fn parse_query(command: &str) -> Result<Option<ipc::Command>> {
         [
             "akasha-otsuge",
             "consult",
-            "show" | "receipt" | "original",
+            "show" | "receipt" | "original" | "user-message",
             ..,
         ]
         | ["akasha-otsuge", "job", "cancel", ..] => return Err(Error("INVALID_ARGUMENT")),

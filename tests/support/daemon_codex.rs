@@ -1008,6 +1008,50 @@ fn consult_conclusions_validate_evidence_no_hit_conditions_and_conflicts() {
 }
 
 #[test]
+fn consult_user_message_refuses_an_older_turn_and_a_compacted_original() {
+    for compacted in [false, true] {
+        let (daemon, event, _) = consult_fixture_prepared(
+            "auth",
+            |_| String::new(),
+            |daemon| {
+                let path = daemon.root.join("workspace/native.jsonl");
+                let mut rows: Vec<Value> = std::fs::read_to_string(&path)
+                    .unwrap()
+                    .lines()
+                    .map(|line| serde_json::from_str(line).unwrap())
+                    .collect();
+                if compacted {
+                    let captured = include_str!("../fixtures/codex/0.164.0/root.jsonl")
+                        .lines()
+                        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+                        .find(|row| row["type"] == "compacted")
+                        .unwrap();
+                    rows[8]["type"] = captured["type"].clone();
+                    rows[8]["payload"] = captured["payload"].clone();
+                } else {
+                    rows[7]["payload"]["internal_chat_message_metadata_passthrough"]["turn_id"] =
+                        json!("previous-turn");
+                }
+                let rows: String = rows.iter().map(|row| format!("{row}\n")).collect();
+                std::fs::write(path, rows).unwrap();
+            },
+        );
+        let submitted = native(&daemon, event);
+        let id = submitted["data"]["id"].as_str().unwrap();
+        let response = daemon
+            .command()
+            .args(["consult", "user-message", id])
+            .output()
+            .unwrap();
+        assert!(!response.status.success());
+        assert_eq!(
+            serde_json::from_slice::<Value>(&response.stderr).unwrap()["error"]["code"],
+            "BINDING_UNAVAILABLE"
+        );
+    }
+}
+
+#[test]
 fn consult_public_result_expands_receipt_and_originals_without_private_trace() {
     consult_public_result(None);
 }
@@ -1039,6 +1083,9 @@ fn consult_public_result(hint: Option<&str>) {
         pending,
         json!({"status":"pending","job_id":id,"receipt_id":null})
     );
+    let user = daemon.cli(&["consult", "user-message", id])["data"].clone();
+    assert_eq!(user["text"], "Run the synthetic native hook fixture.");
+    assert_eq!(user["sources"].as_array().unwrap().len(), 1);
     std::fs::write(daemon.root.join("code-read-release"), "").unwrap();
     let result = loop {
         let result = daemon.cli(&["consult", "show", id])["data"].clone();
@@ -1169,6 +1216,7 @@ fn consult_public_result(hint: Option<&str>) {
         vec!["consult", "receipt", id],
         vec!["consult", "receipt", id, "--full"],
         vec!["consult", "original", id, &index],
+        vec!["consult", "user-message", id],
     ] {
         let output = daemon.command().args(args).output().unwrap();
         assert!(!output.status.success());
@@ -1765,6 +1813,7 @@ fn consult_hook_submits_and_expands_durable_results_inside_the_read_only_sandbox
         format!("akasha-otsuge consult receipt {id}"),
         format!("akasha-otsuge consult receipt {id} --full"),
         format!("akasha-otsuge consult original {id} 0"),
+        format!("akasha-otsuge consult user-message {id}"),
         format!("akasha-otsuge job cancel {id}"),
     ]
     .into_iter()
@@ -1793,6 +1842,7 @@ fn consult_hook_submits_and_expands_durable_results_inside_the_read_only_sandbox
     for command in [
         format!("akasha-otsuge consult show {id}; echo unwanted"),
         "akasha-otsuge job cancel foreign-job".into(),
+        format!("akasha-otsuge consult user-message {id} previous"),
         format!("akasha-otsuge consult original {id} 0 --start -1"),
     ] {
         payload["tool_input"]["command"] = json!(command);
