@@ -4,6 +4,7 @@ import hashlib
 import http.server
 import json
 import pathlib
+import sqlite3
 
 import pyarrow.parquet as parquet
 
@@ -33,11 +34,16 @@ class Lookup:
                 or not 1 <= len(manifest["sources"]) <= 27):
             raise ValueError("invalid precomputed manifest")
         self.model = manifest["model"]
-        self.files, self.index = [], {}
+        self.files = []
+        self.index = sqlite3.connect(":memory:", check_same_thread=False)
         self.cached = None
         self.excluded = self.requests = self.returned = self.failures = 0
         self.witness = hashlib.sha256()
         try:
+            self.index.execute(
+                "CREATE TABLE address (digest BLOB PRIMARY KEY, source INTEGER, "
+                "row_group INTEGER, row_offset INTEGER) WITHOUT ROWID"
+            )
             for number, source in enumerate(manifest["sources"]):
                 if source.get("layout") not in ("dbpedia", "dictionary"):
                     raise ValueError("unknown precomputed source layout")
@@ -60,9 +66,11 @@ class Lookup:
                                 raise ValueError("empty precomputed input")
                             if len(encoded) <= 4096:
                                 key = hashlib.sha256(encoded).digest()
-                                if key in self.index:
-                                    raise ValueError("duplicate precomputed input")
-                                self.index[key] = (number, group, offset)
+                                try:
+                                    self.index.execute("INSERT INTO address VALUES (?, ?, ?, ?)",
+                                                       (key, number, group, offset))
+                                except sqlite3.IntegrityError as error:
+                                    raise ValueError("duplicate precomputed input") from error
                             else:
                                 self.excluded += 1
                             offset += 1
@@ -76,7 +84,9 @@ class Lookup:
 
     def vector(self, text):
         key = hashlib.sha256(text.encode()).digest()
-        address = self.index.get(key)
+        address = None if self.index is None else self.index.execute(
+            "SELECT source, row_group, row_offset FROM address WHERE digest = ?", (key,)
+        ).fetchone()
         if address is None:
             raise ValueError("input has no retained embedding")
         number, group, offset = address
@@ -85,6 +95,7 @@ class Lookup:
             raise ValueError("precomputed source changed after admission")
         if self.cached is None or self.cached[:2] != (number, group):
             columns = ["title", "text", VECTOR] if layout == "dbpedia" else ["word", "embedding"]
+            self.cached = None
             self.cached = (number, group, reader.read_row_group(group, columns=columns))
         row = self.cached[2].slice(offset, 1).to_pylist()[0]
         if body(row, layout) != text:
@@ -119,7 +130,8 @@ class Lookup:
             raise
 
     def snapshot(self):
-        return {"model": self.model, "dimensions": 1536, "eligible_inputs": len(self.index),
+        return {"model": self.model, "dimensions": 1536,
+                "eligible_inputs": self.index.total_changes if self.index is not None else 0,
                 "oversized_inputs": self.excluded, "requests": self.requests,
                 "returned_vectors": self.returned, "failed_requests": self.failures,
                 "input_vector_witness_sha256": self.witness.hexdigest(),
@@ -130,7 +142,9 @@ class Lookup:
         for _, _, reader, _ in self.files:
             reader.close()
         self.files.clear()
-        self.index.clear()
+        if self.index is not None:
+            self.index.close()
+            self.index = None
 
 
 def server(lookup, port=0):
