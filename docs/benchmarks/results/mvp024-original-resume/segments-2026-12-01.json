@@ -41,16 +41,11 @@
       "observed_peak_decline_Bps": 380296908,
       "threshold": 66438976490
     },
-    "native_shutdown": {
-      "state": "draining"
-    },
     "daemon_exit": 0,
-    "job_after_reopen": "PROVIDER_INTERRUPTED",
     "controller_exit": 1,
     "controller_errors": [
       "capacity certificate: ValueError('unsupported large-file FIEMAP flag, address or range')"
     ],
-    "native_terminal_sha256": "d3f1d1d4d51c7c6228d8ce6adf2eafed863e53ef00e253a39b13cd6f91a9f42f",
     "independent_cold_open": {
       "daemon_exit": 0,
       "logical_upper": {
@@ -59,7 +54,32 @@
         "regular_bytes": 532880873,
         "sha256": "de18538ce16bbaa03122eb6751afa452d0fdf21e8f6cf00490c6d685f32694ba"
       },
-      "recovery_receipt_sha256": "57c845d14d074d63133b75e56f2c8f6e3f0df7058dd59ec85c7ef18ed12e3f27"
+      "recovery_receipt_sha256": "57c845d14d074d63133b75e56f2c8f6e3f0df7058dd59ec85c7ef18ed12e3f27",
+      "rows": {
+        "lexical_rows": 318573,
+        "vector_rows": 131234,
+        "lexical_watermark": 763364,
+        "vector_watermark": 388704
+      },
+      "jobs_match_first_cold_open": true
+    },
+    "stop_acknowledgment": {
+      "state": "draining"
+    },
+    "controller_terminal_sha256": "d3f1d1d4d51c7c6228d8ce6adf2eafed863e53ef00e253a39b13cd6f91a9f42f",
+    "jobs_after_first_cold_open": {
+      "original_job": {
+        "id": "full-original-index-sync-r1",
+        "state": "failed",
+        "error": "PROVIDER_INTERRUPTED",
+        "retrieval_target_seq": 23119806
+      },
+      "active_job": {
+        "id": "full-original-index-resume-nov27-r1",
+        "state": "failed",
+        "error": "PROVIDER_INTERRUPTED",
+        "retrieval_target_seq": 23152769
+      }
     }
   },
   "second_segment": {
