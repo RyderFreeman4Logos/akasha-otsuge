@@ -888,20 +888,35 @@ fn consult_progressive_research_keeps_source_versions_and_workspace_changes() {
 
 #[test]
 fn consult_recognizes_full_context_read_across_pages_and_keeps_holes() {
-    for (scenario, expected) in [
-        ("conclusion_read_pages", "found"),
-        ("conclusion_read_hole", "incomplete"),
+    for (scenario, expected, gaps) in [
+        ("conclusion_read_pages", "found", json!([])),
+        (
+            "conclusion_read_hole",
+            "incomplete",
+            json!(["context_read_budget"]),
+        ),
+        ("conclusion_read_retry_pages", "found", json!([])),
+        (
+            "conclusion_read_partial_retry",
+            "incomplete",
+            json!(["INVALID_ARGUMENT"]),
+        ),
+        (
+            "conclusion_read_wrong_original",
+            "incomplete",
+            json!(["INVALID_ARGUMENT"]),
+        ),
+        (
+            "conclusion_read_interrupted_retry",
+            "incomplete",
+            json!(["INVALID_ARGUMENT"]),
+        ),
     ] {
         let (daemon, event, _) = consult_fixture(scenario);
         let job = named_terminal(&daemon, event);
         assert_eq!(job["state"], "succeeded", "{scenario}: {job}");
         let result = daemon.cli(&["consult", "show", job["id"].as_str().unwrap()]);
         assert_eq!(result["data"]["status"], expected, "{scenario}: {result}");
-        let gaps = if expected == "found" {
-            json!([])
-        } else {
-            json!(["context_read_budget"])
-        };
         assert_eq!(result["data"]["gaps"], gaps);
     }
 }
@@ -1124,8 +1139,8 @@ fn consult_trace_classifies_read_range_rejections() {
         json!({"entries":entries,"omitted":0})
     );
     let public = daemon.cli(&["consult", "show", job["id"].as_str().unwrap()]);
-    assert_eq!(public["data"]["status"], "incomplete");
-    assert_eq!(public["data"]["gaps"], json!(["INVALID_ARGUMENT"]));
+    assert_eq!(public["data"]["status"], "found");
+    assert_eq!(public["data"]["gaps"], json!([]));
 }
 
 #[test]
