@@ -213,10 +213,10 @@ impl<'a> Research<'a> {
         )
     }
 
-    fn conclusion_gaps(
+    fn conclusion_gaps<'g>(
         &self,
-        answer: &crate::adapter::ResearchConclusion,
-        read_gaps: impl IntoIterator<Item = &'static str>,
+        answer: &'g crate::adapter::ResearchConclusion,
+        read_gaps: impl IntoIterator<Item = &'g str>,
     ) -> Result<Vec<String>> {
         let mut gaps = self.gaps.clone();
         if self.incident.is_some() {
