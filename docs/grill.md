@@ -98,9 +98,30 @@ reviewer outputs listed in `job show JOB_ID` with the `show` command above.
 Each report's `answers[].question` identifies its question. Choose a role that
 returned a `decision` for that question with at least one original citation.
 
-```sh
-akasha-otsuge grill choose JOB_ID QUESTION_ID expert --reason 'Try this reversible option first.' --idempotency-key choice-1
+`run.json` below is the saved response to `grill run` or `grill resume`. After
+the job succeeds, read the latest report for the role the principal selected.
+This example chooses its only source-backed decision. If the report contains
+several decisions, select the question that matches the task.
+
+```bash
+set -euo pipefail
+job=$(jq -er '.data.id' run.json)
+role=expert
+akasha-otsuge job show "$job" > discussion.json
+read -r event rev start end < <(jq -er --arg role "$role" '
+  [.data.result.discussion[] | select(.stage.role == $role)] | last | .output |
+  [.event_id,.revision,.start,.end] | @tsv' discussion.json)
+akasha-otsuge show "$event" --revision "$rev" --range "$start" "$end" |
+  jq -e '.data | select(.truncated == false) | .output | fromjson' > report.json
+question=$(jq -er '[.answers[] | select(.kind == "decision" and (.sources | length > 0))] |
+  select(length == 1) | .[0].question' report.json)
+akasha-otsuge grill choose "$job" "$question" "$role" \
+  --reason 'Try this reversible option first.' --idempotency-key "choice-$job" > choice.json
 ```
+
+If the original read is truncated, continue from its returned end and join
+the pieces before parsing the report. Use a distinct key for each choice and
+keep the same input and key for a retry.
 
 The response includes the new `memory_id`, revision and authority. Its draft
 keeps the selected recommendation, conditions, assumptions, strongest
@@ -113,7 +134,8 @@ The same key and input replay the original selection. A competing selection
 for the same scoped question and original inputs conflicts, including after
 `grill resume`. Subsequent corrections use `memory export` and `memory patch`
 on the returned ID with its current revision and the correction's original
-source. To make the revision available to a subsequent topic search, run
+source. See [Apply a correction from the current conversation](editor.md#apply-a-correction-from-the-current-conversation).
+To make the revision available to a subsequent topic search, run
 `index sync --idempotency-key ID` and wait for `job show ID` to report success.
 [Search and index progress](retrieval.md)
 
