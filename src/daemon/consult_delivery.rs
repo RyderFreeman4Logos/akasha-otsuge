@@ -73,7 +73,7 @@ fn the_smallest_scoped_handle_still_fits_its_exact_budget() {
 }
 
 impl Service {
-    fn consult_job(&self, id: &str) -> Result<Job> {
+    pub(super) fn consult_job(&self, id: &str) -> Result<Job> {
         let (_, job) = self.job(id)?;
         if job.consult_plan.is_none() {
             return Err(Error("INVALID_ARGUMENT"));

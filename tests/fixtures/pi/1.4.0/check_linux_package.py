@@ -205,6 +205,7 @@ def exercise(args, root, fixture, rehearsal=None):
         assert json.loads(cli("consult", "receipt", jobs[0])["data"]["output"]) == public
         assert public["status"] == "found" and public["answer"] == MESSAGE
         source, = public["evidence"]
+        assert cli("consult", "user-message", jobs[0]) == dict(job_id=jobs[0], text=MESSAGE, sources=[source])
         original = cli("show", source["event_id"], "--revision", source["revision"], "--range", source["start"], source["end"])
         assert original["output"] == MESSAGE and source["content_sha256"] == hashlib.sha256(MESSAGE.encode()).hexdigest()
         native = list(map(json.loads, history.read_text().splitlines()))

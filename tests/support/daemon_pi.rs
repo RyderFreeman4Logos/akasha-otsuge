@@ -65,6 +65,15 @@ fn pi_registration_binding_and_backfill_survive_restart_with_current_grants() {
         native(&daemon, consult.clone())["data"]["job_id"],
         consult_id
     );
+    let original_turn = daemon.cli(&["consult", "user-message", consult_id])["data"].clone();
+    let user = rows
+        .iter()
+        .find(|r| r["message"]["role"] == "user")
+        .unwrap();
+    assert_eq!(original_turn["text"], user["message"]["content"]);
+    let span = &original_turn["sources"][0];
+    assert_eq!(span["start"], 0);
+    assert_eq!(span["end"], original_turn["text"].as_str().unwrap().len());
     let mut conflict = consult.clone();
     conflict["args"]["hint"] = json!("different intent");
     assert_eq!(
@@ -144,6 +153,10 @@ fn pi_registration_binding_and_backfill_survive_restart_with_current_grants() {
         wait.check(&job["data"]);
         std::thread::sleep(Duration::from_millis(20));
     }
+    assert_eq!(
+        daemon.cli(&["consult", "user-message", consult_id])["data"],
+        original_turn
+    );
     let cancelled = native(
         &daemon,
         json!({"op":"sync","registration":token,"until_entry":"never-arrives"}),
@@ -177,4 +190,14 @@ fn pi_registration_binding_and_backfill_survive_restart_with_current_grants() {
     daemon.cli(&["config", "reload"]);
     daemon.cli(&["access", "revoke"]);
     assert_eq!(native(&daemon, bind)["error"]["code"], "READ_DENIED");
+    let output = daemon
+        .command()
+        .args(["consult", "user-message", consult_id])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&output.stderr).unwrap()["error"]["code"],
+        "READ_DENIED"
+    );
 }

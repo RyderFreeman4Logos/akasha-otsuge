@@ -57,6 +57,7 @@ A binding diagnostic is not a completed Consult.
 
 ```sh
 akasha-otsuge consult show JOB_ID
+akasha-otsuge consult user-message JOB_ID
 akasha-otsuge consult receipt JOB_ID
 akasha-otsuge consult receipt JOB_ID --full
 akasha-otsuge consult original JOB_ID SOURCE_INDEX
@@ -69,6 +70,23 @@ have no final receipt; failures retain their error code. Successful results come
 from the immutable RecallReceipt body and exclude the private plan, execution
 trace and usage. The same handle works after a daemon restart. `job show` retains
 management diagnostics separately.
+
+`consult user-message` reads the user message that prompted a specific
+admitted call. It returns `job_id`, the exact UTF-8 `text` and its immutable
+`sources`. Use the job ID returned by the current native call. The read adds
+no Runner start and works before a research receipt exists. It checks current
+access to the stored invocation, caller workspace, profile and source scope.
+
+Pi 1.4.0 follows the authenticated tool-call entry's parent chain to the
+nearest user message in the same turn. Codex 0.164.0 matches the native turn
+ID and user-text metadata on the captured response item. The read supports a
+single plain-text message up to 4,096 UTF-8 bytes. It checks up to 64 events
+and 64 KiB of raw event data. A capture gap, compaction boundary, ambiguous
+role, attachment or oversized input prevents a partial citation. Claude's
+captured user entry lacks a matching native turn ID. Hermes' export supplies
+no verified turn edge from the tool call to a user entry. Use the
+[Consult or Editor fallback](editor.md#apply-a-correction-from-the-current-conversation)
+in these cases.
 
 For a protocol error, failed runner, incomplete runner, or runner timeout, the
 public error includes `search_fallback`. From a shell with access to the same
@@ -408,7 +426,7 @@ files untouched, and never infers a parent call from JavaScript text.
 The hook configuration uses the official CLI override
 mechanism. SessionStart/Stop schedule incremental native backfill. PreToolUse
 recognizes `akasha-otsuge consult` with an optional JSON-quoted hint, and the
-`consult show/receipt/original` and `job cancel` commands above. Follow-up IDs
+`consult show/receipt/original/user-message` and `job cancel` commands above. Follow-up IDs
 must be Consult job IDs; shell suffixes and identity arguments are rejected.
 The trusted callback binds and submits the initial call, then returns public
 status/result through an atomic per-call file. Follow-ups recheck current

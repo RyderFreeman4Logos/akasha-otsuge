@@ -39,23 +39,37 @@ a new patch against the current head, preserving all earlier revisions.
 ## Apply a correction from the current conversation
 
 After a user corrects a working choice, call the host's Consult tool in that
-same conversation. In Pi, use `akasha_consult` with a hint such as “Use the
-bound context to find the latest event with user visibility. Read that message
-and return its original as the sole evidence.”
-The host binds the call to its native session and turn. The agent saves the
-tool's JSON response as `call.json` and the earlier `grill choose` response as
-`choice.json` in a private working directory.
+same conversation. In Pi, call `akasha_consult({})`. In Codex, run the
+installed hook command `akasha-otsuge consult`. Save this call's response as
+`call.json` and the earlier `grill choose` response as `choice.json` in a
+private working directory. Use the same daemon socket or CLI profile as the
+host. An old job always identifies its own turn, even when its text matches
+the latest message.
 
-Use the same CLI profile and socket as the host. Save the exact visible user
-message as `correction.txt`, preserving line endings. This example checks one
-short message against one returned source. Read the same job again if its
-status is `pending`.
+For a short, plain-text user message on Pi or Codex, read its original
+immediately from the current job. The command works while research is pending
+and after a failure or restart. The agent can save the user's exact visible
+message as `correction.txt`, preserving its UTF-8 bytes and line endings,
+to verify the read.
 
 ```bash
 set -euo pipefail
 job=$(jq -er '.data.job_id' call.json)
 memory=$(jq -er '.data.memory_id' choice.json)
 akasha-otsuge memory export "$memory" > before.json
+akasha-otsuge consult user-message "$job" |
+  jq -e --arg job "$job" --rawfile turn correction.txt '
+    .data | select(.job_id == $job and .text == $turn and (.sources | length) == 1)
+    | .sources[0]' > source.json
+```
+
+For other hosts or a turn the command cannot identify, the Consult researcher
+can use a hint such as “Read the latest user message inside this call's capture
+boundary and return its original as the sole evidence.” When the originating
+job finishes, verify the bytes and the cited event against the bound
+conversation. Read the same job again while its status is `pending`.
+
+```bash
 akasha-otsuge consult show "$job" > result.json
 akasha-otsuge consult original "$job" 0 |
   jq -e --slurpfile result result.json --rawfile turn correction.txt '

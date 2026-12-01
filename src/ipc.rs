@@ -197,6 +197,9 @@ pub enum Command {
     ConsultShow {
         id: String,
     },
+    ConsultUserMessage {
+        id: String,
+    },
     ConsultReceipt {
         id: String,
         #[serde(default)]
