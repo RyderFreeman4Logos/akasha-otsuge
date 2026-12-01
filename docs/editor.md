@@ -7,28 +7,18 @@ before publishing a patch. Original source records are immutable.
 
 ## Export and submit a patch
 
+For feedback in a host session, start with
+[the current conversation](#apply-a-correction-from-the-current-conversation).
+
 ```sh
 akasha-otsuge memory export MEMORY_ID
 akasha-otsuge memory patch patch.json --idempotency-key correction-1
 akasha-otsuge patch show correction-1
 ```
 
-`memory export` returns the latest proposal and its `revision.commit_seq`; this
-can be a pending candidate rather than the currently adopted revision. Copy its
-`record.draft` into the patch and edit only the intended fields:
-
-```json
-{
-  "scope": {"user": "uid:1000", "project": null, "branch_or_version": null, "session": null},
-  "changes": [{"memory_id": "MEMORY_ID", "expected_revision": 42, "draft": {}}],
-  "reason": "The source establishes Linux only; other platforms were not tested.",
-  "evidence": [],
-  "expires_at_ms": 1794000000000
-}
-```
-
-The empty draft/evidence and sample revision/expiry are placeholders, not an
-executable patch. Supply the complete exported draft, actual current revision,
+`memory export` returns the latest proposal and its `revision.commit_seq`. This
+can be a pending candidate. Copy its complete `record.draft` and edit only the
+intended fields. Set `expected_revision` to the exported revision. Supply a
 future Unix-millisecond expiry and verified source spans. Each span identifies
 an event, immutable revision, SHA-256 and exact byte range. A patch needs 1–32
 evidence spans, a nonempty reason of at most 4,096 bytes, and 1–8 distinct targets;
@@ -46,26 +36,92 @@ are rejected; even a direct operator patch uses machine-edit provenance. Use
 the [review commands](review.md) for explicit human confirmation. A rollback is
 a new patch against the current head, preserving all earlier revisions.
 
+## Apply a correction from the current conversation
+
+After a user corrects a working choice, call the host's Consult tool in that
+same conversation. In Pi, use `akasha_consult` with a hint such as “Use the
+bound context to find the latest event with user visibility. Read that message
+and return its original as the sole evidence.”
+The host binds the call to its native session and turn. The agent saves the
+tool's JSON response as `call.json` and the earlier `grill choose` response as
+`choice.json` in a private working directory.
+
+Use the same CLI profile and socket as the host. Save the exact visible user
+message as `correction.txt`, preserving line endings. This example checks one
+short message against one returned source. Read the same job again if its
+status is `pending`.
+
+```bash
+set -euo pipefail
+job=$(jq -er '.data.job_id' call.json)
+memory=$(jq -er '.data.memory_id' choice.json)
+akasha-otsuge memory export "$memory" > before.json
+akasha-otsuge consult show "$job" > result.json
+akasha-otsuge consult original "$job" 0 |
+  jq -e --slurpfile result result.json --rawfile turn correction.txt '
+    .data | select(.truncated == false and .output == $turn and
+                   $result[0].data.evidence == [.reference]) | .reference' > source.json
+```
+
+If the result cites several spans, inspect `.data.evidence[]`. For a
+`result_budget` gap, get the full list from `consult receipt "$job" --full` at
+`.data.data.record.sources[]`. Use each span's `event_id`, `revision`, `start`
+and `end` with `show EVENT --revision REV --range START END` to read its bytes.
+Continue a truncated read from its returned end. Use only verified ranges for
+the user's message. A repeated quotation can have identical text in another
+event. If the source is missing or ambiguous, use the Editor below.
+The scoped search in a failed Consult's `search_fallback` can find an existing
+decision. A new chat message needs a read from the bound conversation.
+
+This template changes the claim when its existing conditions still apply.
+Update stale conditions according to the user's correction and keep unverified
+engineering qualifications in `assumptions`. Check the rationale against the
+corrected decision.
+
+```bash
+set -euo pipefail
+job=$(jq -er '.data.job_id' call.json)
+claim='Use TSV with a key/value header for the operations spreadsheet and JSON for application clients.'
+jq --arg claim "$claim" --slurpfile source source.json '
+  .data | {scope: .record.draft.scope,
+    changes: [{memory_id: .revision.key.id, expected_revision: .revision.commit_seq,
+      draft: (.record.draft | .claim = $claim | .source_spans += [$source[0]])}],
+    reason: $claim, evidence: $source, expires_at_ms: ((now + 3600) * 1000 | floor)}' \
+  before.json > patch.json
+key="correct-${job#consult/}"
+akasha-otsuge memory patch patch.json --idempotency-key "$key"
+akasha-otsuge patch show "$key"
+```
+
+Keep the saved patch and key for retries. If the target revision changed,
+export it again and review the new head before preparing a new patch.
+For a subsequent topic search, run `index sync` and wait for its job to succeed.
+
 ## Ask a configured Runner to investigate
 
-Configure a named [executor](configuration.md), then supply feedback JSON:
+An admitted Consult that fails still has a bound invocation. The Editor can
+read the original user message within that capture boundary. If the host
+returned an error before admission, resolve the error and retry the host tool.
 
-```json
-{
-  "invocation_id": "BOUND_INVOCATION_ID",
-  "executor": "editor",
-  "targets": [{"memory_id": "MEMORY_ID", "expected_revision": 42}],
-  "feedback": "Check the platform claim against the build evidence and notes.rs.",
-  "expires_at_ms": 1794000000000
-}
+With the current call and target files above, use a configured named
+[executor](configuration.md). This example assumes an executor named `editor`.
+
+```bash
+set -euo pipefail
+job=$(jq -er '.data.job_id' call.json)
+akasha-otsuge job show "$job" > bound.json
+jq --slurpfile bound bound.json --rawfile turn correction.txt '
+  .data | {invocation_id: $bound[0].data.consult_plan.invocation_id,
+    executor: "editor", targets: [{memory_id: .revision.key.id,
+      expected_revision: .revision.commit_seq}], feedback: $turn,
+    expires_at_ms: ((now + 3600) * 1000 | floor)}' before.json > feedback.json
+akasha-otsuge editor run feedback.json --idempotency-key "investigate-${job#consult/}" > editor.json
+editor_job=$(jq -er '.data.id' editor.json)
+akasha-otsuge job show "$editor_job"
 ```
 
-```sh
-akasha-otsuge editor run feedback.json --idempotency-key investigation-1
-akasha-otsuge job show EDITOR_JOB_ID
-akasha-otsuge job cancel EDITOR_JOB_ID
-akasha-otsuge patch show EDITOR_JOB_ID
-```
+Use `job cancel "$editor_job"` to cancel an investigation. When the Editor
+applies a patch, `patch show "$editor_job"` returns its audit record.
 
 Use an existing verified invocation. Its identity, workspace and scope come from
 the stored Caller binding; feedback cannot replace them. The job pins the
