@@ -28,25 +28,28 @@ pub(super) async fn finish(
     if checked {
         response["data"] = json!({"job_id":id});
     }
-    let read = ipc::wait_job(timeout, async || {
-        let now = ipc::now_ms()?;
-        ipc::call(
-            socket,
-            &Request {
-                protocol_version: ipc::VERSION,
-                request_id: format!("follow/{}/{now}", std::process::id()),
-                deadline_ms: Some(now + ipc::TRANSPORT_TIMEOUT.as_millis() as u64),
-                command: if grill {
-                    Command::GrillAnswers { job_id: id.clone() }
-                } else {
-                    Command::JobShow {
-                        id: id.clone(),
-                        check_selected: checked,
-                    }
+    let read = ipc::wait_job(timeout, || {
+        let id = id.clone();
+        async move {
+            let now = ipc::now_ms()?;
+            ipc::call(
+                socket,
+                &Request {
+                    protocol_version: ipc::VERSION,
+                    request_id: format!("follow/{}/{now}", std::process::id()),
+                    deadline_ms: Some(now + ipc::TRANSPORT_TIMEOUT.as_millis() as u64),
+                    command: if grill {
+                        Command::GrillAnswers { job_id: id }
+                    } else {
+                        Command::JobShow {
+                            id,
+                            check_selected: checked,
+                        }
+                    },
                 },
-            },
-        )
-        .await
+            )
+            .await
+        }
     })
     .await?;
     if read["data"]["state"].is_null() {

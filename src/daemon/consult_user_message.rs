@@ -29,8 +29,13 @@ impl Service {
                     )
                     .await?;
                 if let Some(sync) = receipt["sync_job_id"].as_str() {
-                    let read = ipc::wait_job(Duration::from_secs(2), async || {
-                        Ok(json!({"data":self.show_job(sync,false).await?}))
+                    let read = ipc::wait_job(Duration::from_secs(2), || {
+                        let service = Arc::clone(self);
+                        let sync = sync.to_owned();
+                        async move {
+                            let data = service.show_job(&sync, false).await?;
+                            Ok(json!({"data": data}))
+                        }
                     })
                     .await?;
                     receipt["sync_state"] = read["data"]["state"].clone();
