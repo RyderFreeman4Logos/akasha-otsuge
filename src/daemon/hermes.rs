@@ -193,7 +193,7 @@ impl Service {
                         .await;
                 }
                 if current {
-                    return service.current_user_message(&bound).await;
+                    return Ok(service.current_turn_by_id(bound.id()).await?.1);
                 }
                 Ok(serde_json::to_value(bound.diagnostic())?)
             } else {

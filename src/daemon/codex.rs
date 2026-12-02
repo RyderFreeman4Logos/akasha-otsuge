@@ -124,7 +124,7 @@ impl Service {
                             )
                             .await?;
                     if current {
-                        return service.current_user_message(&invocation).await;
+                        return Ok(service.current_turn_by_id(invocation.id()).await?.1);
                     }
                     Ok(serde_json::to_value(invocation.diagnostic())?)
                 }
