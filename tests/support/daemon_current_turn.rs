@@ -187,3 +187,35 @@ fn current_turn_reads_four_native_captures_without_creating_a_job() {
         );
     }
 }
+
+#[test]
+fn consult_job_original_keeps_the_four_registered_native_anchors() {
+    for host in ["pi", "codex", "claude", "hermes"] {
+        let mut daemon = Daemon::new();
+        daemon.configure(&format!("[access]\nread_roots=[{:?}]\n", daemon.root));
+        daemon.start();
+        let mut event = current_event(&daemon, host);
+        let path = daemon.root.join(format!("{host}.jsonl"));
+        let native_call = std::fs::read_to_string(&path)
+            .unwrap()
+            .replace("akasha_current_turn", "akasha_consult")
+            .replace(
+                "mcp__akasha-otsuge__current_turn",
+                "mcp__akasha-otsuge__consult",
+            )
+            .replace("akasha-otsuge current-turn", "akasha-otsuge consult");
+        std::fs::write(path, native_call).unwrap();
+        event["op"] = json!("consult");
+        event["args"] = json!({});
+        let response = native(&daemon, host, event);
+        let data = &response["data"];
+        let id = data["job_id"]
+            .as_str()
+            .or_else(|| data["id"].as_str())
+            .unwrap_or_else(|| panic!("{host}: {response}"));
+        let original = daemon.cli(&["consult", "user-message", id]);
+        assert_eq!(original["data"]["text"], TEXT, "{host}: {original}");
+        assert_eq!(original["data"]["job_id"], id);
+        assert_eq!(original["data"]["sources"][0]["end"], TEXT.len());
+    }
+}
