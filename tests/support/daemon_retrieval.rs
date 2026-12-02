@@ -338,6 +338,114 @@ fn keyword_search_is_scoped_persistent_and_archives_exact_output() {
 }
 
 #[test]
+fn lost_original_show_response_identifies_the_authorized_replay() {
+    let mut daemon = Daemon::new();
+    seed_records(&daemon, &[("original", Some("alpha"), "A中Z")], 1);
+    daemon.start();
+    let memory = daemon.cli(&["memory", "export", "original"]);
+    let revision = memory["data"]["record"]["draft"]["source_spans"][0]["revision"].to_string();
+    let args = [
+        "show",
+        "original",
+        "--revision",
+        &revision,
+        "--range",
+        "1",
+        "4",
+    ];
+    let invoke = |proxy: &std::path::Path| {
+        daemon
+            .command()
+            .arg("--socket")
+            .arg(proxy)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let socket = daemon.socket();
+    let proxy = daemon.root.join("write-fails.sock");
+    let listener = std::os::unix::net::UnixListener::bind(&proxy).unwrap();
+    let greeting_only = std::thread::spawn(move || {
+        let (mut client, _) = listener.accept().unwrap();
+        // Reject the first client write, but deliver the authentic greeting.
+        client.shutdown(std::net::Shutdown::Read).unwrap();
+        let mut service = UnixStream::connect(socket).unwrap();
+        send(&mut client, &receive(&mut service));
+    });
+    let before_send = invoke(&proxy);
+    greeting_only.join().unwrap();
+    assert_eq!(before_send.status.code(), Some(1));
+    assert!(before_send.stdout.is_empty());
+    let failure: Value = serde_json::from_slice(&before_send.stderr).unwrap();
+    assert_eq!(failure["error"]["code"], "IO_ERROR");
+    assert!(failure["error"].get("recovery").is_none());
+
+    let interrupt = |prepared| {
+        let proxy = daemon.root.join(format!("proxy-{prepared}.sock"));
+        let listener = std::os::unix::net::UnixListener::bind(&proxy).unwrap();
+        let socket = daemon.socket();
+        let dropped = std::thread::spawn(move || {
+            let (mut client, _) = listener.accept().unwrap();
+            let mut service = UnixStream::connect(socket).unwrap();
+            send(&mut client, &receive(&mut service));
+            let request = receive(&mut client);
+            if prepared {
+                send(&mut service, &request);
+                let reply = receive(&mut service);
+                assert_eq!(reply["data"]["receipt_id"], request["request_id"]);
+                assert_eq!(reply["data"]["output"], "中");
+            }
+            // Discard the response before any bytes reach the CLI.
+            request["request_id"].as_str().unwrap().to_owned()
+        });
+        let output = invoke(&proxy);
+        let sent_id = dropped.join().unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        assert!(output.stdout.is_empty());
+        let failure: Value = serde_json::from_slice(&output.stderr).unwrap();
+        assert_eq!(failure["error"]["code"], "IO_ERROR");
+        assert_eq!(failure["request_id"], sent_id);
+        assert_eq!(failure["error"]["recovery"]["commit_status"], "unconfirmed");
+        let receipt = failure["error"]["recovery"]["receipt_id"].as_str().unwrap();
+        assert_eq!(receipt, sent_id);
+        assert_eq!(
+            failure["error"]["recovery"]["command"],
+            json!(["receipt", "replay", receipt])
+        );
+        receipt.to_owned()
+    };
+    let replay = |receipt: &str| {
+        daemon
+            .command()
+            .args(["receipt", "replay", receipt])
+            .output()
+            .unwrap()
+    };
+    let prepared = interrupt(true);
+    let recovered = replay(&prepared);
+    assert!(recovered.status.success());
+    assert_eq!(recovered.stdout, "中".as_bytes());
+    assert!(recovered.stderr.is_empty());
+
+    let missing = replay(&interrupt(false));
+    assert_eq!(missing.status.code(), Some(1));
+    assert!(missing.stdout.is_empty());
+    let error: Value = serde_json::from_slice(&missing.stderr).unwrap();
+    assert_eq!(error["error"]["code"], "RECEIPT_NOT_FOUND");
+
+    let grant = daemon.root.join("other-scope.json");
+    std::fs::write(&grant, serde_json::to_vec(&scope("beta")).unwrap()).unwrap();
+    daemon.cli(&["access", "grant", grant.to_str().unwrap()]);
+    let denied = replay(&prepared);
+    assert_eq!(denied.status.code(), Some(1));
+    assert!(denied.stdout.is_empty());
+    let error: Value = serde_json::from_slice(&denied.stderr).unwrap();
+    assert_eq!(error["error"]["code"], "READ_DENIED");
+    daemon.cli(&["daemon", "stop"]);
+    daemon.wait();
+}
+
+#[test]
 fn original_ranges_preserve_utf8_budget_receipt_and_live_permission() {
     let mut daemon = Daemon::new();
     daemon.configure("[retrieval]\nmax_original_chars=1");

@@ -526,7 +526,12 @@ pub(crate) async fn write(stream: &mut UnixStream, value: &impl Serialize) -> Re
     Ok(())
 }
 
-async fn exchange(path: &Path, request: &Request) -> Result<(UnixStream, Value)> {
+async fn exchange(
+    path: &Path,
+    request: &Request,
+    request_sent: &mut bool,
+) -> Result<(UnixStream, Value)> {
+    *request_sent = false;
     tokio::time::timeout(TRANSPORT_TIMEOUT, async {
         let mut stream = UnixStream::connect(path)
             .await
@@ -545,6 +550,7 @@ async fn exchange(path: &Path, request: &Request) -> Result<(UnixStream, Value)>
             ));
         }
         write(&mut stream, request).await?;
+        *request_sent = true;
         let result: Value = read(&mut stream).await?;
         if result["schema_version"] != VERSION
             || result["request_id"].as_str() != Some(&request.request_id)
@@ -559,7 +565,16 @@ async fn exchange(path: &Path, request: &Request) -> Result<(UnixStream, Value)>
 }
 
 pub async fn call(path: &Path, request: &Request) -> Result<Value> {
-    Ok(exchange(path, request).await?.1)
+    call_tracking_send(path, request, &mut false).await
+}
+
+/// Record whether the entire request frame was sent before a transport failure.
+pub async fn call_tracking_send(
+    path: &Path,
+    request: &Request,
+    request_sent: &mut bool,
+) -> Result<Value> {
+    Ok(exchange(path, request, request_sent).await?.1)
 }
 
 #[derive(Serialize, Deserialize)]
@@ -575,7 +590,7 @@ pub async fn replay(
     request: &Request,
     emit: impl FnOnce(&[u8]) -> Result<()>,
 ) -> Result<Value> {
-    let (mut stream, response) = exchange(path, request).await?;
+    let (mut stream, response) = exchange(path, request, &mut false).await?;
     if response.get("error").is_some() {
         return Ok(response);
     }
