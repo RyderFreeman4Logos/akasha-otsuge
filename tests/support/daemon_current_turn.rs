@@ -396,7 +396,10 @@ fn native_decisions_check_recorded_arguments_and_return_a_fresh_revision() {
         let mut other = event.clone();
         other["action"]["claim"] = json!("Use YAML instead.");
         let denied = native(&daemon, host, other);
-        assert!(denied["error"]["code"].is_string(), "{host}: {denied}");
+        assert_eq!(
+            denied["error"]["code"], "BINDING_CONFLICT",
+            "{host}: {denied}"
+        );
         assert_eq!(
             daemon.cli(&["memory", "export", "format"])["data"]["revision"]["commit_seq"],
             before
@@ -468,6 +471,13 @@ fn native_decisions_check_recorded_arguments_and_return_a_fresh_revision() {
             native(&daemon, host, event.clone())["data"]["revision"],
             receipt["revision"]
         );
+        let different_root = daemon.root.join("other");
+        std::fs::create_dir(&different_root).unwrap();
+        daemon.configure(&format!(
+            "[access]\nread_roots=[{different_root:?}]\n[review]\nmode='automatic'\n"
+        ));
+        daemon.cli(&["config", "reload"]);
+        assert_eq!(command_error(&daemon, &args), "READ_DENIED");
         daemon.cli(&["access", "revoke"]);
         assert_eq!(native(&daemon, host, event)["error"]["code"], "READ_DENIED");
     }

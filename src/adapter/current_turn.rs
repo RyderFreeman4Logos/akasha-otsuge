@@ -291,6 +291,43 @@ mod tests {
     use super::*;
 
     #[test]
+    fn historical_decision_ids_reject_changed_arguments_in_each_native_format() {
+        use crate::adapter::CallerDecision;
+        let original =
+            json!({"action":"correct","memory_id":"format","revision":2,"claim":"Use TSV"});
+        let action: CallerDecision = serde_json::from_value(original.clone()).unwrap();
+        let operation = action.operation().unwrap();
+        let mut edited = original.clone();
+        edited["claim"] = json!("Use CSV");
+        for (host, native_host) in [
+            (Host::Pi, "pi"),
+            (Host::Hermes, "hermes"),
+            (Host::ClaudeCode, "claude"),
+        ] {
+            let invocation = operation.invocation_id(format!("{native_host}/historical-call"));
+            let message = |args: &Value| match host {
+                Host::Pi => {
+                    json!({"message":{"content":[{"type":"toolCall","id":"call","name":"akasha_decision","arguments":args}]}})
+                }
+                Host::Hermes => {
+                    json!({"tool_calls":[{"type":"function","id":"call","function":{"name":"akasha_decision","arguments":args.to_string()}}]})
+                }
+                Host::ClaudeCode => {
+                    json!({"message":{"content":[{"type":"tool_use","id":"call","name":"mcp__akasha-otsuge__decision","input":args}]}})
+                }
+                Host::Codex => unreachable!(),
+            };
+            verify_recorded_action(host, &message(&original), "call", &invocation).unwrap();
+            assert_eq!(
+                verify_recorded_action(host, &message(&edited), "call", &invocation)
+                    .unwrap_err()
+                    .code,
+                "BINDING_CONFLICT"
+            );
+        }
+    }
+
+    #[test]
     fn pi_user_originals_require_plain_text_and_contiguous_tool_calls() {
         let mut user = json!({"type":"message", "message":{"role":"user","content":[{"type":"text","text":"same bytes"}]}});
         assert_eq!(
