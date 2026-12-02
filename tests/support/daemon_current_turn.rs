@@ -267,8 +267,9 @@ fn bound_correction_is_idempotent_and_scoped_and_recall_reads_the_synced_revisio
     // Seed two historical sync outcomes and replay the original committed correction.
     use akasha_otsuge::storage::{Change, CommitRequest, RecordKey, RecordKind, Storage};
     use sha2::{Digest, Sha256};
+    let hash = |id: &str| akasha_otsuge::capture::encode_hex(&Sha256::digest(id.as_bytes()));
     let sync = corrected["sync_job_id"].as_str().unwrap();
-    let retry = format!("decision-sync/retry/{:x}", Sha256::digest(sync.as_bytes()));
+    let retry = format!("decision-sync/retry/{}", hash(sync));
     daemon.cli(&["daemon", "stop"]);
     daemon.wait();
     extraction_tests::runtime().block_on(async {
@@ -277,7 +278,7 @@ fn bound_correction_is_idempotent_and_scoped_and_recall_reads_the_synced_revisio
             .unwrap();
         let job_key = |id: &str| RecordKey {
             kind: RecordKind::Job,
-            id: format!("daemon-job/{:x}", Sha256::digest(id.as_bytes())),
+            id: format!("daemon-job/{}", hash(id)),
         };
         let first = store.current(&job_key(sync)).unwrap().unwrap();
         let mut job: Value = serde_json::from_str(&first.content).unwrap();
