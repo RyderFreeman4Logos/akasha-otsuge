@@ -411,7 +411,21 @@ fn native_decision_recall_returns_the_checked_project_choice_without_starting_a_
             native(&daemon, host, changed)["error"]["code"],
             "BINDING_CONFLICT"
         );
-        let read = native(&daemon, host, event.clone());
+        let mut read = native(&daemon, host, event.clone());
+        if let Some(command) = read["data"]["resume_command"].as_array() {
+            let id = read["data"]["job_id"].as_str().unwrap();
+            assert_eq!(
+                command,
+                json!(["akasha-otsuge", "job", "show", id, "--check-selected"])
+                    .as_array()
+                    .unwrap()
+            );
+            assert_eq!(
+                extraction_tests::finished(&daemon, id)["state"],
+                "succeeded"
+            );
+            read = native(&daemon, host, event.clone());
+        }
         assert_eq!(read["data"]["state"], "succeeded", "{host}: {read}");
         let result = &read["data"]["result"];
         assert!(result["checked_at_seq"].is_u64());
