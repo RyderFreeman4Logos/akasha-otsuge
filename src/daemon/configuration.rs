@@ -182,10 +182,6 @@ impl Service {
         })
         .await
     }
-    pub(super) async fn config_status(&self) -> Result<Value> {
-        let _guard = self.admission.lock().await;
-        Ok(self.config.status()?)
-    }
     pub(super) fn validate(&self) -> Result<Value> {
         let input = config::read_file(&self.config_path)?;
         let active = self.config.pin();
