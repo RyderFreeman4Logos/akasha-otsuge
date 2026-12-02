@@ -297,6 +297,17 @@ impl Service {
         };
         self.index_epoch.fetch_add(1, Ordering::Release);
         let _epoch = IndexBuild(&self.index_epoch);
+        let backlog = Index::remaining_sync(&self.storage, config.resolved(), target, false)?;
+        let check = || {
+            self.authorize_index_work(id, workflow)?;
+            self.storage
+                .check_index_space(&config.resolved().config().paths.data_dir)
+        };
+        let mut lexical_mode =
+            crate::retrieval::SyncMode::for_backlog(backlog, backlog == target, &check);
+        let mut vector_mode =
+            crate::retrieval::SyncMode::for_backlog(backlog, backlog == target, &check);
+        let bulk = lexical_mode.bulk();
         let mut windows_since_maintenance = 0u8;
         let mut pruned_versions = [None, None];
         loop {
@@ -317,7 +328,13 @@ impl Service {
             self.storage
                 .check_index_space(&config.resolved().config().paths.data_dir)?;
             let mut progress = index
-                .sync_batch(&self.storage, target, config.generation(), &authorize)
+                .sync_window(
+                    &self.storage,
+                    target,
+                    config.generation(),
+                    &mut lexical_mode,
+                    &authorize,
+                )
                 .await?;
             // Keep the writer's pinned vector even if a search opens another generation.
             let vector = if config.resolved().config().retrieval.embedding.is_some() {
@@ -333,6 +350,7 @@ impl Service {
                             target,
                             config,
                             &self.providers,
+                            &mut vector_mode,
                             workflow,
                             || self.model_cancelled(id),
                             &authorize,
@@ -357,7 +375,7 @@ impl Service {
                     self.authorize_index_work(id, workflow)
                 };
                 index
-                    .maintain_tables(vector.as_deref(), &authorize_native)
+                    .maintain_tables(vector.as_deref(), bulk, &authorize_native)
                     .await?;
                 windows_since_maintenance = 0;
                 if index.is_pending() {
@@ -467,68 +485,74 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[tokio::test]
-    async fn metadata_only_windows_prune_on_the_first_and_last_idle_window() {
+    async fn metadata_only_windows_prune_at_the_incremental_or_bulk_cadence() {
         use rustix::fs::inotify::{self, CreateFlags, ReadFlags, WatchFlags};
 
         let (fixture, service, _) = fixture("idle-pruning", "").await;
-        for i in 0..2050 {
-            let id = format!("metadata-{i}");
+        for (entries, expected_visits) in [(2050, 1), (1050, 2)] {
+            for i in 0..entries {
+                let id = format!("metadata-{entries}-{i}");
+                service
+                    .storage
+                    .commit(&CommitRequest {
+                        request_id: id.clone(),
+                        config_generation: 1,
+                        policy_revision: None,
+                        changes: vec![Change {
+                            key: RecordKey {
+                                kind: RecordKind::State,
+                                id,
+                            },
+                            expected_revision: None,
+                            content: "metadata".into(),
+                        }],
+                    })
+                    .await
+                    .unwrap();
+            }
+            let id = if entries == 2050 {
+                "bulk-sync"
+            } else {
+                "online-sync"
+            };
             service
-                .storage
-                .commit(&CommitRequest {
-                    request_id: id.clone(),
-                    config_generation: 1,
-                    policy_revision: None,
-                    changes: vec![Change {
-                        key: RecordKey {
-                            kind: RecordKind::State,
-                            id,
-                        },
-                        expected_revision: None,
-                        content: "metadata".into(),
-                    }],
-                })
+                .submit_retrieval(id.into(), RetrievalRequest::Sync)
                 .await
                 .unwrap();
-        }
-        let id = "metadata-sync";
-        service
-            .submit_retrieval(id.into(), RetrievalRequest::Sync)
-            .await
+            assert!(service.claim(id, 0).await.unwrap());
+            let workflow = Deadline::start(
+                crate::config::deadline::Layer::Workflow,
+                Duration::from_secs(30),
+                None,
+            )
             .unwrap();
-        assert!(service.claim(id, 0).await.unwrap());
-        let workflow = Deadline::start(
-            crate::config::deadline::Layer::Workflow,
-            Duration::from_secs(30),
-            None,
-        )
-        .unwrap();
-        drop(service.retrieval_index(id, &workflow).await.unwrap());
+            drop(service.retrieval_index(id, &workflow).await.unwrap());
 
-        // Only Lance's recursive prune visits this fresh, unreferenced directory.
-        let probe = fixture
-            .0
-            .join("data/search/memory_lexical_v1.lance/data/idle-probe");
-        fs::create_dir_all(&probe).unwrap();
-        let fd = inotify::init(CreateFlags::NONBLOCK).unwrap();
-        inotify::add_watch(&fd, &probe, WatchFlags::OPEN | WatchFlags::CLOSE_NOWRITE).unwrap();
-        let result = service.retrieval_result(id, &workflow).await.unwrap();
-        assert!(result["lexical_watermark"].as_u64().unwrap() > 2048);
-        let mut buf = [std::mem::MaybeUninit::uninit(); 256];
-        let mut events = inotify::Reader::new(fd, &mut buf);
-        let mut visits = 0;
-        loop {
-            match events.next() {
-                Ok(event) => {
-                    visits +=
-                        usize::from(event.events().contains(ReadFlags::OPEN | ReadFlags::ISDIR))
+            // Only Lance's recursive prune visits this fresh, unreferenced directory.
+            let probe = fixture
+                .0
+                .join("data/search/memory_lexical_v1.lance/data/idle-probe");
+            fs::create_dir_all(&probe).unwrap();
+            let fd = inotify::init(CreateFlags::NONBLOCK).unwrap();
+            inotify::add_watch(&fd, &probe, WatchFlags::OPEN | WatchFlags::CLOSE_NOWRITE).unwrap();
+            let result = service.retrieval_result(id, &workflow).await.unwrap();
+            assert!(result["lexical_watermark"].as_u64().unwrap() >= entries);
+            let mut buf = [std::mem::MaybeUninit::uninit(); 256];
+            let mut events = inotify::Reader::new(fd, &mut buf);
+            let mut visits = 0;
+            loop {
+                match events.next() {
+                    Ok(event) => {
+                        visits +=
+                            usize::from(event.events().contains(ReadFlags::OPEN | ReadFlags::ISDIR))
+                    }
+                    Err(rustix::io::Errno::AGAIN) => break,
+                    Err(error) => panic!("inotify read failed: {error}"),
                 }
-                Err(rustix::io::Errno::AGAIN) => break,
-                Err(error) => panic!("inotify read failed: {error}"),
             }
+            assert_eq!(visits, expected_visits);
         }
         service.close(Ok(())).await.unwrap();
-        assert_eq!(visits, 2);
     }
 
     #[tokio::test]

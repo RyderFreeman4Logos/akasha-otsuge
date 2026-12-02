@@ -1,0 +1,448 @@
+{
+  "admission": {
+    "binaries": {
+      "auditor": "5d8344ce424ed47c827ae9bf563aff2cbd2ffbec7d9f5c2b638f7d5f930865ee",
+      "baseline": "2c9449408cad58b8c5deed5e0f134f186ec2caa772b0313a1f93a607dc4b2dfe",
+      "candidate": "2758d3c429acc1c4d3eab9ddc2acb3a6df4907fab80a37d559649ce9b654a453",
+      "seeder": "2f721520786b2b6a29b9c7989ef63bae8f4f4340224d2a2eff2e09ef869dd952"
+    },
+    "first": "candidate",
+    "rows": 65536,
+    "scripts": {
+      "bulk_prefix.py": "3d24a763f6028868fefb9ececf2a4efaf5e0eb11805787313dc8e2e5cda4d617",
+      "precomputed.py": "494e3afe8ea66f8084751c6231ba80aa4128f31ba899cc2aecc46519d0987cc2",
+      "prepare_corpus.py": "0218ccfe3db90314683fccf7d914290d5c2a890ba330d8933f4aed5d0d3f8e56"
+    },
+    "started_unix_s": 1796198340.1134484
+  },
+  "baseline_commit": "c46cb56d15d989b0636af3dea4c0aca0ce753b7d",
+  "candidate_commit": "18459a2",
+  "controller_commit": "daa7745",
+  "inputs": {
+    "dimensions": 1536,
+    "model": "retained-dbpedia-1536",
+    "repository": "Qdrant/dbpedia-entities-openai3-text-embedding-3-large-1536-1M",
+    "revision": "4a9731217921bc476a0f03544f11f22ae4903fa5",
+    "rows": 65536,
+    "sources": [
+      {
+        "layout": "dbpedia",
+        "path": "vectors-00000.parquet",
+        "sha256": "27519d7104c8ac6d0f51ac18e8ac23b29d67cbab8465bc3302b458ca3dcbbb78",
+        "size": 367354366
+      },
+      {
+        "layout": "dbpedia",
+        "path": "vectors-00001.parquet",
+        "sha256": "26c2339d6318674a8e12cb95efc09bc7447fe87513f52dcd40155af74f6389a3",
+        "size": 367384973
+      }
+    ]
+  },
+  "metrics": {
+    "baseline": {
+      "before_allocated_bytes": 221212672,
+      "build_poll_timeouts": 0,
+      "build_seconds": 3071.289013568312,
+      "closed_allocated_bytes": 1141141504,
+      "closed_index_bytes": 863330304,
+      "closed_ledger_and_native_indexes": {
+        "mode": "incremental",
+        "tables": [
+          {
+            "coverage": {
+              "body_idx": {
+                "indexed_rows": 65536,
+                "unindexed_rows": 0
+              },
+              "key_idx": {
+                "indexed_rows": 65536,
+                "unindexed_rows": 0
+              },
+              "scope_idx": {
+                "indexed_rows": 65536,
+                "unindexed_rows": 0
+              }
+            },
+            "generation": "lexical-icu-v1",
+            "indexed": 65536,
+            "memories": 65536,
+            "native_index": "FTS",
+            "native_version": 4486,
+            "range_records": 0,
+            "sequences": 131078
+          },
+          {
+            "coverage": {
+              "key_idx": {
+                "indexed_rows": 65531,
+                "unindexed_rows": 0
+              },
+              "scope_idx": {
+                "indexed_rows": 65531,
+                "unindexed_rows": 0
+              },
+              "vector_idx": {
+                "indexed_rows": 65531,
+                "unindexed_rows": 0
+              }
+            },
+            "generation": "6f711e7d516869094f9548b6456feb320e416915adef2c6520499a74894467b9",
+            "indexed": 65531,
+            "memories": 65536,
+            "native_index": "IVF_FLAT",
+            "native_version": 4491,
+            "range_records": 0,
+            "sequences": 131078
+          }
+        ]
+      },
+      "daemon_max_rss_bytes": 354660352,
+      "embedding_requests": 29056,
+      "first_observed_ivf": {
+        "indexed_rows": 15,
+        "physical_rows": 95,
+        "seconds": 5.183677070774138,
+        "tail_rows": 80
+      },
+      "ivf_coverage_samples_sha256": "169f8a75b9af977ad84e5c95e6f97fbd61558920af4802db52ef96903d81c5d8",
+      "later_native_transactions": {
+        "lexical": {
+          "appends": [],
+          "observed_version": 18
+        },
+        "vector": {
+          "appends": [],
+          "observed_version": 17
+        }
+      },
+      "live_after_allocated_bytes": 1141141504,
+      "logical_text_and_float32_bytes": 425385245,
+      "native_versions_after_first_published_prefix": {
+        "lexical": 11,
+        "vector": 10
+      },
+      "observed_native_ivf_coverage_changes": [
+        {
+          "indexed_rows": 15,
+          "physical_rows": 95,
+          "seconds": 5.183677070774138,
+          "tail_rows": 80
+        },
+        {
+          "indexed_rows": 65018,
+          "physical_rows": 65226,
+          "seconds": 3054.9221220957115,
+          "tail_rows": 208
+        }
+      ],
+      "observed_pair_stream_sha256": "5514efeb5d097cc172fb3edfac0d069c980a7d9cf9636cec1a261712a7637414",
+      "pair_multiset_sha256": "65909f9158f9f9e0f2a26b1e3085a67c42bfaa1b385bce122b4346ef4b4ef3ea",
+      "peak_memory_events": {
+        "high": "4816",
+        "low": "0",
+        "max": "0",
+        "oom": "0",
+        "oom_group_kill": "0",
+        "oom_kill": "0"
+      },
+      "process_write_bytes": 3837865984,
+      "reopened_scope_witnesses": [
+        {
+          "id": "corpus/c630b209953b543d18c7e949b9a1393bb679f1f6bda2effe33a70cb02fa9e68b/0",
+          "partition": "p0",
+          "revision": 25
+        },
+        {
+          "id": "corpus/38a7a78f7607aef0d9b1bda44236beac00552b52e9aaa7d970ace96246dcfaf5/0",
+          "partition": "p1",
+          "revision": 15
+        },
+        {
+          "id": "corpus/bdb21f0bcd4f419d56bc4da11e4c713f6000c17230176e8399d39fdc0056aeb5/0",
+          "partition": "p2",
+          "revision": 23
+        },
+        {
+          "id": "corpus/5371417ee325fda6ba0845a58c5bee0d88800b17b30b4da0bba59fa6a93f40de/0",
+          "partition": "p3",
+          "revision": 3
+        },
+        {
+          "id": "corpus/7297cef3a6cadf4583edafed3df69276e0aba0a15b566abea186b00885d03486/0",
+          "partition": "p4",
+          "revision": 17
+        },
+        {
+          "id": "corpus/5e9fd0ca6892032814273ef9cc8a4165a240e2fd8f85a80b77f4ba99a0272b94/0",
+          "partition": "p5",
+          "revision": 21
+        },
+        {
+          "id": "corpus/8ce36a62b5684232b6bb9605c61cafa0c054d54ed49e8ed86085e3008ba73896/0",
+          "partition": "p6",
+          "revision": 7
+        },
+        {
+          "id": "corpus/c9238fbb456d1feb1bf986ed57d07c91b1b852d2cbf3870901ef9c5f5b0cd6fe/0",
+          "partition": "p7",
+          "revision": 5
+        }
+      ],
+      "rows": 65536,
+      "rows_per_s": 21.338271882091092,
+      "sample_count": 3032,
+      "samples_sha256": "46179bf63f8b61d6cc7e1226829702c9e05c7e5c96db5ed476ac0be0ae966ad3",
+      "vectors": 65531,
+      "wal_bytes_after_closed_audit": 167936,
+      "write_bytes_per_logical_byte": 9.022094746140056
+    },
+    "candidate": {
+      "before_allocated_bytes": 221212672,
+      "build_poll_timeouts": 0,
+      "build_seconds": 819.2809299584478,
+      "closed_allocated_bytes": 1088471040,
+      "closed_index_bytes": 866193408,
+      "closed_ledger_and_native_indexes": {
+        "mode": "bulk",
+        "tables": [
+          {
+            "coverage": {
+              "body_idx": {
+                "indexed_rows": 65536,
+                "unindexed_rows": 0
+              },
+              "key_idx": {
+                "indexed_rows": 65536,
+                "unindexed_rows": 0
+              },
+              "scope_idx": {
+                "indexed_rows": 65536,
+                "unindexed_rows": 0
+              }
+            },
+            "generation": "lexical-icu-v1",
+            "indexed": 65536,
+            "memories": 65536,
+            "native_index": "FTS",
+            "native_version": 270,
+            "range_records": 65,
+            "sequences": 131078
+          },
+          {
+            "coverage": {
+              "key_idx": {
+                "indexed_rows": 65531,
+                "unindexed_rows": 0
+              },
+              "scope_idx": {
+                "indexed_rows": 65531,
+                "unindexed_rows": 0
+              },
+              "vector_idx": {
+                "indexed_rows": 65531,
+                "unindexed_rows": 0
+              }
+            },
+            "generation": "6f711e7d516869094f9548b6456feb320e416915adef2c6520499a74894467b9",
+            "indexed": 65531,
+            "memories": 65536,
+            "native_index": "IVF_FLAT",
+            "native_version": 279,
+            "range_records": 65,
+            "sequences": 131078
+          }
+        ]
+      },
+      "daemon_max_rss_bytes": 379199488,
+      "embedding_requests": 7465,
+      "first_observed_ivf": {
+        "indexed_rows": 6142,
+        "physical_rows": 6142,
+        "seconds": 76.09786155540496,
+        "tail_rows": 0
+      },
+      "ivf_coverage_samples_sha256": "a0b837aab5bb57d69f2722762eda3ab9a48867a17a7d863933014dc8c77dfa48",
+      "later_native_transactions": {
+        "lexical": {
+          "appends": [
+            13,
+            14,
+            15,
+            16
+          ],
+          "observed_version": 16
+        },
+        "vector": {
+          "appends": [
+            6,
+            7,
+            8,
+            9
+          ],
+          "observed_version": 9
+        }
+      },
+      "live_after_allocated_bytes": 1088466944,
+      "logical_text_and_float32_bytes": 425385245,
+      "native_versions_after_first_published_prefix": {
+        "lexical": 12,
+        "vector": 5
+      },
+      "observed_native_ivf_coverage_changes": [
+        {
+          "indexed_rows": 0,
+          "physical_rows": 1023,
+          "seconds": 15.340569832362235,
+          "tail_rows": 1023
+        },
+        {
+          "indexed_rows": 6142,
+          "physical_rows": 6142,
+          "seconds": 76.09786155540496,
+          "tail_rows": 0
+        },
+        {
+          "indexed_rows": 12286,
+          "physical_rows": 12798,
+          "seconds": 151.8517463291064,
+          "tail_rows": 512
+        },
+        {
+          "indexed_rows": 18429,
+          "physical_rows": 18941,
+          "seconds": 227.59407669119537,
+          "tail_rows": 512
+        },
+        {
+          "indexed_rows": 24573,
+          "physical_rows": 25596,
+          "seconds": 303.3849856182933,
+          "tail_rows": 1023
+        },
+        {
+          "indexed_rows": 30716,
+          "physical_rows": 30716,
+          "seconds": 363.91407648753375,
+          "tail_rows": 0
+        },
+        {
+          "indexed_rows": 32764,
+          "physical_rows": 33020,
+          "seconds": 394.192316881381,
+          "tail_rows": 256
+        },
+        {
+          "indexed_rows": 38908,
+          "physical_rows": 39420,
+          "seconds": 469.8920323839411,
+          "tail_rows": 512
+        },
+        {
+          "indexed_rows": 45052,
+          "physical_rows": 45820,
+          "seconds": 545.5964734116569,
+          "tail_rows": 768
+        },
+        {
+          "indexed_rows": 51196,
+          "physical_rows": 52475,
+          "seconds": 621.2987024402246,
+          "tail_rows": 1279
+        },
+        {
+          "indexed_rows": 57339,
+          "physical_rows": 57595,
+          "seconds": 681.8463475629687,
+          "tail_rows": 256
+        },
+        {
+          "indexed_rows": 63482,
+          "physical_rows": 63994,
+          "seconds": 757.5228704921901,
+          "tail_rows": 512
+        },
+        {
+          "indexed_rows": 65530,
+          "physical_rows": 65531,
+          "seconds": 787.8341334545985,
+          "tail_rows": 1
+        },
+        {
+          "indexed_rows": 65531,
+          "physical_rows": 65531,
+          "seconds": 818.1460279515013,
+          "tail_rows": 0
+        }
+      ],
+      "observed_pair_stream_sha256": "9f91d4f86e9b5d2a1a79c4a359e2ed3c46d0e4b5fb68e17352ade9e75685ab67",
+      "pair_multiset_sha256": "65909f9158f9f9e0f2a26b1e3085a67c42bfaa1b385bce122b4346ef4b4ef3ea",
+      "peak_memory_events": {
+        "high": "3924",
+        "low": "0",
+        "max": "0",
+        "oom": "0",
+        "oom_group_kill": "0",
+        "oom_kill": "0"
+      },
+      "process_write_bytes": 1893212160,
+      "reopened_scope_witnesses": [
+        {
+          "id": "corpus/c630b209953b543d18c7e949b9a1393bb679f1f6bda2effe33a70cb02fa9e68b/0",
+          "partition": "p0",
+          "revision": 25
+        },
+        {
+          "id": "corpus/38a7a78f7607aef0d9b1bda44236beac00552b52e9aaa7d970ace96246dcfaf5/0",
+          "partition": "p1",
+          "revision": 15
+        },
+        {
+          "id": "corpus/bdb21f0bcd4f419d56bc4da11e4c713f6000c17230176e8399d39fdc0056aeb5/0",
+          "partition": "p2",
+          "revision": 23
+        },
+        {
+          "id": "corpus/5371417ee325fda6ba0845a58c5bee0d88800b17b30b4da0bba59fa6a93f40de/0",
+          "partition": "p3",
+          "revision": 3
+        },
+        {
+          "id": "corpus/7297cef3a6cadf4583edafed3df69276e0aba0a15b566abea186b00885d03486/0",
+          "partition": "p4",
+          "revision": 17
+        },
+        {
+          "id": "corpus/5e9fd0ca6892032814273ef9cc8a4165a240e2fd8f85a80b77f4ba99a0272b94/0",
+          "partition": "p5",
+          "revision": 21
+        },
+        {
+          "id": "corpus/8ce36a62b5684232b6bb9605c61cafa0c054d54ed49e8ed86085e3008ba73896/0",
+          "partition": "p6",
+          "revision": 7
+        },
+        {
+          "id": "corpus/c9238fbb456d1feb1bf986ed57d07c91b1b852d2cbf3870901ef9c5f5b0cd6fe/0",
+          "partition": "p7",
+          "revision": 5
+        }
+      ],
+      "rows": 65536,
+      "rows_per_s": 79.9920974644483,
+      "sample_count": 812,
+      "samples_sha256": "f9959f4c55554b43dc2020b614d6de5941494ce884333799f7363f998d2cee4b",
+      "vectors": 65531,
+      "wal_bytes_after_closed_audit": 172032,
+      "write_bytes_per_logical_byte": 4.450582577211864
+    }
+  },
+  "paired_receipt_sha256": "615f229d3b7d978d1dd8e2d0d001da11eb0dbdb0921e81f32bd430260b5107f3",
+  "seed": {
+    "acknowledgements_sha256": "7ce279efa6c5fbd2aa124286aafe47abe3be05a69238770f707461b9a867e9c5",
+    "allocated_bytes": 221204480,
+    "indexed_text_bytes": 22762781,
+    "rows": 65536,
+    "vectors": 65531
+  }
+}

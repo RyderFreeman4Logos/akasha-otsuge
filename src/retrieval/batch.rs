@@ -1,17 +1,116 @@
 use super::*;
 use std::collections::BTreeMap;
 
+/// Backfill state belongs to one serialized native writer and its pinned target.
+#[derive(Default)]
+pub(crate) enum SyncMode<'a> {
+    #[default]
+    Incremental,
+    Bulk {
+        native_ceiling: Option<u64>,
+        check: &'a (dyn Fn() -> Result<()> + Sync),
+    },
+}
+
+impl<'a> SyncMode<'a> {
+    pub(crate) fn for_backlog(
+        sequences: u64,
+        fresh: bool,
+        check: &'a (dyn Fn() -> Result<()> + Sync),
+    ) -> Self {
+        if sequences >= 2048 || (fresh && sequences >= 256) {
+            Self::Bulk {
+                native_ceiling: None,
+                check,
+            }
+        } else {
+            Self::Incremental
+        }
+    }
+
+    pub(crate) fn bulk(&self) -> bool {
+        matches!(self, Self::Bulk { .. })
+    }
+
+    pub(super) fn check(&self) -> Result<()> {
+        if let Self::Bulk { check, .. } = self {
+            check()?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn end(&self, before: u64, target: u64) -> u64 {
+        target.min(before.saturating_add(if self.bulk() { 2048 } else { 32 }))
+    }
+
+    pub(super) async fn batch(
+        &mut self,
+        table: &Table,
+        budget: u32,
+        before: u64,
+        authorize: &(impl Fn() -> Result<()> + Sync),
+    ) -> Result<NativeBatch> {
+        let mut batch = NativeBatch::new(budget);
+        if let Self::Bulk {
+            native_ceiling,
+            check,
+        } = self
+        {
+            // A failed window may have made only some of its native writes. Its next
+            // attempt rescans the table unless we publish the whole completed prefix.
+            let high = match native_ceiling.take() {
+                Some(high) => high,
+                None => {
+                    // A killed writer can leave rows beyond the durable watermark.
+                    let mut stream = table
+                        .query()
+                        .only_if(format!("revision > {before}"))
+                        .select(Select::Columns(vec!["revision".into()]))
+                        .execute()
+                        .await
+                        .map_err(index_error)?;
+                    let mut high = 0;
+                    while let Some(rows) = stream.try_next().await.map_err(index_error)? {
+                        check()?;
+                        authorize()?;
+                        let revisions = rows
+                            .column(0)
+                            .as_any()
+                            .downcast_ref::<UInt64Array>()
+                            .ok_or_else(|| error("INDEX_CORRUPT"))?;
+                        high = high.max(revisions.values().iter().copied().max().unwrap_or(0));
+                    }
+                    high
+                }
+            };
+            batch.append_only = high <= before;
+            batch.observed_ceiling = high;
+        }
+        Ok(batch)
+    }
+
+    pub(super) fn published(&mut self, batch: &NativeBatch, through: u64) {
+        if let Self::Bulk { native_ceiling, .. } = self {
+            *native_ceiling = Some(batch.observed_ceiling.max(through));
+        }
+    }
+}
+
 /// Bounds Arrow buffers while coalescing repeated operations on the same native key.
 pub(super) struct NativeBatch {
     rows: BTreeMap<String, Option<RecordBatch>>,
     bytes: usize,
     limit: usize,
+    pub(super) append_only: bool,
+    observed_ceiling: u64,
 }
 
 impl NativeBatch {
     pub(super) fn new(budget_mib: u32) -> Self {
         Self {
             rows: BTreeMap::new(),
+            append_only: false,
+            observed_ceiling: 0,
             bytes: 0,
             limit: (budget_mib as usize * 1024 * 1024 / 32).clamp(128 * 1024, 4 * 1024 * 1024),
         }
@@ -52,14 +151,17 @@ impl NativeBatch {
         }
         if let Some(Ok(first)) = upserts.first() {
             let schema = first.schema();
+            let data: Box<dyn arrow_array::RecordBatchReader + Send> =
+                Box::new(RecordBatchIterator::new(upserts, schema));
+            if self.append_only {
+                table.add(data).execute().await.map_err(index_error)?;
+                return Ok(());
+            }
             let mut merge = table.merge_insert(&["key"]);
             merge
                 .when_matched_update_all(None)
                 .when_not_matched_insert_all();
-            merge
-                .execute(Box::new(RecordBatchIterator::new(upserts, schema)))
-                .await
-                .map_err(index_error)?;
+            merge.execute(data).await.map_err(index_error)?;
         }
         Ok(())
     }

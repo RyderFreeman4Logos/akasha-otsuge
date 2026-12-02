@@ -81,11 +81,13 @@ pub(crate) struct VectorIndex {
     pub generation: String,
     pub(super) table: Table,
     group_search: bool,
+    checkpoint_rows: usize,
     schema: Arc<Schema>,
     pub(super) maintained_version: std::sync::atomic::AtomicU64,
 }
 
 struct EmbeddingRow {
+    first_revision: bool,
     key: String,
     id: String,
     revision: u64,
@@ -167,17 +169,43 @@ impl VectorIndex {
             schema,
             // Only the constrained (512 MiB) profile demonstrated a benefit from serial groups.
             group_search: budget_mib <= 512,
+            checkpoint_rows: ((budget_mib as usize * 1024 * 1024 / 16)
+                / (progress.dimension as usize * std::mem::size_of::<f32>()))
+            .max(1),
             maintained_version: std::sync::atomic::AtomicU64::new(0),
         })
     }
 
+    // A store from an interrupted older build can already have an entire unindexed vector table.
+    // The normal create/optimize path would index all these rows in one call.
+    pub(super) async fn cover_large_tail(
+        &self,
+        rows: usize,
+        authorize: &(impl Fn() -> Result<()> + Sync),
+    ) -> Result<()> {
+        if rows <= self.checkpoint_rows.saturating_mul(2) {
+            return Ok(());
+        }
+        let stats = self
+            .table
+            .index_stats("vector_idx")
+            .await
+            .map_err(index_error)?;
+        let missing = stats.map_or(rows, |s| s.num_unindexed_rows);
+        if missing > self.checkpoint_rows.saturating_mul(2) {
+            segments::cover_fragments(&self.table, self.checkpoint_rows, authorize).await?;
+        }
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
-    pub async fn sync_batch<F, C>(
+    pub(crate) async fn sync_batch<F, C>(
         &self,
         storage: &Storage,
         target: u64,
         snapshot: &crate::config::Snapshot<()>,
         client: &Client,
+        mode: &mut SyncMode<'_>,
         workflow: &Deadline,
         cancel: C,
         authorize: &(impl Fn() -> Result<()> + Sync),
@@ -198,12 +226,32 @@ impl VectorIndex {
             return Err(error("INDEX_GENERATION_MISMATCH"));
         }
         let before = progress.watermark;
-        let end = target.min(before.saturating_add(32));
+        if before >= target {
+            return Ok(progress);
+        }
+        let end = mode.end(before, target);
         let mut changed = false;
-        let mut completions = Vec::new();
-        let mut pending = NativeBatch::new(config.config().runtime.memory_budget_mib);
+        let mut completions = CompletionLedger::new(mode.bulk());
+        let mut pending = mode
+            .batch(
+                &self.table,
+                config.config().runtime.memory_budget_mib,
+                before,
+                authorize,
+            )
+            .await?;
+        let lookahead = if mode.bulk() {
+            let bytes = config.config().runtime.memory_budget_mib as usize * 1024 * 1024 / 64;
+            (bytes / (progress.dimension as usize * 4)).clamp(1, 256)
+        } else {
+            32
+        };
+        let mut through = before;
         let mut embedding_rows = Vec::new();
         for seq in before + 1..=end {
+            if (seq - before).is_multiple_of(32) {
+                mode.check()?;
+            }
             let entry = storage.outbox(seq)?.ok_or_else(|| error("OUTBOX_GAP"))?;
             let mut records = Vec::new();
             for reference in entry
@@ -228,7 +276,17 @@ impl VectorIndex {
                     "indexed" if !required => "scope_excluded",
                     outcome => outcome,
                 };
-                records.push(serde_json::json!({"key_hash":row_key,"revision":reference.commit_seq,"outcome":outcome}));
+                records.push(Completion {
+                    key_hash: row_key.clone(),
+                    revision: reference.commit_seq,
+                    outcome,
+                });
+                if outcome == "scope_excluded"
+                    && pending.append_only
+                    && memory.as_ref().is_some_and(|m| m.previous.is_none())
+                {
+                    continue;
+                }
                 if let Some(memory) = memory.filter(|_| outcome == "indexed") {
                     let scope = hash(&serde_json::to_vec(&memory.record.draft.scope)?);
                     // Transactions can contain many Memory revisions. Bound lookahead independently.
@@ -236,7 +294,7 @@ impl VectorIndex {
                         .iter()
                         .map(|row: &EmbeddingRow| row.text.len())
                         .sum();
-                    if embedding_rows.len() == 32
+                    if embedding_rows.len() >= lookahead
                         || buffered_bytes + memory.record.draft.claim.len() > 128 * 1024
                         || embedding_rows.iter().any(|row| row.key == row_key)
                     {
@@ -250,6 +308,7 @@ impl VectorIndex {
                             authorize,
                             &mut progress,
                             &mut pending,
+                            mode.bulk(),
                         )
                         .await?;
                     }
@@ -257,6 +316,7 @@ impl VectorIndex {
                         key: row_key,
                         id: reference.key.id.clone(),
                         revision: memory.revision.commit_seq,
+                        first_revision: memory.previous.is_none(),
                         scope,
                         text: memory.record.draft.claim.clone(),
                     });
@@ -271,6 +331,7 @@ impl VectorIndex {
                         authorize,
                         &mut progress,
                         &mut pending,
+                        mode.bulk(),
                     )
                     .await?;
                     if outcome == "superseded" {
@@ -280,7 +341,10 @@ impl VectorIndex {
                 }
                 changed = true;
             }
-            completions.push(completion_change(&progress.generation, seq, records)?);
+            through = seq;
+            if completions.record(&progress.generation, seq, records)? {
+                break;
+            }
         }
         self.flush_embedding_rows(
             &mut embedding_rows,
@@ -292,15 +356,25 @@ impl VectorIndex {
             authorize,
             &mut progress,
             &mut pending,
+            mode.bulk(),
         )
         .await?;
-        progress.watermark = before.max(end);
-        if progress.watermark == before {
-            return Ok(progress);
-        }
+        mode.check()?;
         pending.flush(&self.table).await?;
+        progress.watermark = through;
         progress.indexed_rows = self.table.count_rows(None).await.map_err(index_error)?;
-        if changed && progress.indexed_rows > 0 {
+        // Training/shuffling all vectors at the end can stall a constrained daemon for minutes.
+        // Trigger a coarse native pass after a memory-sized prefix, then bound each unindexed tail.
+        let checkpoint_rows = self.checkpoint_rows;
+        let bulk_checkpoint = mode.bulk() && changed && progress.indexed_rows >= checkpoint_rows;
+        if progress.indexed_rows > 0
+            && (bulk_checkpoint || (!mode.bulk() && changed) || progress.watermark == target)
+        {
+            self.cover_large_tail(progress.indexed_rows, &|| {
+                mode.check()?;
+                authorize()
+            })
+            .await?;
             let indices = self.table.list_indices().await.map_err(index_error)?;
             for column in ["key", "scope"] {
                 if !indices.iter().any(|i| i.columns == [column]) {
@@ -311,12 +385,30 @@ impl VectorIndex {
                         .map_err(index_error)?;
                 }
             }
-            if !indices.iter().any(|i| i.columns == ["vector"]) {
-                // Training samples and partition count stay inside this owner's configured budget.
-                let bytes = config.config().runtime.memory_budget_mib as usize * 1024 * 1024 / 16;
+            let existing = indices.iter().find(|index| index.columns == ["vector"]);
+            if let Some(index) = existing {
+                if bulk_checkpoint
+                    && self
+                        .table
+                        .index_stats(&index.name)
+                        .await
+                        .map_err(index_error)?
+                        .is_some_and(|stats| stats.num_unindexed_rows >= checkpoint_rows)
+                {
+                    mode.check()?;
+                    self.table
+                        .optimize(lancedb::table::OptimizeAction::Index(
+                            lancedb::table::OptimizeOptions::append(),
+                        ))
+                        .await
+                        .map_err(index_error)?;
+                }
+            } else {
+                mode.check()?;
+                // Trained centroids and their samples share the native checkpoint budget.
                 let partitions = ((progress.indexed_rows as f64).sqrt() as usize)
                     .clamp(1, 1024)
-                    .min((bytes / (progress.dimension as usize * 4 * 16)).max(1));
+                    .min((checkpoint_rows / 16).max(1));
                 self.table
                     .create_index(
                         &["vector"],
@@ -338,10 +430,14 @@ impl VectorIndex {
             key(&progress.generation),
             snapshot.generation(),
             &progress,
-            completions,
-            authorize,
+            completions.finish(&progress.generation, before + 1)?,
+            &|| {
+                mode.check()?;
+                authorize()
+            },
         )
         .await?;
+        mode.published(&pending, through);
         Ok(progress)
     }
 
@@ -357,6 +453,7 @@ impl VectorIndex {
         authorize: &(impl Fn() -> Result<()> + Sync),
         progress: &mut VectorStatus,
         pending: &mut NativeBatch,
+        bulk: bool,
     ) -> Result<()>
     where
         F: std::future::Future<Output = &'static str>,
@@ -393,7 +490,14 @@ impl VectorIndex {
             // Keep response headroom as dimensions grow; the provider still enforces its byte cap.
             let limit = (crate::provider::MAX_RESPONSE_BYTES
                 / (progress.dimension as usize * 32 + 256))
-                .clamp(1, 8);
+                .clamp(
+                    1,
+                    if bulk {
+                        crate::provider::MAX_EMBEDDING_BATCH
+                    } else {
+                        8
+                    },
+                );
             let mut offset = 0;
             let mut parts = 0;
             while offset < chunks.len() {
@@ -526,6 +630,7 @@ impl VectorIndex {
                 ],
             )
             .map_err(index_error)?;
+            pending.append_only &= row.first_revision;
             pending.push(&self.table, row.key, Some(batch)).await?;
         }
         Ok(())

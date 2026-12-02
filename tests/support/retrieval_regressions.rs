@@ -199,22 +199,27 @@ fn large_memory(ancestor: bool, rule: bool) {
 
 #[test]
 fn invalid_vector_zero_retains_diagnostic() {
-    invalid_vector("invalid-zero", false);
+    invalid_vector("invalid-zero", 1);
 }
 
 #[test]
 fn invalid_vector_overflow_retains_diagnostic() {
-    invalid_vector("invalid-overflow", false);
+    invalid_vector("invalid-overflow", 1);
 }
 
 #[test]
 fn invalid_vector_cancelled_mean_retains_diagnostic() {
-    invalid_vector("invalid-mean", false);
+    invalid_vector("invalid-mean", 1);
 }
 
 #[test]
 fn invalid_vector_batch_retains_diagnostic_without_publishing_earlier_rows() {
-    invalid_vector("invalid-mean", true);
+    invalid_vector("invalid-mean", 8);
+}
+
+#[test]
+fn bulk_provider_failure_keeps_the_watermark_after_a_native_append() {
+    invalid_vector("invalid-mean", 300);
 }
 
 #[test]
@@ -246,11 +251,11 @@ fn invalid_vector_stops_before_a_later_scope_can_mask_the_error() {
     assert_eq!(requests[0].1["input"], json!([&claim[..4096], "y"]));
 }
 
-fn invalid_vector(model: &str, batch: bool) {
+fn invalid_vector(model: &str, count: usize) {
     let endpoint = super::super::model_tests::Endpoint::retrieval();
     let mut daemon = Daemon::new();
     let claim = format!("{}y", "x".repeat(4096));
-    let names = (0..if batch { 8 } else { 1 })
+    let names = (0..count)
         .map(|i| format!("invalid-{i}"))
         .collect::<Vec<_>>();
     let records = names
@@ -282,6 +287,27 @@ fn invalid_vector(model: &str, batch: bool) {
     let reopened = daemon.cli(&["index", "status"])["data"]["vector"].clone();
     daemon.cli(&["daemon", "stop"]);
     daemon.wait();
+    if count == 300 {
+        let requests = endpoint.requests.lock().unwrap();
+        assert_eq!(requests[0].1["input"].as_array().unwrap().len(), 32);
+        let generation = status["generation"].as_str().unwrap();
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let db = lancedb::connect(daemon.root.join("data/search").to_str().unwrap())
+                    .execute()
+                    .await
+                    .unwrap();
+                let table = db
+                    .open_table(format!("memory_vector_{generation}"))
+                    .execute()
+                    .await
+                    .unwrap();
+                assert_eq!(table.count_rows(None).await.unwrap(), 256);
+            });
+    }
     assert_eq!(reopened, status);
     assert_eq!(status["watermark"], 0);
     assert_eq!(status["indexed_rows"], 0);

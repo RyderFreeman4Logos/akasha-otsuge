@@ -167,6 +167,92 @@ async fn collect(scan: &mut Scanner, limit: usize, best: &mut Vec<(f32, u64)>) -
     Ok(())
 }
 
+// Reuse one centroid model across disjoint native fragment groups. Lance commits each
+// group separately, so a crash can resume from its actual fragment coverage.
+pub(in crate::retrieval) async fn cover_fragments(
+    table: &Table,
+    limit: usize,
+    authorize: &(impl Fn() -> Result<()> + Sync),
+) -> Result<()> {
+    use lance::index::vector::VectorIndexParams;
+    use lance_index::{
+        IndexType, metrics::NoOpMetricsCollector, vector::ivf::builder::IvfBuildParams,
+    };
+    let wrapper = table.dataset().ok_or_else(|| error("INDEX_MISSING"))?;
+    let mut dataset = (*wrapper.get().await.map_err(index_error)?).clone();
+    let missing = dataset
+        .unindexed_fragments("vector_idx")
+        .await
+        .map_err(index_error)?;
+    let mut fragments = missing.iter().peekable();
+    while fragments.peek().is_some() {
+        authorize()?;
+        let mut ids = Vec::new();
+        let mut rows = 0usize;
+        while let Some(fragment) = fragments.peek() {
+            let count = match fragment.physical_rows {
+                Some(rows) => rows,
+                None => dataset
+                    .get_fragment(fragment.id as usize)
+                    .ok_or_else(|| error("INDEX_CORRUPT"))?
+                    .physical_rows()
+                    .await
+                    .map_err(index_error)?,
+            };
+            // A physical fragment is indivisible. A larger historical fragment runs alone.
+            if rows != 0 && rows.saturating_add(count) > limit {
+                break;
+            }
+            ids.push(u32::try_from(fragment.id).map_err(|_| error("INDEX_CORRUPT"))?);
+            rows = rows.saturating_add(count);
+            fragments.next();
+        }
+        let existing = dataset
+            .load_indices_by_name("vector_idx")
+            .await
+            .map_err(index_error)?;
+        let mut ivf = if let Some(index) = existing.first() {
+            let native = dataset
+                .open_vector_index("vector", &index.uuid, &NoOpMetricsCollector)
+                .await
+                .map_err(index_error)?;
+            let centroids = native
+                .ivf_model()
+                .centroids
+                .clone()
+                .ok_or_else(|| error("INDEX_CORRUPT"))?;
+            IvfBuildParams::try_with_centroids(centroids.len(), Arc::new(centroids))
+                .map_err(index_error)?
+        } else {
+            let partitions = ((rows as f64).sqrt() as usize)
+                .clamp(1, 1024)
+                .min((limit / 16).max(1));
+            IvfBuildParams::new(partitions)
+        };
+        ivf.max_iters = 20;
+        ivf.sample_rate = 16;
+        ivf.streaming_sample_rate = Some(2);
+        ivf.shuffle_partition_batches = 1;
+        ivf.shuffle_partition_concurrency = 1;
+        let params = VectorIndexParams::with_ivf_flat_params(DistanceType::Cosine.into(), ivf);
+        let segment = dataset
+            .create_index_builder(&["vector"], IndexType::Vector, &params)
+            .name("vector_idx".into())
+            .replace(true)
+            .fragments(ids)
+            .execute_uncommitted()
+            .await
+            .map_err(index_error)?;
+        authorize()?;
+        dataset
+            .commit_existing_index_segments("vector_idx", "vector", vec![segment])
+            .await
+            .map_err(index_error)?;
+        wrapper.update(dataset.clone());
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
