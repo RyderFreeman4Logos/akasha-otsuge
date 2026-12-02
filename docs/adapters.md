@@ -56,6 +56,12 @@ the revision, byte range, and hash of the captured original. The call performs
 a local read and starts no Consult job. A historical Consult job can still
 read its original with `consult user-message JOB_ID`.
 
+The primitive reads up to 4096 UTF-8 bytes in a registered root conversation.
+A child agent may receive its task as a user-role message, so the tool requires
+the root caller for evidence of the user’s words. Adjacent text blocks use the
+host capture’s newline separator. A missing anchor, ambiguous turn boundary,
+or mixed attachment returns an error.
+
 ## Consult results and continuation
 
 A trusted Consult submission creates a durable job handle. Pi, Hermes and Claude

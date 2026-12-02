@@ -138,10 +138,16 @@ impl CallerAdapter for PiCaller {
                 source: r.source.clone(),
                 event_id: format!("entry:{}", c.turn_id),
             };
+            let native_paths = if operation == CallerOperation::CurrentTurn {
+                vec![r.transcript.clone(), r.agent_dir.clone()]
+            } else {
+                vec![]
+            };
             match Invocation::load(&self.store, &id, &r.principal).await {
                 Ok(old) => {
                     let b = old.diagnostic();
-                    if b.caller != r.source
+                    if old.native_paths != native_paths
+                        || b.caller != r.source
                         || b.scope != r.scope
                         || b.workspace != r.workspace
                         || b.proof != proof
@@ -188,11 +194,7 @@ impl CallerAdapter for PiCaller {
                     workspace: r.workspace.clone(),
                     config_generation: self.generation,
                 },
-                if operation == CallerOperation::CurrentTurn {
-                    vec![r.transcript.clone(), r.agent_dir.clone()]
-                } else {
-                    vec![]
-                },
+                native_paths,
             )
             .await
         })

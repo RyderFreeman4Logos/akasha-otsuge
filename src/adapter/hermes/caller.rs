@@ -149,10 +149,16 @@ impl CallerAdapter for HermesCaller {
             ));
             let read = ReadContext::from_verified_binding(&r.principal, &id, "hermes")?;
             Domain::new(&self.store).permission(&read, Some(&r.scope))?;
+            let native_paths = if operation == CallerOperation::CurrentTurn {
+                vec![r.profile_home.clone()]
+            } else {
+                vec![]
+            };
             match Invocation::load(&self.store, &id, &r.principal).await {
                 Ok(old) => {
                     let b = old.diagnostic();
-                    if b.caller != r.source
+                    if old.native_paths != native_paths
+                        || b.caller != r.source
                         || b.scope != r.scope
                         || b.workspace != r.workspace
                         || b.proof != proof
@@ -204,11 +210,7 @@ impl CallerAdapter for HermesCaller {
                     workspace: r.workspace.clone(),
                     config_generation: self.generation,
                 },
-                if operation == CallerOperation::CurrentTurn {
-                    vec![r.profile_home.clone()]
-                } else {
-                    vec![]
-                },
+                native_paths,
             )
             .await
         })
