@@ -14,6 +14,10 @@ impl Service {
         question: Option<String>,
         id: String,
     ) -> Result<Value> {
+        crate::adapter::CallerDecision::Grill {
+            project: project.clone(),
+        }
+        .authorize_write(invocation_id, &id, question.as_deref())?;
         let (mut scope, turn) = self.current_turn_by_id(invocation_id).await?;
         let sources: Vec<SourceSpan> = serde_json::from_value(turn["sources"].clone())?;
         if let Some(project) = project {

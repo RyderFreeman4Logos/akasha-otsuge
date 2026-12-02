@@ -65,6 +65,12 @@ impl Service {
         claim: String,
         id: String,
     ) -> Result<serde_json::Value> {
+        crate::adapter::CallerDecision::Correct {
+            memory_id: memory_id.clone(),
+            revision: expected_revision,
+            claim: claim.clone(),
+        }
+        .authorize_write(&invocation_id, &id, None)?;
         let service = self.clone();
         self.operation(async move {
             let saved = {

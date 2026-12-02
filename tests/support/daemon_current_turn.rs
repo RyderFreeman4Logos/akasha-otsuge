@@ -350,6 +350,38 @@ fn native_decisions_check_recorded_arguments_and_return_a_fresh_revision() {
         );
         let accepted = native(&daemon, host, event.clone());
         let mut receipt = accepted["data"].clone();
+        let old_id = accepted["data"]["invocation_id"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{host}: {accepted}"));
+        let original_key = accepted["data"]["patch_id"].as_str().unwrap();
+        let expected_rev = before.to_string();
+        let args = [
+            "decision",
+            "correct",
+            old_id,
+            "format",
+            "--revision",
+            &expected_rev,
+            "--claim",
+            action["claim"].as_str().unwrap(),
+            "--idempotency-key",
+            original_key,
+        ];
+        assert_eq!(daemon.cli(&args)["data"]["revision"], receipt["revision"]);
+        let mut other_key = args;
+        other_key[9] = "different-key";
+        assert_eq!(command_error(&daemon, &other_key), "BINDING_CONFLICT");
+        let mut changed_claim = args;
+        changed_claim[7] = "Silently change a second decision.";
+        assert_eq!(command_error(&daemon, &changed_claim), "BINDING_CONFLICT");
+        assert_eq!(
+            command_error(
+                &daemon,
+                &["grill", "start", old_id, "--idempotency-key", original_key]
+            ),
+            "BINDING_CONFLICT"
+        );
+
         assert_eq!(
             receipt["authority"], "delegated_approved",
             "{host}: {accepted}"
@@ -413,5 +445,40 @@ fn native_grillme_uses_the_captured_request_as_its_question() {
     assert_eq!(
         job["data"]["grill_plan"]["question"],
         "Use TSV for the spreadsheet.\nKeep JSON for clients."
+    );
+}
+
+fn command_error(daemon: &Daemon, args: &[&str]) -> String {
+    let result = daemon.command().args(args).output().unwrap();
+    assert!(!result.status.success(), "{args:?}");
+    serde_json::from_slice::<Value>(&result.stderr).unwrap()["error"]["code"]
+        .as_str()
+        .unwrap()
+        .into()
+}
+
+#[test]
+fn a_persisted_consult_binding_cannot_authorize_a_current_turn_action() {
+    let mut daemon = Daemon::new();
+    daemon.configure(&format!("[access]\nread_roots=[{:?}]\n", daemon.root));
+    daemon.start();
+    let mut event = current_event(&daemon, "pi", ["Original", "source"]);
+    let path = daemon.root.join("pi.jsonl");
+    let native_rows = std::fs::read_to_string(&path)
+        .unwrap()
+        .replace("akasha_current_turn", "akasha_consult");
+    std::fs::write(path, native_rows).unwrap();
+    event["op"] = json!("bind");
+    let result = native(&daemon, "pi", event);
+    let id = result["data"]["invocation_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{result}"));
+    assert!(id.starts_with("pi/"));
+    assert_eq!(
+        command_error(
+            &daemon,
+            &["grill", "start", id, "--idempotency-key", "legacy-action"]
+        ),
+        "BINDING_UNAVAILABLE"
     );
 }

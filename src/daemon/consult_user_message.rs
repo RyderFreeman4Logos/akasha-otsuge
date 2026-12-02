@@ -6,11 +6,8 @@ impl Service {
         invocation: &str,
         action: crate::adapter::CallerDecision,
     ) -> Result<Value> {
-        let key = format!(
-            "caller-decision/{}",
-            crate::storage::hash(invocation.as_bytes())
-        );
-        match action {
+        let key = crate::adapter::CallerDecision::key(invocation);
+        let mut data = match action {
             crate::adapter::CallerDecision::Grill { project } => {
                 self.start_bound_grill(invocation, project, None, key).await
             }
@@ -64,12 +61,17 @@ impl Service {
                 }
                 Ok(receipt)
             }
-        }
+        }?;
+        data["invocation_id"] = json!(invocation);
+        Ok(data)
     }
     pub(in crate::daemon) async fn current_turn_by_id(
         &self,
         id: &str,
     ) -> Result<(crate::domain::Scope, Value)> {
+        if !id.starts_with("current-turn/") {
+            return Err(Error("BINDING_UNAVAILABLE"));
+        }
         let invocation = Invocation::load(&self.storage, id, &jobs::owner_scope().user).await?;
         if invocation.native_paths.is_empty() {
             return Err(Error("BINDING_UNAVAILABLE"));

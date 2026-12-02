@@ -252,6 +252,37 @@ pub enum CallerDecision {
     },
 }
 impl CallerDecision {
+    pub(crate) fn key(invocation: &str) -> String {
+        format!(
+            "caller-decision/{}",
+            crate::storage::hash(invocation.as_bytes())
+        )
+    }
+    pub(crate) fn verify_action(&self, invocation: &str) -> Result<()> {
+        let prefix = self.operation()?.invocation_id(String::new());
+        if !invocation.starts_with(&prefix) {
+            return Err(ErrorCode::BindingConflict.into());
+        }
+        Ok(())
+    }
+    pub(crate) fn authorize_write(
+        &self,
+        invocation: &str,
+        key: &str,
+        question: Option<&str>,
+    ) -> Result<()> {
+        if !invocation.starts_with("current-turn/") {
+            return Err(ErrorCode::BindingUnavailable.into());
+        }
+        if invocation.starts_with("current-turn/decision/") {
+            self.verify_action(invocation)?;
+            if question.is_some() || key != Self::key(invocation) {
+                return Err(ErrorCode::BindingConflict.into());
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn operation(&self) -> Result<CallerOperation> {
         use sha2::Digest;
         let data = serde_json::to_vec(self).map_err(|_| ErrorCode::ProtocolInvalid)?;
