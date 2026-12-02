@@ -185,10 +185,11 @@ fn bound_correction_is_idempotent_and_scoped_and_recall_reads_the_synced_revisio
         super::extraction_tests::scope(),
         "Use JSON for the spreadsheet.",
     );
-    daemon.configure(&format!(
+    let settings = format!(
         "[access]\nread_roots=[{:?}]\n[review]\nmode='automatic'\n",
         daemon.root
-    ));
+    );
+    daemon.configure(&settings);
     daemon.start();
     let event = current_event(
         &daemon,
@@ -210,7 +211,18 @@ fn bound_correction_is_idempotent_and_scoped_and_recall_reads_the_synced_revisio
         "--idempotency-key",
         "correct-format",
     ];
+    daemon.configure(&format!("{settings}[runtime]\npaused=true\n"));
+    daemon.cli(&["config", "reload"]);
+    let paused = daemon.command().args(args).output().unwrap();
+    assert!(!paused.status.success());
+    let partial: Value = serde_json::from_slice(&paused.stderr).unwrap();
+    assert_eq!(partial["error"]["code"], "RESOURCE_BUSY");
+    assert_eq!(partial["data"]["sync_state"], "not_queued");
+    assert!(partial["data"]["revision"].is_u64());
+    daemon.configure(&settings);
+    daemon.cli(&["config", "reload"]);
     let corrected = daemon.cli(&args)["data"].clone();
+    assert_eq!(corrected["revision"], partial["data"]["revision"]);
     assert_eq!(corrected["sync_state"], "succeeded");
     assert_eq!(corrected["authority"], "delegated_approved");
     assert_eq!(daemon.cli(&args)["data"], corrected);

@@ -12,12 +12,18 @@ impl Service {
         let service = self.clone();
         self.operation(async move {
             let _guard = service.admission.lock().await;
-            service.apply_patch_locked(&patch, &id).await
+            Ok(serde_json::to_value(
+                service.apply_patch_locked(&patch, &id).await?,
+            )?)
         })
         .await
     }
 
-    async fn apply_patch_locked(&self, patch: &MemoryPatch, id: &str) -> Result<serde_json::Value> {
+    async fn apply_patch_locked(
+        &self,
+        patch: &MemoryPatch,
+        id: &str,
+    ) -> Result<crate::storage::CommitReceipt> {
         let config = self.config.pin();
         let ingress = Ingress::agent(
             "external-editor",
@@ -48,7 +54,7 @@ impl Service {
             )
             .await?;
         self.wake_jobs();
-        Ok(serde_json::to_value(receipt)?)
+        Ok(receipt)
     }
 
     pub(super) async fn correct_decision(
@@ -61,7 +67,7 @@ impl Service {
     ) -> Result<serde_json::Value> {
         let service = self.clone();
         self.operation(async move {
-            let (revision, authority, lifecycle) = {
+            let saved = {
                 let _guard = service.admission.lock().await;
                 let (caller_scope, turn) = service.current_turn_by_id(&invocation_id).await?;
                 let evidence: Vec<SourceSpan> = serde_json::from_value(turn["sources"].clone())?;
@@ -103,14 +109,36 @@ impl Service {
                     expires_at_ms,
                 };
                 let receipt = service.apply_patch_locked(&patch, &id).await?;
-                let revision = receipt["commit_seq"].as_u64().ok_or(Error("DOMAIN_CORRUPT"))?;
-                let saved = domain.revision(&memory_id, revision)?.ok_or(Error("DOMAIN_CORRUPT"))?;
-                (revision, saved.record.authority, saved.record.lifecycle)
+                domain.revision(&memory_id, receipt.commit_seq)?.ok_or(Error("DOMAIN_CORRUPT"))?
             };
-            let sync_id = format!("decision-sync/{}/{}", crate::storage::hash(id.as_bytes()), revision);
-            let sync = service.submit_retrieval(sync_id.clone(), crate::retrieval::Request::Sync).await?;
-            Ok(json!({"memory_id": memory_id, "revision": revision, "authority":authority,
-                "lifecycle":lifecycle,"patch_id": id, "sync_job_id":sync_id, "sync_state":sync["state"]}))
+            let revision = saved.revision.commit_seq;
+            let mut receipt = json!({"memory_id":memory_id,"revision":revision,"authority":saved.record.authority,
+                "lifecycle":saved.record.lifecycle,"patch_id":id});
+            let mut sync_id = format!("decision-sync/{}/{}", crate::storage::hash(id.as_bytes()), revision);
+            loop {
+                match service.submit_retrieval(sync_id.clone(), crate::retrieval::Request::Sync).await {
+                    Ok(job) => {
+                        if matches!(job["state"].as_str(), Some("failed" | "cancelled"))
+                            || job["retrieval_target_seq"].as_u64().ok_or(Error("JOB_CORRUPT"))? < revision
+                        {
+                            // A caller retry may replace a failed sync, never the committed edit.
+                            sync_id = format!("decision-sync/retry/{}", crate::storage::hash(sync_id.as_bytes()));
+                            continue;
+                        }
+                        receipt["sync_job_id"] = json!(sync_id);
+                        receipt["sync_state"] = job["state"].clone();
+                    }
+                    Err(error) => {
+                        // Admission happens after the patch commit. Recheck disclosure before reporting it.
+                        let _guard = service.admission.lock().await;
+                        service.current_turn_by_id(&invocation_id).await?;
+                        Domain::new(&service.storage).permission(&jobs::context()?, Some(&saved.record.draft.scope))?;
+                        receipt["sync_state"] = json!("not_queued");
+                        receipt["sync_error"] = json!(error.0);
+                    }
+                }
+                return Ok(receipt);
+            }
         }).await
     }
 }

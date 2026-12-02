@@ -28,17 +28,21 @@ impl Service {
                         key.clone(),
                     )
                     .await?;
-                let sync = receipt["sync_job_id"]
-                    .as_str()
-                    .ok_or(Error("JOB_CORRUPT"))?
-                    .to_owned();
-                let read = ipc::wait_job(Duration::from_secs(2), async || {
-                    Ok(json!({"data":self.show_job(&sync,false).await?}))
-                })
-                .await?;
-                receipt["sync_state"] = read["data"]["state"].clone();
-                if read["error"]["code"] == "WAIT_TIMEOUT" {
-                    receipt["sync_pending"] = json!(true);
+                if let Some(sync) = receipt["sync_job_id"].as_str() {
+                    let read = ipc::wait_job(Duration::from_secs(2), async || {
+                        Ok(json!({"data":self.show_job(sync,false).await?}))
+                    })
+                    .await?;
+                    receipt["sync_state"] = read["data"]["state"].clone();
+                    if read["error"]["code"] == "WAIT_TIMEOUT" {
+                        receipt["sync_pending"] = json!(true);
+                    } else if matches!(read["data"]["state"].as_str(), Some("failed" | "cancelled"))
+                    {
+                        receipt["sync_error"] =
+                            json!(read["data"]["error"].as_str().unwrap_or("JOB_FAILED"));
+                    }
+                }
+                if receipt["sync_state"] != "succeeded" {
                     receipt["resume_command"] = json!([
                         "akasha-otsuge",
                         "decision",
@@ -52,9 +56,6 @@ impl Service {
                         "--idempotency-key",
                         key
                     ]);
-                } else if matches!(read["data"]["state"].as_str(), Some("failed" | "cancelled")) {
-                    receipt["sync_error"] =
-                        json!(read["data"]["error"].as_str().unwrap_or("JOB_FAILED"));
                 }
                 Ok(receipt)
             }

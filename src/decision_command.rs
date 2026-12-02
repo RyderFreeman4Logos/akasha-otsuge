@@ -17,6 +17,10 @@ pub(super) async fn finish(
         ["grill", "answers", ..] => ("job_id", false, true),
         _ => return Ok(response),
     };
+    if response["data"]["sync_state"] == "not_queued" {
+        response["error"] = json!({"code":response["data"]["sync_error"]});
+        return Ok(response);
+    }
     let id = response["data"][id_field]
         .as_str()
         .ok_or(Error("PROTOCOL_INVALID"))?

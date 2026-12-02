@@ -48,7 +48,7 @@ akasha-otsuge decision correct TURN_ID MEMORY_ID --revision 42 \
   --idempotency-key correct-format-42
 ```
 
-The daemon appends the original correction as evidence, checks the expected revision and current grant, and enqueues index sync. The command waits for sync and reports the resulting revision, authority, and sync state. The review policy applies to the edit. This command edits the claim and retains the existing conditions, assumptions and validity period. Use a full patch if the user changes those fields. A stale revision returns `REVISION_CONFLICT`. On a transport interruption, repeat the same input and key.
+The daemon appends the original correction as evidence, checks the expected revision and current grant, and enqueues index sync. The command waits for sync and reports the resulting revision, authority, and sync state. The review policy applies to the edit. This command edits the claim and retains the existing conditions, assumptions and validity period. Use a full patch if the user changes those fields. A stale revision returns `REVISION_CONFLICT`. If index sync could not start, the command reports the committed revision, `sync_state: not_queued` and the scheduling error. Repeat the same input and key when capacity returns. The same retry also recovers from a transport interruption.
 
 ### Use the corrected decision in later work
 
