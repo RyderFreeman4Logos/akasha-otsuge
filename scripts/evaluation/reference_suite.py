@@ -13,13 +13,13 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
+from build_reference import BASE, add_product_argument, verify_observer
 from check_reference import (
     ERRATA_MANIFEST_SHA256,
     FROZEN_MANIFEST_SHA256,
     read_reference,
 )
 
-BASE = "a177d6e23568b627ec9eef593d88289bc8634041"
 EPISODE_INPUT = (
     "id",
     "current_task",
@@ -236,7 +236,7 @@ def verbatim_control(task, observer, scratch):
     }
 
 
-def run(observer, build, scratch, tasks, keep_native):
+def run(observer, build, scratch, tasks, keep_native, product=BASE):
     rows = []
     for task in tasks:
         row = plan(task)
@@ -319,7 +319,7 @@ def run(observer, build, scratch, tasks, keep_native):
         "reference": {
             "base_manifest_sha256": FROZEN_MANIFEST_SHA256,
             "errata_manifest_sha256": ERRATA_MANIFEST_SHA256,
-            "native_product_commit": BASE,
+            "native_product_commit": product,
         },
         "native_build": build,
         "data_path_scope": {
@@ -386,6 +386,7 @@ def main():
         action="store_true",
         help="also run isolated full-statement controls for selected V02, V03 and A04 cases",
     )
+    add_product_argument(parser)
     args = parser.parse_args()
     if args.verbatim_controls and not args.observer:
         parser.error("--verbatim-controls requires a native observer")
@@ -407,18 +408,15 @@ def main():
     build = None
     if args.observer:
         build = json.loads(args.build.read_bytes())
-        if (
-            build["base"] != BASE
-            or build["compiled_library_commit"] != BASE
-            or build["binary_sha256"] != file_hash(args.observer)
-            or build["source_sha256"]
-            != file_hash(Path(__file__).with_name("reference_import.rs"))
-        ):
-            raise ValueError("native binary or source provenance mismatch")
+        verify_observer(
+            build, args.product_commit, args.observer, "reference_import.rs"
+        )
         args.observer = args.observer.resolve(strict=True)
     if args.output.exists():
         parser.error("result already exists")
-    result = run(args.observer, build, args.scratch, tasks, args.full_native)
+    result = run(
+        args.observer, build, args.scratch, tasks, args.full_native, args.product_commit
+    )
     controls = []
     if args.verbatim_controls:
         controls = [

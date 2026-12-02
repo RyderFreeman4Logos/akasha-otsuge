@@ -62,14 +62,17 @@ impl ResearchConclusion {
             "end":{"type":"integer","minimum":1}},
             "required":["event_id","revision","content_sha256","start","end"],"additionalProperties":false});
         json!({"type":"object","properties":{
-            "status":{"type":"string","enum":["found","no_hit","incomplete"]},
-            "answer":{"type":"string"},"sources":{"type":"array","items":source,"maxItems":64},
+            "status":{"type":"string","enum":["found","no_hit","incomplete"],
+                "description":"Use found for relevant evidence you read. Use no_hit after an authorized search found no relevant evidence. Use incomplete when missing evidence, a failed read, a budget limit or an unresolved conflict prevents answering the scoped retrieval request."},
+            "answer":{"type":"string",
+                "description":"Explain what the retrieved evidence supports. Include caveats about applying a recorded decision or verifying it in a live system here. Preserve uncertainty about implementation and measurements."},"sources":{"type":"array","items":source,"maxItems":64},
             "memories":{"type":"array","maxItems":32,"items":{"type":"object","properties":{
                 "memory_id":{"type":"string"},"revision":{"type":"integer","minimum":1}},
                 "required":["memory_id","revision"],"additionalProperties":false}},
             "conditions":{"type":"array","items":{"type":"string"},"maxItems":32},
             "conflicts":{"type":"array","items":{"type":"string"},"maxItems":32},
-            "gaps":{"type":"array","items":{"type":"string"},"maxItems":32}},
+            "gaps":{"type":"array","items":{"type":"string"},"maxItems":32,
+                "description":"List coverage failures that leave requested evidence unresolved. Every gap makes publication incomplete. Keep gaps empty when the requested evidence was retrieved and only its real-world application remains unverified. Preserve genuine permission, history, source and budget gaps."}},
             "required":["status","answer","sources","memories","conditions","conflicts","gaps"],"additionalProperties":false})
     }
 }

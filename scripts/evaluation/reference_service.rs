@@ -28,7 +28,7 @@ async fn sync_private_index(service: &Arc<Service>) -> Result<Value> {
         return Err(Error("REFERENCE_SYNC_NOT_CLAIMED"));
     }
     service.clone().execute_job(id.to_owned()).await?;
-    let job = service.show_job(id).await?;
+    let job = service.show_job(id, false).await?;
     if job["state"] != "succeeded" {
         return Err(Error("REFERENCE_INDEX_SYNC_FAILED"));
     }
@@ -116,6 +116,7 @@ pub async fn run() -> Result<()> {
         None,
         None,
         Arc::new(resources::Resources::open().await),
+        0,
     )
     .await?;
     let gen_id = service.config.pin().generation();
@@ -384,13 +385,13 @@ pub async fn run() -> Result<()> {
     }
     let worker = tokio::spawn(service.clone().jobs());
     let job = loop {
-        let j = service.show_job(id).await?;
+        let j = service.show_job(id, false).await?;
         if !matches!(j["state"].as_str(), Some("queued" | "running")) {
             break j;
         }
         tokio::time::sleep(Duration::from_millis(250)).await;
     };
-    let public = service.show_consult(id).await?;
+    let public = service.show_consult(id, false).await?;
     let receipt = if job["state"] == "succeeded" {
         service.consult_receipt(id, true).await?
     } else {
