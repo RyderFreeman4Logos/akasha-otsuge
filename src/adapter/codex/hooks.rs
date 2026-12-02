@@ -401,7 +401,7 @@ pub async fn handle(socket: &Path, binary: &Path, state: &Path, payload: &[u8]) 
         if hook.hook_event_name == "SessionStart" {
             return Ok(
                 json!({"hookSpecificOutput":{"hookEventName":"SessionStart","additionalContext":
-                    "Akasha decision tools: use akasha-otsuge current-turn to capture the original user request. In the regular shell, use grill start INVOCATION_ID for an unattended Grill, decision correct INVOCATION_ID for a correction, and akasha-otsuge decision recall QUERY --project PROJECT --idempotency-key NEW_KEY to read current project decisions. Apply each returned claim where its scope and conditions fit."
+                    "Akasha decision tools: use akasha-otsuge current-turn to capture the original user request. In the regular shell, use grill start INVOCATION_ID for an unattended Grill, decision correct INVOCATION_ID for a correction, and akasha-otsuge decision recall QUERY --project PROJECT --idempotency-key NEW_KEY to read current project decisions. If the checkout supplies a scope file, use --scope FILE in place of --project PROJECT. Apply each returned claim where its scope and conditions fit."
                 }}),
             );
         }

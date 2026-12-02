@@ -41,7 +41,7 @@ Commands:
   grill resume JOB_ID --idempotency-key ID
   index sync --idempotency-key ID
   decision correct INVOCATION_ID MEMORY_ID --revision NUMBER --claim TEXT --idempotency-key ID
-  decision recall QUERY --project PROJECT --idempotency-key ID
+  decision recall QUERY (--project PROJECT | --scope JSON_FILE) --idempotency-key ID
   index rebuild --idempotency-key ID
   index status [--build-epoch]
   search QUERY --scope JSON_FILE --idempotency-key ID
@@ -553,15 +553,24 @@ async fn execute(args: Vec<std::ffi::OsString>) -> Result<u8> {
             plan: akasha_otsuge::retrieval::Request::Rebuild,
             idempotency_key: (*id).into(),
         }),
-        ["search", query, "--scope", scope, "--idempotency-key", id] => {
-            let input = config::read_file(std::path::Path::new(scope))?;
-            if input.len() > 4096 {
-                return Err(Error("MESSAGE_TOO_LARGE"));
+        ["search", query, "--scope", file, "--idempotency-key", id]
+        | [
+            "decision",
+            "recall",
+            query,
+            "--scope",
+            file,
+            "--idempotency-key",
+            id,
+        ] => {
+            let scope: akasha_otsuge::domain::Scope = json_file_limit(file, 4096)?;
+            if command[0] == "decision" && scope.project.is_none() {
+                return Err(Error("INVALID_ARGUMENT"));
             }
             Some(Command::RetrievalRun {
                 plan: akasha_otsuge::retrieval::Request::Search {
                     query: (*query).into(),
-                    scope: serde_json::from_str(&input)?,
+                    scope,
                 },
                 idempotency_key: (*id).into(),
             })

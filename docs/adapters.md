@@ -91,6 +91,8 @@ with `akasha-otsuge grill answers JOB_ID`. In a later task, use
 `akasha-otsuge decision recall QUERY --project PROJECT --idempotency-key ID`
 to retrieve current decisions. Apply an active choice when its scope and conditions fit the task. A later correction can supersede the initial Grill recommendation. When original evidence matters, the recall result gives exact source IDs, revisions and byte ranges.
 
+For a checkout with a search scope file, `akasha-otsuge decision recall QUERY --scope scope.json --idempotency-key ID` reads its project and any branch or session restrictions in one call.
+
 In Codex, run `akasha-otsuge current-turn`, then pass its invocation ID to
 `akasha-otsuge grill start` or `akasha-otsuge decision correct` in the
 regular shell. These commands use the host’s normal permission flow. See the

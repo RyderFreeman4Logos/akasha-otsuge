@@ -266,6 +266,40 @@ fn bound_correction_is_idempotent_and_scoped_and_recall_reads_the_synced_revisio
     assert_eq!(selected["claim"], args[7]);
     assert_eq!(selected["origin"], "memory_edit");
     assert_eq!(selected["lifecycle"], "active");
+    let scope_path = daemon.root.join("scope.json");
+    let mut scope = extraction_tests::scope();
+    let scoped_read = [
+        "decision",
+        "recall",
+        "spreadsheet",
+        "--scope",
+        scope_path.to_str().unwrap(),
+        "--idempotency-key",
+        "file-format",
+    ];
+    std::fs::write(&scope_path, serde_json::to_vec(&scope).unwrap()).unwrap();
+    let file_read = daemon.cli(&scoped_read);
+    let checked = &file_read["data"]["result"];
+    assert!(checked["checked_at_seq"].is_u64());
+    assert!(
+        ["items", "rules"]
+            .into_iter()
+            .flat_map(|k| checked[k].as_array().unwrap())
+            .any(|item| item["memory_id"] == "format" && item["revision"] == corrected["revision"])
+    );
+    scope.branch_or_version = Some("release".into());
+    scope.session = Some("s1".into());
+    std::fs::write(&scope_path, serde_json::to_vec(&scope).unwrap()).unwrap();
+    let mut narrow = scoped_read;
+    narrow[6] = "narrow-format";
+    daemon.cli(&narrow);
+    assert_eq!(
+        daemon.cli(&["job", "show", "narrow-format"])["data"]["retrieval_plan"]["scope"],
+        json!(scope)
+    );
+    scope.project = None;
+    std::fs::write(&scope_path, serde_json::to_vec(&scope).unwrap()).unwrap();
+    assert_eq!(command_error(&daemon, &narrow), "INVALID_ARGUMENT");
     assert_eq!(
         selected["previous_revision"],
         before.parse::<u64>().unwrap()
