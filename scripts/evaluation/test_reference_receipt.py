@@ -32,6 +32,19 @@ class ReceiptTests(unittest.TestCase):
         flags = [part for name in names for part in ("--" + name, str(self.root))]
         return ["reference_direct", *flags, "--output", str(self.output)]
 
+    def test_main_answer_resolves_stream_and_terminal_without_scoring_commentary(self):
+        comment = {"type": "agentMessage", "phase": "commentary", "text": "Working."}
+        final = {"type": "agentMessage", "phase": "final_answer", "text": "Resolved."}
+        self.assertIsNone(driver.main_answer([comment], [comment]))
+        self.assertEqual(driver.main_answer([comment], [final]), "Resolved.")
+        self.assertEqual(driver.main_answer([final], [final]), "Resolved.")
+        self.assertEqual(
+            driver.main_answer([{"type": "agentMessage", "text": "Legacy."}], []),
+            "Legacy.",
+        )
+        with self.assertRaisesRegex(ValueError, "conflicting"):
+            driver.main_answer([final], [{**final, "text": "different"}])
+
     def test_candidate_retries_frozen_refusal_and_records_native_decision(self):
         episode = driver.reference_episode
         task = next(t for t in driver.read_reference()[1] if t["id"] == "V02")

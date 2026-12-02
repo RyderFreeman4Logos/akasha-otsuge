@@ -119,6 +119,23 @@ def model_catalog(profile, catalog):
     ).encode()
 
 
+def main_answer(streamed, completed):
+    """A completed turn may repeat streamed message items, or contain its only final item."""
+    answers = []
+    for items in (streamed, completed):
+        messages = [item for item in items if item.get("type") == "agentMessage"]
+        finals = [item for item in messages if item.get("phase") == "final_answer"]
+        if not finals and len(messages) == 1 and messages[0].get("phase") is None:
+            finals = messages
+        if len(finals) > 1:
+            raise ValueError("multiple final main messages")
+        if finals:
+            answers.append(finals[0]["text"])
+    if len(set(answers)) > 1:
+        raise ValueError("conflicting final main messages")
+    return answers[0] if answers else None
+
+
 def sandbox(args, private, profile):
     home = private / "home"
     codex_home = home / ".codex"
@@ -319,6 +336,7 @@ async def run(args, private, result):
         reasoning=profile["reasoning_effort"],
     )
     state = host = None
+    streamed_messages = []
     error_stream = []
     clock = time.monotonic
     started = clock()
@@ -574,10 +592,7 @@ async def run(args, private, result):
             ):
                 item = params["item"]
                 result["response_messages"].append(item["text"])
-                if item.get("phase") == "final_answer":
-                    if "final_answer" in result:
-                        raise ValueError("multiple final main messages")
-                    result["final_answer"] = item["text"]
+                streamed_messages.append(item)
             elif method == "error":
                 err = params.get("error") or {}
                 result["native_errors"].append(
@@ -596,6 +611,9 @@ async def run(args, private, result):
                     "message": clean_error(err.get("message", "")),
                     "info": err.get("codexErrorInfo"),
                 }
+                result["final_answer"] = main_answer(
+                    streamed_messages, terminal.get("items", [])
+                )
                 timers["model_turn_s"] = clock() - t
                 result["status"] = (
                     "NATIVE_"
@@ -689,6 +707,7 @@ def main():
         "reads": [],
         "reported_token_usage": None,
         "response_messages": [],
+        "final_answer": None,
         "native_errors": [],
         "incremental_billed_cost": None,
         "incremental_cost_visibility": "No per-turn monetary invoice or account-level quota delta is exposed by this harness.",

@@ -319,7 +319,10 @@ def blind_packet(tasks, report, receipts, output):
                 raise ValueError(f"paired private receipt changed for {task_id}")
             receipt = json.loads(path.read_bytes())
             answer = receipt.get("final_answer")
-            if answer is None and len(receipt.get("response_messages", [])) == 1:
+            if (
+                "final_answer" not in receipt
+                and len(receipt.get("response_messages", [])) == 1
+            ):
                 answer = receipt["response_messages"][0]
             if not isinstance(answer, str) or not answer.strip():
                 raise ValueError(f"ambiguous final answer for {task_id}")
