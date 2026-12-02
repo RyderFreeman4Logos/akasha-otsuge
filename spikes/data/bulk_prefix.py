@@ -126,12 +126,22 @@ def daemon(binary, config, socket, log):
 
     def cli(*args, timeout=30):
         require(process.poll() is None, f"daemon exited with {process.returncode}")
-        reply = subprocess.run([*base, *args], capture_output=True, timeout=timeout)
+        read_only = args[:2] in (("job", "show"), ("index", "status"))
+        try:
+            reply = subprocess.run([*base, *args], capture_output=True, timeout=timeout)
+        except subprocess.TimeoutExpired as exc:
+            if read_only and process.poll() is None:
+                raise TimeoutError(f"CLI polling exceeded {timeout}s") from exc
+            raise
         if reply.returncode:
             diagnostic = reply.stderr.decode(errors="replace").strip()
-            if (args[:2] in (("job", "show"), ("index", "status"))
-                    and '"code":"IPC_TIMEOUT"' in diagnostic and process.poll() is None):
-                raise TimeoutError(diagnostic)
+            if read_only and process.poll() is None:
+                try:
+                    code = json.loads(diagnostic)["error"]["code"]
+                except (ValueError, KeyError, TypeError):
+                    code = None
+                if code == "IPC_TIMEOUT":
+                    raise TimeoutError(diagnostic)
             raise RuntimeError(f"{args[:2]} exit {reply.returncode}: {diagnostic}")
         return json.loads(reply.stdout)["data"]
 
@@ -170,6 +180,7 @@ def wait_job(cli, job_id, deadline, root, observe=lambda: None):
         except TimeoutError as error:
             with (root / "poll-timeouts.ndjson").open("a") as out:
                 print(json.dumps({"job": job_id, "monotonic_s": time.monotonic(), "error": str(error)}), file=out)
+            time.sleep(max(0, min(1, deadline - time.monotonic())))
             continue
         if job["state"] == "succeeded":
             return job
@@ -201,6 +212,7 @@ def run_arm(args, label, binary, httpd, lookup, expected, text_bytes, witnesses)
         socket = pathlib.Path(tmp) / "service.sock"
         config = root / "daemon.toml"
         config.write_text(f'[paths]\ndata_dir={json.dumps(str(data))}\nsocket_path={json.dumps(str(socket))}\n'
+                          f'[runtime]\nmemory_budget_mib=512\n'
                           f'[retrieval]\nembedding="retained"\nembedding_scopes=[{scopes}]\n[models.retained]\n'
                           f'kind="embedding"\nmodel={json.dumps(lookup.model)}\ndimension=1536\nlocal=true\n'
                           f'endpoint="http://127.0.0.1:{httpd.server_port}/v1"\ntimeout="30s"\n')
@@ -233,7 +245,14 @@ def run_arm(args, label, binary, httpd, lookup, expected, text_bytes, witnesses)
                     progress = cli("index", "status")
                     if not progress["lexical_watermark"] or not progress["vector"]["watermark"]:
                         return
-                live = audit_native(args.auditor, data, "appends")
+                try:
+                    live = audit_native(args.auditor, data, "appends")
+                    if set(live) != {"lexical", "vector"}:
+                        raise ValueError("native tables missing from live observation")
+                except (subprocess.TimeoutExpired, ValueError) as exc:
+                    with (root / "native-observation-errors.ndjson").open("a") as out:
+                        print(json.dumps({"seconds": now - start, "error": str(exc)}), file=out)
+                    return
                 vector = live["vector"]
                 coverage = [vector["rows"], vector.get("ivf_rows", 0), vector.get("ivf_tail", vector["rows"])]
                 if not ivf_coverage or ivf_coverage[-1][1:] != coverage:
@@ -270,6 +289,8 @@ def run_arm(args, label, binary, httpd, lookup, expected, text_bytes, witnesses)
                     "missing live native transaction samples")
             metrics["native_versions_after_first_published_prefix"] = first_versions
             metrics["later_native_transactions"] = later_versions
+            failed_samples = root / "native-observation-errors.ndjson"
+            metrics["native_observation_errors"] = len(failed_samples.read_text().splitlines()) if failed_samples.exists() else 0
             metrics["ivf_coverage_samples_sha256"] = sha(root / "ivf-coverage.json")
             trained = [sample for sample in ivf_coverage if sample[2] > 0]
             if trained:
