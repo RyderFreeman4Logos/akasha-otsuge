@@ -205,11 +205,17 @@ async fn a_small_lexical_increment_preserves_a_large_index_segment_across_reopen
         target = memory(&store, &format!("seed-{i}"), "base cypress", None).await;
     }
     sync(&index, &store, target).await;
-    index.maintain_tables(None, &|| Ok(())).await.unwrap();
+    index
+        .maintain_tables(None, false, &|| Ok(()))
+        .await
+        .unwrap();
     drop(index);
     // The first 16 rows were indexed before the remaining 496. Compact their now-common coverage.
     let index = Index::open(&config, &store).await.unwrap();
-    index.maintain_tables(None, &|| Ok(())).await.unwrap();
+    index
+        .maintain_tables(None, false, &|| Ok(()))
+        .await
+        .unwrap();
     let dataset = index.table.dataset().unwrap().get().await.unwrap();
     let fragment_rows: Vec<_> = dataset.iter_fragments().map(|f| f.physical_rows).collect();
     assert_eq!(fragment_rows, [Some(512)]);
@@ -221,7 +227,10 @@ async fn a_small_lexical_increment_preserves_a_large_index_segment_across_reopen
     let index = Index::open(&config, &store).await.unwrap();
     let fresh = memory(&store, "increment", "amethyst orchard", None).await;
     sync(&index, &store, fresh).await;
-    index.maintain_tables(None, &|| Ok(())).await.unwrap();
+    index
+        .maintain_tables(None, false, &|| Ok(()))
+        .await
+        .unwrap();
     let segments = body_segments(&index).await;
     assert!(segments.contains(&base[0]));
     assert_eq!(segments.len(), 2);
@@ -245,7 +254,10 @@ async fn a_small_lexical_increment_preserves_a_large_index_segment_across_reopen
             target = memory(&store, &format!("delta-{count}-{i}"), "cypress", None).await;
         }
         sync(&index, &store, target).await;
-        index.maintain_tables(None, &|| Ok(())).await.unwrap();
+        index
+            .maintain_tables(None, false, &|| Ok(()))
+            .await
+            .unwrap();
         let segments = body_segments(&index).await;
         assert!(segments.len() <= 4, "{segments:?}");
         assert!(segments.contains(&base[0]));
@@ -262,7 +274,10 @@ async fn a_small_lexical_increment_preserves_a_large_index_segment_across_reopen
         .await
         .unwrap();
     removals.flush(&index.table).await.unwrap();
-    index.maintain_tables(None, &|| Ok(())).await.unwrap();
+    index
+        .maintain_tables(None, false, &|| Ok(()))
+        .await
+        .unwrap();
     drop(index);
     let index = Index::open(&config, &store).await.unwrap();
     assert!(
@@ -486,8 +501,277 @@ async fn crash_child() {
     let config = fixture.config();
     let store = Storage::open(&config).await.unwrap();
     let index = Index::open(&config, &store).await.unwrap();
-    sync(&index, &store, store.sequence().unwrap()).await;
+    if fixture.0.join("bulk").exists() {
+        index
+            .sync_window(
+                &store,
+                store.sequence().unwrap(),
+                1,
+                &mut SyncMode::for_backlog(2048, false, &|| Ok(())),
+                &|| Ok(()),
+            )
+            .await
+            .unwrap();
+    } else {
+        sync(&index, &store, store.sequence().unwrap()).await;
+    }
     panic!("index crash checkpoint not reached");
+}
+
+#[tokio::test]
+async fn bulk_crash_replays_appends_and_publishes_one_auditable_range() {
+    let fixture = Fixture::new();
+    std::fs::write(fixture.0.join("bulk"), []).unwrap();
+    let config = fixture.config();
+    let store = Storage::open(&config).await.unwrap();
+    let original = memory(&store, "setting", "old setting", None).await;
+    let target = memory(&store, "other", "durable other", None).await;
+    store.close().await.unwrap();
+    crate::storage::crash_tests::kill_at(
+        &fixture.0,
+        "index-before-progress",
+        "retrieval::tests::crash_child",
+    );
+
+    let store = Storage::open(&config).await.unwrap();
+    let index = Index::open(&config, &store).await.unwrap();
+    assert_eq!(index.table.count_rows(None).await.unwrap(), 2);
+    assert_eq!(status(&store).unwrap().lexical_watermark, 0);
+    let range = |first| RecordKey {
+        kind: RecordKind::State,
+        id: format!("search/completion-range/{GENERATION}/{first:020}"),
+    };
+    assert!(store.current(&range(1)).unwrap().is_none());
+    let mode = &mut SyncMode::for_backlog(2048, false, &|| Ok(()));
+    let progress = index
+        .sync_window(&store, target, 1, mode, &|| Ok(()))
+        .await
+        .unwrap();
+    assert_eq!(
+        (progress.lexical_watermark, progress.indexed_rows),
+        (target, 2)
+    );
+    let record = store.current(&range(1)).unwrap().unwrap();
+    let first: serde_json::Value = serde_json::from_str(&record.content).unwrap();
+    assert_eq!(first["generation"], GENERATION);
+    assert_eq!(first["first"], 1);
+    assert_eq!(first["last"], target);
+    assert_eq!(first["empty"], "not_required");
+    assert_eq!(
+        first["outcomes_by_outbox_memory_order"],
+        serde_json::json!([[], ["indexed"], [], ["indexed"]])
+    );
+    let interim = memory(&store, "setting", "superseded setting", Some(original)).await;
+    let final_seq = memory(&store, "setting", "updated setting", Some(interim)).await;
+    let update = index
+        .sync_window(&store, final_seq, 1, mode, &|| Ok(()))
+        .await
+        .unwrap();
+    assert_eq!(
+        (update.lexical_watermark, update.indexed_rows),
+        (final_seq, 2)
+    );
+    let next: serde_json::Value =
+        serde_json::from_str(&store.current(&range(target + 1)).unwrap().unwrap().content).unwrap();
+    for (seq, outcome) in [(interim, "superseded"), (final_seq, "indexed")] {
+        let revisions = store.outbox(seq).unwrap().unwrap().revisions;
+        let reference = revisions
+            .iter()
+            .find(|r| r.key.kind == RecordKind::Memory)
+            .unwrap();
+        assert_eq!(reference.key.id, "setting");
+        assert_eq!(reference.commit_seq, seq);
+        assert_eq!(
+            next["outcomes_by_outbox_memory_order"][(seq - target - 1) as usize],
+            serde_json::json!([outcome])
+        );
+    }
+    assert!(index.keyword("old", &scope(), 10).await.unwrap().is_empty());
+    assert_eq!(
+        index.keyword("updated", &scope(), 10).await.unwrap(),
+        vec![("setting".to_owned(), final_seq)]
+    );
+    drop(index);
+    store.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn bulk_rechecks_the_lease_at_publication_and_recovers_in_the_same_writer() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let fixture = Fixture::new();
+    let config = fixture.config();
+    let store = Storage::open(&config).await.unwrap();
+    let target = memory(&store, "partial", "partial native append", None).await;
+    let index = Index::open(&config, &store).await.unwrap();
+    let checks = AtomicUsize::new(0);
+    let check = || {
+        if checks.fetch_add(1, Ordering::Relaxed) == 1 {
+            Err(error("LEASE_LOST"))
+        } else {
+            Ok(())
+        }
+    };
+    let mut mode = SyncMode::for_backlog(2048, false, &check);
+    assert!(
+        matches!(index.sync_window(&store, target, 1, &mut mode, &|| Ok(())).await,
+                     Err(e) if e.code == "LEASE_LOST")
+    );
+    assert_eq!(status(&store).unwrap().lexical_watermark, 0);
+    assert_eq!(index.table.count_rows(None).await.unwrap(), 1);
+    let progress = index
+        .sync_window(&store, target, 1, &mut mode, &|| Ok(()))
+        .await
+        .unwrap();
+    assert_eq!(
+        (progress.lexical_watermark, progress.indexed_rows),
+        (target, 1)
+    );
+    // A short published range (also possible at the Memory-outcome limit) must
+    // permit subsequent disjoint appends at its true watermark.
+    assert!(
+        mode.batch(&index.table, index.budget_mib, target, &|| Ok(()))
+            .await
+            .unwrap()
+            .append_only
+    );
+    drop(index);
+    store.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn dense_bulk_ranges_append_after_an_early_checkpoint_and_defer_candidate_indexes() {
+    let fixture = Fixture::new();
+    let config = fixture.config();
+    let store = Storage::open(&config).await.unwrap();
+    let original = memory(&store, "original", "early original", None).await;
+    let mut record = Domain::new(&store)
+        .active("original")
+        .unwrap()
+        .unwrap()
+        .record;
+    for seq in 0..257 {
+        let mut changes = Vec::new();
+        for n in 0..16 {
+            let id = format!("dense-{seq}-{n}");
+            record.semantic_sha256 = semantic_hash(&id, &record.draft, &record.provenance).unwrap();
+            changes.push(Change {
+                key: RecordKey {
+                    kind: RecordKind::Memory,
+                    id: id.clone(),
+                },
+                expected_revision: None,
+                content: serde_json::to_string(&record).unwrap(),
+            });
+            changes.push(Change {
+                key: RecordKey {kind: RecordKind::State, id: format!("adoption/{}", hash(id.as_bytes()))},
+                expected_revision: None, content: serde_json::json!({"schema_version":1,"memory_id":id,"scope":scope(),"active":true}).to_string(),
+            });
+        }
+        store
+            .commit(&CommitRequest {
+                request_id: format!("dense-seq-{seq}"),
+                config_generation: 1,
+                policy_revision: None,
+                changes,
+            })
+            .await
+            .unwrap();
+    }
+    let target = store.sequence().unwrap();
+    let pending = Index::start_rebuild(&store, "dense", 1, &|| Ok(()))
+        .await
+        .unwrap();
+    let index = Index::open_generation(
+        Arc::new(IndexOwner::open(&config).await.unwrap()),
+        pending,
+        true,
+    )
+    .await
+    .unwrap();
+    let mut mode = SyncMode::for_backlog(target, true, &|| Ok(()));
+    let first = index
+        .sync_window(&store, target, 1, &mut mode, &|| Ok(()))
+        .await
+        .unwrap();
+    assert_eq!(first.indexed_rows, 4097);
+    assert_eq!(first.lexical_watermark, target - 1);
+    assert!(index.table.list_indices().await.unwrap().is_empty());
+    assert!(
+        matches!(mode, SyncMode::Bulk { native_ceiling: Some(high), .. } if high == first.lexical_watermark)
+    );
+    let version = index.table.version().await.unwrap();
+    let last = index
+        .sync_window(&store, target, 1, &mut mode, &|| Ok(()))
+        .await
+        .unwrap();
+    assert_eq!(last.indexed_rows, 4113);
+    let dataset = index.table.dataset().unwrap().get().await.unwrap();
+    assert_eq!(
+        dataset
+            .read_transaction_by_version(version + 1)
+            .await
+            .unwrap()
+            .unwrap()
+            .operation
+            .name(),
+        "Append"
+    );
+    assert!(
+        index
+            .table
+            .list_indices()
+            .await
+            .unwrap()
+            .iter()
+            .any(|i| i.columns == ["body"])
+    );
+    let new = memory(&store, "original", "replacement phrase", Some(original)).await;
+    let updated = index
+        .sync_window(&store, new, 1, &mut mode, &|| Ok(()))
+        .await
+        .unwrap();
+    assert_eq!(updated.indexed_rows, last.indexed_rows);
+    assert_eq!(
+        index.keyword("replacement", &scope(), 10).await.unwrap(),
+        [("original".into(), new)]
+    );
+    drop(dataset);
+    drop(index);
+    store.close().await.unwrap();
+}
+
+#[test]
+fn bulk_range_fits_an_authority_record_at_both_limits() {
+    let mut ledger = CompletionLedger::new(true);
+    for seq in 1..=1983 {
+        assert!(!ledger.record(GENERATION, seq, vec![]).unwrap());
+    }
+    for offset in 0..65 {
+        let count = if offset == 0 { 63 } else { 64 };
+        let outcomes = (0..count)
+            .map(|_| Completion {
+                key_hash: hash(b"fixture"),
+                revision: 1984 + offset,
+                outcome: "scope_excluded",
+            })
+            .collect();
+        assert_eq!(
+            ledger.record(GENERATION, 1984 + offset, outcomes).unwrap(),
+            offset == 64
+        );
+    }
+    let changes = ledger.finish(GENERATION, 1).unwrap();
+    assert_eq!(changes.len(), 1);
+    assert!(changes[0].content.len() < 128 * 1024);
+    let packed: serde_json::Value = serde_json::from_str(&changes[0].content).unwrap();
+    assert_eq!(packed["last"], 2048);
+    assert_eq!(
+        packed["outcomes_by_outbox_memory_order"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2048
+    );
 }
 
 #[tokio::test]
@@ -1011,11 +1295,14 @@ async fn maintenance_keeps_unindexed_reads_and_authority_progress() {
         .unwrap();
     previous.checkout(version).await.unwrap();
     let denied = index
-        .maintain_tables(None, &|| Err(error("READ_DENIED")))
+        .maintain_tables(None, false, &|| Err(error("READ_DENIED")))
         .await;
     assert!(matches!(denied, Err(e) if e.code == "READ_DENIED"));
     assert_eq!(index.table.version().await.unwrap(), version);
-    index.maintain_tables(None, &|| Ok(())).await.unwrap();
+    index
+        .maintain_tables(None, false, &|| Ok(()))
+        .await
+        .unwrap();
     assert!(
         index
             .table
@@ -1056,7 +1343,10 @@ async fn maintenance_keeps_unindexed_reads_and_authority_progress() {
     );
     drop(previous);
     let maintained_version = index.table.version().await.unwrap();
-    index.maintain_tables(None, &|| Ok(())).await.unwrap();
+    index
+        .maintain_tables(None, false, &|| Ok(()))
+        .await
+        .unwrap();
     assert_eq!(index.table.version().await.unwrap(), maintained_version);
     assert_eq!(
         serde_json::to_value(status(&store).unwrap()).unwrap(),
@@ -1199,7 +1489,7 @@ async fn maintenance_keeps_the_writer_generation_when_a_reader_replaces_the_cach
         .unwrap();
     assert_eq!(before.num_unindexed_rows, 48);
     index
-        .maintain_tables(Some(writer.as_ref()), &|| Ok(()))
+        .maintain_tables(Some(writer.as_ref()), false, &|| Ok(()))
         .await
         .unwrap();
     let after = writer

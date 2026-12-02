@@ -4,6 +4,7 @@ mod batch;
 mod tests;
 mod vector;
 use batch::NativeBatch;
+pub(crate) use batch::SyncMode;
 use std::sync::Arc;
 pub use vector::VectorStatus;
 pub(crate) use vector::model_error;
@@ -706,6 +707,7 @@ impl Index {
     pub(crate) async fn maintain_tables(
         &self,
         vector: Option<&vector::VectorIndex>,
+        bulk: bool,
         authorize: &(impl Fn() -> Result<()> + Sync),
     ) -> Result<()> {
         let buffer_mib = (self.budget_mib / 64).clamp(1, 8) as usize;
@@ -723,8 +725,8 @@ impl Index {
             table
                 .optimize(lancedb::table::OptimizeAction::Compact {
                     options: lancedb::table::CompactionOptions {
-                        target_rows_per_fragment: 512,
-                        max_rows_per_group: 128,
+                        target_rows_per_fragment: if bulk { 8192 } else { 512 },
+                        max_rows_per_group: if bulk { 512 } else { 128 },
                         max_bytes_per_file: Some(
                             (self.budget_mib as usize / 16).clamp(1, 32) * 1024 * 1024,
                         ),
@@ -732,7 +734,7 @@ impl Index {
                         batch_size: Some(buffer_mib * 2),
                         io_buffer_size: Some((buffer_mib * 1024 * 1024) as u64),
                         max_source_fragments: Some(64),
-                        max_source_rows: Some(1024),
+                        max_source_rows: Some(if bulk { 16384 } else { 1024 }),
                         // Cover valid wide rows without increasing the scan buffer.
                         max_source_bytes: Some(256 * 1024 * 1024),
                         ..Default::default()
@@ -877,12 +879,30 @@ impl Index {
         Ok(value)
     }
 
-    /// Apply at most 32 complete authority transactions. Replays replace the same primary keys.
+    /// Publish one contiguous window after applying its native changes.
     pub async fn sync_batch(
         &self,
         storage: &Storage,
         target: u64,
         config_generation: u64,
+        authorize: &(impl Fn() -> Result<()> + Sync),
+    ) -> Result<Status> {
+        self.sync_window(
+            storage,
+            target,
+            config_generation,
+            &mut SyncMode::Incremental,
+            authorize,
+        )
+        .await
+    }
+
+    pub(crate) async fn sync_window(
+        &self,
+        storage: &Storage,
+        target: u64,
+        config_generation: u64,
+        mode: &mut SyncMode<'_>,
         authorize: &(impl Fn() -> Result<()> + Sync),
     ) -> Result<Status> {
         let mut progress = storage
@@ -899,11 +919,19 @@ impl Index {
         if progress.generation != self.generation {
             return Err(error("INDEX_GENERATION_MISMATCH"));
         }
-        let end = target.min(before.saturating_add(32));
+        if before >= target {
+            return Ok(progress);
+        }
+        let end = mode.end(before, target);
         let mut changed = false;
-        let mut completions = Vec::new();
-        let mut pending = NativeBatch::new(self.owner.budget_mib);
+        let mut completions = CompletionLedger::new(mode.bulk());
+        let mut pending = mode
+            .batch(&self.table, self.owner.budget_mib, before, authorize)
+            .await?;
         for seq in before + 1..=end {
+            if (seq - before).is_multiple_of(32) {
+                mode.check()?;
+            }
             let entry = storage.outbox(seq)?.ok_or_else(|| error("OUTBOX_GAP"))?;
             let mut records = Vec::new();
             for reference in entry
@@ -919,11 +947,16 @@ impl Index {
                     })
                     .await?;
                 let outcome = completion_outcome(reference, memory.as_ref());
-                records.push(serde_json::json!({"key_hash":key,"revision":reference.commit_seq,"outcome":outcome}));
+                records.push(Completion {
+                    key_hash: key.clone(),
+                    revision: reference.commit_seq,
+                    outcome,
+                });
                 if outcome == "superseded" {
                     continue;
                 }
                 if let Some(memory) = memory {
+                    pending.append_only &= memory.previous.is_none();
                     let body = format!(
                         "{}\n{}\n{}\n{}",
                         memory.record.draft.claim,
@@ -949,14 +982,17 @@ impl Index {
                 }
                 changed = true;
             }
-            completions.push(completion_change(&progress.generation, seq, records)?);
             progress.lexical_watermark = seq;
+            if completions.record(&progress.generation, seq, records)? {
+                break;
+            }
         }
-        if progress.lexical_watermark == before {
-            return Ok(progress);
-        }
+        mode.check()?;
         pending.flush(&self.table).await?;
-        if changed || before == 0 {
+        if progress.lexical_watermark == target
+            || (!mode.bulk() && (changed || before == 0))
+            || (!self.pending && before == 0)
+        {
             let indices = self.table.list_indices().await.map_err(index_error)?;
             for column in ["key", "scope"] {
                 if !indices.iter().any(|i| i.columns == [column]) {
@@ -998,10 +1034,14 @@ impl Index {
             },
             config_generation,
             &progress,
-            completions,
-            authorize,
+            completions.finish(&progress.generation, before + 1)?,
+            &|| {
+                mode.check()?;
+                authorize()
+            },
         )
         .await?;
+        mode.published(&pending, progress.lexical_watermark);
         #[cfg(test)]
         crate::storage::crash_tests::checkpoint("index-after-progress");
         Ok(progress)
@@ -1069,11 +1109,67 @@ fn completion_outcome(
         None => "inactive",
     }
 }
-fn completion_change(
-    generation: &str,
-    seq: u64,
-    records: Vec<serde_json::Value>,
-) -> Result<Change> {
+#[derive(Serialize)]
+struct Completion {
+    key_hash: String,
+    revision: u64,
+    outcome: &'static str,
+}
+
+enum CompletionLedger {
+    Online(Vec<Change>),
+    Bulk {
+        outcomes: Vec<Vec<&'static str>>,
+        records: usize,
+    },
+}
+
+impl CompletionLedger {
+    fn new(bulk: bool) -> Self {
+        if bulk {
+            Self::Bulk {
+                outcomes: Vec::new(),
+                records: 0,
+            }
+        } else {
+            Self::Online(Vec::new())
+        }
+    }
+
+    fn record(&mut self, generation: &str, seq: u64, entries: Vec<Completion>) -> Result<bool> {
+        match self {
+            Self::Online(changes) => {
+                changes.push(completion_change(generation, seq, entries)?);
+                Ok(false)
+            }
+            Self::Bulk { outcomes, records } => {
+                *records += entries.len();
+                outcomes.push(entries.into_iter().map(|e| e.outcome).collect());
+                // Each transaction contributes at most 64 additional outcomes.
+                Ok(*records >= 4096)
+            }
+        }
+    }
+
+    fn finish(self, generation: &str, first: u64) -> Result<Vec<Change>> {
+        match self {
+            Self::Online(changes) => Ok(changes),
+            Self::Bulk { outcomes, .. } => Ok(vec![Change {
+                key: RecordKey {
+                    kind: RecordKind::State,
+                    id: format!("search/completion-range/{generation}/{first:020}"),
+                },
+                expected_revision: None,
+                content: serde_json::to_string(&serde_json::json!({
+                    "generation": generation, "first": first, "last": first + (outcomes.len() as u64 - 1),
+                    "empty": "not_required", "outcomes_by_outbox_memory_order": outcomes,
+                }))?,
+            }]),
+        }
+    }
+}
+
+fn completion_change(generation: &str, seq: u64, records: Vec<Completion>) -> Result<Change> {
     let reason = if records.is_empty() {
         "not_required"
     } else {

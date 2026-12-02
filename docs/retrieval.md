@@ -134,6 +134,23 @@ publication replaces the same row keys; a completed prefix does not rewrite them
 A failed embedding stores its call error/trace without advancing that prefix,
 including finite-f64 conversion overflow and zero/invalid pooled cosine vectors.
 
+A fresh generation with at least 256 outstanding authority sequences or an
+existing generation with a backlog of at least 2,048 uses bulk sync. The daemon
+streams up to 2,048 sequences per checkpoint. It ends a checkpoint early
+after 4,096 Memory outcomes, including every remaining outcome of that transaction.
+The State key `search/completion-range/<generation>/<first>` contains inclusive
+`first` and `last` sequences. Entry `i` of `outcomes_by_outbox_memory_order`
+corresponds to outbox sequence `first + i`. Its values follow that transaction's
+Memory revision references in their stored order. An empty array means
+`not_required`. Ordinary incremental syncs retain the individual completion keys.
+
+The bulk writer appends first revisions in bounded native batches. On reopen it
+checks the native revision column for unpublished rows and uses keyed merges
+when replay could encounter one. Updates retain keyed replacement semantics.
+The public lexical table builds FTS before exposing its first checkpoint.
+A private rebuild can defer FTS until the target, and a fresh bulk vector table
+trains IVF at the target. Queries against active generations remain available.
+
 `index status` reports requested-generation progress, its model identity and
 dimension, any explicit `embedding_scopes`, the active vector
 generation/configuration, and `building`. Search
@@ -181,8 +198,8 @@ returned Memory text remains intact. Long embedding claims are split into bounde
 This preprocessing identity is part of the vector generation.
 
 Vector indexing groups chunks from the same scope into requests of at most
-eight inputs. The model dimension and serialized request size can lower that
-limit. Before sending each request, the daemon checks that the selected
+eight inputs during incremental sync and 32 during bulk sync. The model dimension,
+512 KiB response budget and 32 KiB serialized request limit can lower the count. Before sending each request, the daemon checks that the selected
 revisions are still active. If a concurrent edit changes one, the daemon reads
 the unpublished window again. This can repeat an earlier embedding call.
 The completion ledger follows the original transaction order.

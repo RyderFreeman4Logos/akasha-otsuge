@@ -16,6 +16,7 @@ pub const MAX_PLAN_BYTES: usize = 16 * 1024;
 pub const MAX_RESPONSE_BYTES: usize = 512 * 1024;
 pub const MAX_CALLS: usize = 3;
 const MAX_BATCH: usize = 8;
+pub(crate) const MAX_EMBEDDING_BATCH: usize = 32;
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -68,6 +69,9 @@ impl Plan {
         }
         let mut budget = config.timeouts().cleanup;
         for call in &self.calls {
+            if matches!(&call.input, Input::Embedding {texts} if texts.len() > MAX_BATCH) {
+                return Err(Error("INVALID_REQUEST"));
+            }
             call.request(config)?;
             budget = budget
                 .checked_add(config.timeouts().providers[&call.profile])
@@ -90,8 +94,8 @@ impl Call {
             .get(&self.profile)
             .ok_or(Error("MODEL_NOT_CONFIGURED"))?;
         let valid_text = |s: &str| !s.trim().is_empty() && s.len() <= MAX_PLAN_BYTES;
-        let valid_batch = |batch: &[String]| {
-            !batch.is_empty() && batch.len() <= MAX_BATCH && batch.iter().all(|s| valid_text(s))
+        let valid_batch = |batch: &[String], limit| {
+            !batch.is_empty() && batch.len() <= limit && batch.iter().all(|s| valid_text(s))
         };
         let request = match &self.input {
             Input::Text {
@@ -107,7 +111,8 @@ impl Call {
                 ))
             }
             Input::Embedding { texts }
-                if model.kind == ModelKind::Embedding && valid_batch(texts) =>
+                if model.kind == ModelKind::Embedding
+                    && valid_batch(texts, MAX_EMBEDDING_BATCH) =>
             {
                 Ok((
                     "embeddings",
@@ -117,7 +122,7 @@ impl Call {
             Input::Reranker { query, documents }
                 if model.kind == ModelKind::Reranker
                     && valid_text(query)
-                    && valid_batch(documents) =>
+                    && valid_batch(documents, MAX_BATCH) =>
             {
                 Ok((
                     "rerank",
@@ -426,6 +431,37 @@ async fn idle<T>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bulk_embedding_batches_keep_the_public_plan_and_wire_limits() {
+        let config = crate::config::resolve(
+            "[models.embed]\nkind='embedding'\nendpoint='http://127.0.0.1:1/v1'\nmodel='fixture'\ndimension=2\nlocal=true",
+            None, "", &crate::config::Paths { data_dir: "/unused".into(), socket_path: "/unused/socket".into() },
+        ).unwrap();
+        let call = |n, text: &str| Call {
+            profile: "embed".into(),
+            input: Input::Embedding {
+                texts: vec![text.to_owned(); n],
+            },
+        };
+        assert!(call(32, "short").request(&config).is_ok());
+        assert!(call(33, "short").request(&config).is_err());
+        assert!(call(32, &"a".repeat(2048)).request(&config).is_err());
+        assert!(
+            Plan {
+                calls: vec![call(8, "short")]
+            }
+            .validate(&config)
+            .is_ok()
+        );
+        assert!(
+            Plan {
+                calls: vec![call(9, "short")]
+            }
+            .validate(&config)
+            .is_err()
+        );
+    }
 
     #[tokio::test]
     async fn live_authority_is_checked_after_the_provider_queue() {

@@ -86,6 +86,7 @@ pub(crate) struct VectorIndex {
 }
 
 struct EmbeddingRow {
+    first_revision: bool,
     key: String,
     id: String,
     revision: u64,
@@ -172,12 +173,13 @@ impl VectorIndex {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub async fn sync_batch<F, C>(
+    pub(crate) async fn sync_batch<F, C>(
         &self,
         storage: &Storage,
         target: u64,
         snapshot: &crate::config::Snapshot<()>,
         client: &Client,
+        mode: &mut SyncMode<'_>,
         workflow: &Deadline,
         cancel: C,
         authorize: &(impl Fn() -> Result<()> + Sync),
@@ -198,12 +200,32 @@ impl VectorIndex {
             return Err(error("INDEX_GENERATION_MISMATCH"));
         }
         let before = progress.watermark;
-        let end = target.min(before.saturating_add(32));
+        if before >= target {
+            return Ok(progress);
+        }
+        let end = mode.end(before, target);
         let mut changed = false;
-        let mut completions = Vec::new();
-        let mut pending = NativeBatch::new(config.config().runtime.memory_budget_mib);
+        let mut completions = CompletionLedger::new(mode.bulk());
+        let mut pending = mode
+            .batch(
+                &self.table,
+                config.config().runtime.memory_budget_mib,
+                before,
+                authorize,
+            )
+            .await?;
+        let lookahead = if mode.bulk() {
+            let bytes = config.config().runtime.memory_budget_mib as usize * 1024 * 1024 / 64;
+            (bytes / (progress.dimension as usize * 4)).clamp(1, 256)
+        } else {
+            32
+        };
+        let mut through = before;
         let mut embedding_rows = Vec::new();
         for seq in before + 1..=end {
+            if (seq - before).is_multiple_of(32) {
+                mode.check()?;
+            }
             let entry = storage.outbox(seq)?.ok_or_else(|| error("OUTBOX_GAP"))?;
             let mut records = Vec::new();
             for reference in entry
@@ -228,7 +250,17 @@ impl VectorIndex {
                     "indexed" if !required => "scope_excluded",
                     outcome => outcome,
                 };
-                records.push(serde_json::json!({"key_hash":row_key,"revision":reference.commit_seq,"outcome":outcome}));
+                records.push(Completion {
+                    key_hash: row_key.clone(),
+                    revision: reference.commit_seq,
+                    outcome,
+                });
+                if outcome == "scope_excluded"
+                    && pending.append_only
+                    && memory.as_ref().is_some_and(|m| m.previous.is_none())
+                {
+                    continue;
+                }
                 if let Some(memory) = memory.filter(|_| outcome == "indexed") {
                     let scope = hash(&serde_json::to_vec(&memory.record.draft.scope)?);
                     // Transactions can contain many Memory revisions. Bound lookahead independently.
@@ -236,7 +268,7 @@ impl VectorIndex {
                         .iter()
                         .map(|row: &EmbeddingRow| row.text.len())
                         .sum();
-                    if embedding_rows.len() == 32
+                    if embedding_rows.len() >= lookahead
                         || buffered_bytes + memory.record.draft.claim.len() > 128 * 1024
                         || embedding_rows.iter().any(|row| row.key == row_key)
                     {
@@ -250,6 +282,7 @@ impl VectorIndex {
                             authorize,
                             &mut progress,
                             &mut pending,
+                            mode.bulk(),
                         )
                         .await?;
                     }
@@ -257,6 +290,7 @@ impl VectorIndex {
                         key: row_key,
                         id: reference.key.id.clone(),
                         revision: memory.revision.commit_seq,
+                        first_revision: memory.previous.is_none(),
                         scope,
                         text: memory.record.draft.claim.clone(),
                     });
@@ -271,6 +305,7 @@ impl VectorIndex {
                         authorize,
                         &mut progress,
                         &mut pending,
+                        mode.bulk(),
                     )
                     .await?;
                     if outcome == "superseded" {
@@ -280,7 +315,10 @@ impl VectorIndex {
                 }
                 changed = true;
             }
-            completions.push(completion_change(&progress.generation, seq, records)?);
+            through = seq;
+            if completions.record(&progress.generation, seq, records)? {
+                break;
+            }
         }
         self.flush_embedding_rows(
             &mut embedding_rows,
@@ -292,15 +330,15 @@ impl VectorIndex {
             authorize,
             &mut progress,
             &mut pending,
+            mode.bulk(),
         )
         .await?;
-        progress.watermark = before.max(end);
-        if progress.watermark == before {
-            return Ok(progress);
-        }
+        mode.check()?;
         pending.flush(&self.table).await?;
+        progress.watermark = through;
         progress.indexed_rows = self.table.count_rows(None).await.map_err(index_error)?;
-        if changed && progress.indexed_rows > 0 {
+        if progress.indexed_rows > 0 && ((!mode.bulk() && changed) || progress.watermark == target)
+        {
             let indices = self.table.list_indices().await.map_err(index_error)?;
             for column in ["key", "scope"] {
                 if !indices.iter().any(|i| i.columns == [column]) {
@@ -311,7 +349,7 @@ impl VectorIndex {
                         .map_err(index_error)?;
                 }
             }
-            if !indices.iter().any(|i| i.columns == ["vector"]) {
+            if progress.watermark == target && !indices.iter().any(|i| i.columns == ["vector"]) {
                 // Training samples and partition count stay inside this owner's configured budget.
                 let bytes = config.config().runtime.memory_budget_mib as usize * 1024 * 1024 / 16;
                 let partitions = ((progress.indexed_rows as f64).sqrt() as usize)
@@ -338,10 +376,14 @@ impl VectorIndex {
             key(&progress.generation),
             snapshot.generation(),
             &progress,
-            completions,
-            authorize,
+            completions.finish(&progress.generation, before + 1)?,
+            &|| {
+                mode.check()?;
+                authorize()
+            },
         )
         .await?;
+        mode.published(&pending, through);
         Ok(progress)
     }
 
@@ -357,6 +399,7 @@ impl VectorIndex {
         authorize: &(impl Fn() -> Result<()> + Sync),
         progress: &mut VectorStatus,
         pending: &mut NativeBatch,
+        bulk: bool,
     ) -> Result<()>
     where
         F: std::future::Future<Output = &'static str>,
@@ -393,7 +436,14 @@ impl VectorIndex {
             // Keep response headroom as dimensions grow; the provider still enforces its byte cap.
             let limit = (crate::provider::MAX_RESPONSE_BYTES
                 / (progress.dimension as usize * 32 + 256))
-                .clamp(1, 8);
+                .clamp(
+                    1,
+                    if bulk {
+                        crate::provider::MAX_EMBEDDING_BATCH
+                    } else {
+                        8
+                    },
+                );
             let mut offset = 0;
             let mut parts = 0;
             while offset < chunks.len() {
@@ -526,6 +576,7 @@ impl VectorIndex {
                 ],
             )
             .map_err(index_error)?;
+            pending.append_only &= row.first_revision;
             pending.push(&self.table, row.key, Some(batch)).await?;
         }
         Ok(())
