@@ -81,6 +81,7 @@ pub(crate) struct VectorIndex {
     pub generation: String,
     pub(super) table: Table,
     group_search: bool,
+    checkpoint_rows: usize,
     schema: Arc<Schema>,
     pub(super) maintained_version: std::sync::atomic::AtomicU64,
 }
@@ -168,8 +169,33 @@ impl VectorIndex {
             schema,
             // Only the constrained (512 MiB) profile demonstrated a benefit from serial groups.
             group_search: budget_mib <= 512,
+            checkpoint_rows: ((budget_mib as usize * 1024 * 1024 / 16)
+                / (progress.dimension as usize * std::mem::size_of::<f32>()))
+            .max(1),
             maintained_version: std::sync::atomic::AtomicU64::new(0),
         })
+    }
+
+    // A store from an interrupted older build can already have an entire unindexed vector table.
+    // The normal create/optimize path would index all these rows in one call.
+    pub(super) async fn cover_large_tail(
+        &self,
+        rows: usize,
+        authorize: &(impl Fn() -> Result<()> + Sync),
+    ) -> Result<()> {
+        if rows <= self.checkpoint_rows.saturating_mul(2) {
+            return Ok(());
+        }
+        let stats = self
+            .table
+            .index_stats("vector_idx")
+            .await
+            .map_err(index_error)?;
+        let missing = stats.map_or(rows, |s| s.num_unindexed_rows);
+        if missing > self.checkpoint_rows.saturating_mul(2) {
+            segments::cover_fragments(&self.table, self.checkpoint_rows, authorize).await?;
+        }
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -339,13 +365,16 @@ impl VectorIndex {
         progress.indexed_rows = self.table.count_rows(None).await.map_err(index_error)?;
         // Training/shuffling all vectors at the end can stall a constrained daemon for minutes.
         // Trigger a coarse native pass after a memory-sized prefix, then bound each unindexed tail.
-        let vector_bytes = progress.dimension as usize * std::mem::size_of::<f32>();
-        let native_budget = config.config().runtime.memory_budget_mib as usize * 1024 * 1024 / 16;
-        let checkpoint_rows = (native_budget / vector_bytes).max(1);
+        let checkpoint_rows = self.checkpoint_rows;
         let bulk_checkpoint = mode.bulk() && changed && progress.indexed_rows >= checkpoint_rows;
         if progress.indexed_rows > 0
             && (bulk_checkpoint || (!mode.bulk() && changed) || progress.watermark == target)
         {
+            self.cover_large_tail(progress.indexed_rows, &|| {
+                mode.check()?;
+                authorize()
+            })
+            .await?;
             let indices = self.table.list_indices().await.map_err(index_error)?;
             for column in ["key", "scope"] {
                 if !indices.iter().any(|i| i.columns == [column]) {

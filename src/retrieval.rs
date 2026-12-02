@@ -713,9 +713,9 @@ impl Index {
         let buffer_mib = (self.budget_mib / 64).clamp(1, 8) as usize;
         use lancedb::table::OptimizeOptions;
         // A vector partition split can reload every existing delta under the daemon's memory limit.
-        let lexical = (&self.table, &self.maintained_version, false);
-        let vector = vector.map(|v| (&v.table, &v.maintained_version, true));
-        for (table, maintained, is_vector) in std::iter::once(lexical).chain(vector) {
+        let lexical = (&self.table, &self.maintained_version, None);
+        let vector = vector.map(|v| (&v.table, &v.maintained_version, Some(v)));
+        for (table, maintained, vector) in std::iter::once(lexical).chain(vector) {
             authorize()?;
             if maintained.load(std::sync::atomic::Ordering::Relaxed)
                 == table.version().await.map_err(index_error)?
@@ -744,7 +744,13 @@ impl Index {
                 .await
                 .map_err(index_error)?;
             authorize()?;
-            let options = if is_vector {
+            let options = if let Some(vector) = vector {
+                vector
+                    .cover_large_tail(
+                        table.count_rows(None).await.map_err(index_error)?,
+                        authorize,
+                    )
+                    .await?;
                 OptimizeOptions::append()
             } else {
                 self.lexical_merge_count()

@@ -150,7 +150,13 @@ when replay could encounter one. Updates retain keyed replacement semantics.
 The public lexical table builds FTS before exposing its first checkpoint.
 A private rebuild can defer FTS until the target. A fresh bulk vector table
 trains IVF at the target or when its vectors reach one sixteenth of the memory
-budget. Later native passes append an unindexed tail of that size. Queries against active generations remain available.
+budget, checked at each window. Later native passes append a tail of that size.
+An older interrupted table can already contain a larger unindexed tail. When
+that tail exceeds twice the checkpoint size, the writer indexes disjoint groups
+of existing Lance fragments and commits each group with the same IVF centroids.
+A physical fragment larger than the checkpoint runs alone. A retry reads native
+coverage to find the remaining fragments. Queries against active generations
+remain available.
 
 `index status` reports requested-generation progress, its model identity and
 dimension, any explicit `embedding_scopes`, the active vector

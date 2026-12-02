@@ -1773,3 +1773,67 @@ async fn segmented_ann_preserves_unindexed_rows_and_snapshot_during_native_updat
     drop(owner);
     storage.close().await.unwrap();
 }
+
+#[tokio::test]
+async fn bulk_legacy_vector_tail_resumes_from_committed_fragment_groups() {
+    use arrow_array::{FixedSizeListArray, types::Float32Type};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let fixture = Fixture::new();
+    let uri = fixture.0.to_str().unwrap();
+    let db = lancedb::connect(uri).execute().await.unwrap();
+    let batch = |start| {
+        let values = FixedSizeListArray::from_iter_primitive::<Float32Type, _, _>(
+            (start..start + 16).map(|i| Some(vec![Some(1.0), Some(i as f32 / 64.0)])),
+            2,
+        );
+        let data =
+            RecordBatch::try_from_iter([("vector", Arc::new(values) as arrow_array::ArrayRef)])
+                .unwrap();
+        let schema = data.schema();
+        Box::new(RecordBatchIterator::new(vec![Ok(data)], schema))
+            as Box<dyn arrow_array::RecordBatchReader + Send>
+    };
+    let table = db
+        .create_table("vectors", batch(0))
+        .execute()
+        .await
+        .unwrap();
+    for start in [16, 32, 48] {
+        table.add(batch(start)).execute().await.unwrap();
+    }
+    let checks = AtomicUsize::new(0);
+    let error = vector::segments::cover_fragments(&table, 16, &|| {
+        if checks.fetch_add(1, Ordering::Relaxed) == 2 {
+            return Err(error("PERMISSION_DENIED"));
+        }
+        Ok(())
+    })
+    .await
+    .unwrap_err();
+    assert_eq!(error.code, "PERMISSION_DENIED");
+    drop(table);
+    drop(db);
+    let db = lancedb::connect(uri).execute().await.unwrap();
+    let reopened = db.open_table("vectors").execute().await.unwrap();
+    let stats = reopened.index_stats("vector_idx").await.unwrap().unwrap();
+    assert_eq!((stats.num_indexed_rows, stats.num_unindexed_rows), (16, 48));
+    vector::segments::cover_fragments(&reopened, 16, &|| Ok(()))
+        .await
+        .unwrap();
+    let stats = reopened.index_stats("vector_idx").await.unwrap().unwrap();
+    assert_eq!(
+        (
+            stats.num_indexed_rows,
+            stats.num_unindexed_rows,
+            stats.num_indices
+        ),
+        (64, 0, Some(4))
+    );
+    // Native optimization rejects independently trained IVF centroids across adjacent segments.
+    reopened
+        .optimize(lancedb::table::OptimizeAction::Index(
+            lancedb::table::OptimizeOptions::merge(4),
+        ))
+        .await
+        .unwrap();
+}
