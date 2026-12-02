@@ -9,6 +9,7 @@ provides_hooks:
   - post_compaction
 provides_tools:
   - akasha_consult
+  - akasha_current_turn
   - context_describe
   - context_list
   - context_read

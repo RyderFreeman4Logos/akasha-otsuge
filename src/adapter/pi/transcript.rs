@@ -292,7 +292,7 @@ pub(super) fn decode(
         schema_version: 1,
         event: EventDraft {
             event_id: reference(source, native_id).event_id,
-            source_version: "pi-session-v3".into(),
+            source_version: super::SOURCE_VERSION.into(),
             runtime_instance: source.session.clone(),
             branch: source.thread.clone(),
             parent,

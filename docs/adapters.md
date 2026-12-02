@@ -46,6 +46,22 @@ installed CLI alone proves none of those optional capabilities. `NotRun` is not
 a successful self-test. `CompleteToFence`, `Lagging` and `Unavailable` describe
 retained context; unavailable or missing originals must be reported as gaps.
 
+## Read the current user turn
+
+Use `akasha_current_turn({})` in Pi or Hermes,
+`mcp__akasha-otsuge__current_turn({})` in Claude Code, or the native Codex
+hook command `akasha-otsuge current-turn`. The tool returns
+`data.invocation_id`, `data.text`, and `data.sources`. Each source span names
+the revision, byte range, and hash of the captured original. The call performs
+a local read and starts no Consult job. A historical Consult job can still
+read its original with `consult user-message JOB_ID`.
+
+The primitive reads up to 4096 UTF-8 bytes in a registered root conversation.
+A child agent may receive its task as a user-role message, so the tool requires
+the root caller for evidence of the user’s words. Adjacent text blocks use the
+host capture’s newline separator. A missing anchor, ambiguous turn boundary,
+or mixed attachment returns an error.
+
 ## Consult results and continuation
 
 A trusted Consult submission creates a durable job handle. Pi, Hermes and Claude
@@ -78,18 +94,14 @@ admitted call. It returns `job_id`, the exact UTF-8 `text` and its immutable
 no Runner start and works before a research receipt exists. It checks current
 access to the stored invocation, caller workspace, profile and source scope.
 
-Pi 1.4.0 follows the authenticated tool-call entry's parent chain to the
-nearest user message in the same turn. A model tool result can link the call
-to its user message. A user-issued `!` shell action is a separate input and
-stops this lookup. Codex 0.164.0 matches the native turn
-ID and user-text metadata on the captured response item. The read supports a
-single plain-text message up to 4,096 UTF-8 bytes. It checks up to 64 events
-and 64 KiB of raw event data. A capture gap, compaction boundary, ambiguous
-role, attachment or oversized input prevents a partial citation. Claude's
-captured user entry lacks a matching native turn ID. Hermes' export supplies
-no verified turn edge from the tool call to a user entry. Use the
-[Consult or Editor fallback](editor.md#apply-a-correction-from-the-current-conversation)
-in these cases.
+The four caller adapters share the original-message reader. Pi follows native
+tool messages on its parent chain. Claude follows the registered root
+conversation’s tool-use UUID and parent links. Hermes follows the private
+export through the verified tool call. Codex requires matching native turn ID
+and a user-text classification for every content block. A shell action, mixed
+attachment, compaction boundary or ambiguous message stops the read. The
+reader checks at most 64 events and 64 KiB of raw data for a message of up to
+4096 UTF-8 bytes.
 
 For a protocol error, failed runner, incomplete runner, or runner timeout, the
 public error includes `search_fallback`. From a shell with access to the same

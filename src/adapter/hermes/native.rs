@@ -20,6 +20,11 @@ pub enum NativeEvent {
         home: PathBuf,
         call: HermesCall,
     },
+    CurrentTurn {
+        binary: PathBuf,
+        home: PathBuf,
+        call: HermesCall,
+    },
     Consult {
         binary: PathBuf,
         home: PathBuf,

@@ -348,6 +348,7 @@ pub async fn handle(socket: &Path, binary: &Path, state: &Path, payload: &[u8]) 
     } else {
         ""
     };
+    let current_turn = selected && command.trim() == "akasha-otsuge current-turn";
     let query = parse_query(command)?;
     let args = if selected && query.is_none() {
         parse_hint(command)?
@@ -362,7 +363,7 @@ pub async fn handle(socket: &Path, binary: &Path, state: &Path, payload: &[u8]) 
     {
         return Ok(json!({}));
     }
-    if selected && args.is_none() && query.is_none() {
+    if selected && !current_turn && args.is_none() && query.is_none() {
         return Ok(json!({}));
     }
     if hook.agent_id.is_some() {
@@ -386,7 +387,7 @@ pub async fn handle(socket: &Path, binary: &Path, state: &Path, payload: &[u8]) 
         }
         return Ok(json!({}));
     }
-    if args.is_none() && query.is_none() {
+    if !current_turn && args.is_none() && query.is_none() {
         let until_ordinal = latest_ordinal(&hook.transcript_path)?;
         let registration = register(socket, binary, &hook).await?;
         send(
@@ -434,6 +435,16 @@ pub async fn handle(socket: &Path, binary: &Path, state: &Path, payload: &[u8]) 
         } else {
             send_command(socket, query).await?
         }
+    } else if current_turn {
+        let registration = register(socket, binary, &hook).await?;
+        send(
+            socket,
+            NativeEvent::CurrentTurn {
+                registration,
+                call: call.clone(),
+            },
+        )
+        .await?
     } else {
         let registration = register(socket, binary, &hook).await?;
         let job = send(

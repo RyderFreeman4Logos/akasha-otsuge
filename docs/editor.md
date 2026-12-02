@@ -38,55 +38,23 @@ a new patch against the current head, preserving all earlier revisions.
 
 ## Apply a correction from the current conversation
 
-After a user corrects a working choice, call the host's Consult tool in that
-same conversation. In Pi, call `akasha_consult({})`. In Codex, run the
-installed hook command `akasha-otsuge consult`. Save this call's response as
-`call.json` and the earlier `grill choose` response as `choice.json` in a
-private working directory. Use the same daemon socket or CLI profile as the
-host. An old job always identifies its own turn, even when its text matches
-the latest message. The agent can also use a previous `memory export` as `choice.json`.
-If neither is available, [search by topic in the project scope](retrieval.md#commands) and export the applicable decision.
+After a user corrects a working choice, call `akasha_current_turn({})`
+in Pi or Hermes, `mcp__akasha-otsuge__current_turn({})` in Claude Code, or
+`akasha-otsuge current-turn` through the installed Codex hook. Save the result
+as `turn.json` in a private working directory. Its `invocation_id` identifies
+this captured call, including when an earlier message had identical text.
 
-For a short, plain-text user message on Pi or Codex, read its original
-immediately from the current job. The command works while research is pending
-and after a failure or restart. The agent can save the user's exact visible
-message as `correction.txt`, preserving its UTF-8 bytes and line endings,
-to verify the read.
+Use the earlier `grill choose` result or `memory export` as `choice.json`.
+If needed, [search by topic in the project scope](retrieval.md#commands) and
+export the applicable decision. Check the original text and source spans from
+the current turn before applying the correction.
 
 ```bash
 set -euo pipefail
-job=$(jq -er '.data.job_id' call.json)
 memory=$(jq -er '.data.memory_id // .data.revision.key.id' choice.json)
 akasha-otsuge memory export "$memory" > before.json
-akasha-otsuge consult user-message "$job" |
-  jq -e --arg job "$job" --rawfile turn correction.txt '
-    .data | select(.job_id == $job and .text == $turn and (.sources | length) == 1)
-    | .sources[0]' > source.json
+jq -e '.data | select((.text | length) > 0 and (.sources | length) > 0) | .sources' turn.json > sources.json
 ```
-
-For other hosts or a turn the command cannot identify, the Consult researcher
-can use a hint such as “Read the latest user message inside this call's capture
-boundary and return its original as the sole evidence.” When the originating
-job finishes, verify the bytes and the cited event against the bound
-conversation. Read the same job again while its status is `pending`.
-
-```bash
-akasha-otsuge consult show "$job" > result.json
-akasha-otsuge consult original "$job" 0 |
-  jq -e --slurpfile result result.json --rawfile turn correction.txt '
-    .data | select(.truncated == false and .output == $turn and
-                   $result[0].data.evidence == [.reference]) | .reference' > source.json
-```
-
-If the result cites several spans, inspect `.data.evidence[]`. For a
-`result_budget` gap, get the full list from `consult receipt "$job" --full` at
-`.data.data.record.sources[]`. Use each span's `event_id`, `revision`, `start`
-and `end` with `show EVENT --revision REV --range START END` to read its bytes.
-Continue a truncated read from its returned end. Use only verified ranges for
-the user's message. A repeated quotation can have identical text in another
-event. If the source is missing or ambiguous, use the Editor below.
-The scoped search in a failed Consult's `search_fallback` can find an existing
-decision. A new chat message needs a read from the bound conversation.
 
 This template changes the claim when its existing conditions still apply.
 Update stale conditions according to the user's correction and keep unverified
@@ -95,15 +63,15 @@ corrected decision.
 
 ```bash
 set -euo pipefail
-job=$(jq -er '.data.job_id' call.json)
+turn=$(jq -er '.data.invocation_id | split("/") | last' turn.json)
 claim='Use TSV with a key/value header for the operations spreadsheet and JSON for application clients.'
-jq --arg claim "$claim" --slurpfile source source.json '
+jq --arg claim "$claim" --slurpfile source sources.json '
   .data | {scope: .record.draft.scope,
     changes: [{memory_id: .revision.key.id, expected_revision: .revision.commit_seq,
-      draft: (.record.draft | .claim = $claim | .source_spans += [$source[0]])}],
-    reason: $claim, evidence: $source, expires_at_ms: ((now + 3600) * 1000 | floor)}' \
+      draft: (.record.draft | .claim = $claim | .source_spans += $source[0])}],
+    reason: $claim, evidence: $source[0], expires_at_ms: ((now + 3600) * 1000 | floor)}' \
   before.json > patch.json
-key="correct-${job#consult/}"
+key="correct-${turn}"
 akasha-otsuge memory patch patch.json --idempotency-key "$key" | jq -e '.data.commit_seq'
 akasha-otsuge patch show "$key" > patch-audit.json
 ```

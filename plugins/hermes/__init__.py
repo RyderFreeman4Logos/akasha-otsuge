@@ -119,14 +119,14 @@ def _exchange(ctx, event, *, runner=False):
             raise BridgeError('PROTOCOL_ERROR') from None
 
 
-def _key(args, session_id, task_id):
-    if (not isinstance(args, dict) or set(args) - {'hint'}
+def _key(args, session_id, task_id, tool_name):
+    if (not isinstance(args, dict) or set(args) - ({'hint'} if tool_name == 'akasha_consult' else set())
             or (args.get('hint') is not None
                 and (not isinstance(args['hint'], str) or len(args['hint']) > 512))):
         raise BridgeError('INVALID_ARGUMENT')
     if not all(_identifier(s) for s in (session_id, task_id)):
         raise BridgeError('CALLER_AMBIGUOUS')
-    return (str(get_hermes_home().resolve()), session_id, task_id,
+    return (str(get_hermes_home().resolve()), session_id, task_id, tool_name,
             json.dumps(args, sort_keys=True, separators=(',', ':')))
 
 
@@ -308,11 +308,11 @@ def register(ctx):
     lock = threading.Lock()
 
     def before(tool_name='', args=None, session_id='', task_id='', turn_id='', tool_call_id='', **_):
-        if tool_name != 'akasha_consult':
+        if tool_name not in ('akasha_consult', 'akasha_current_turn'):
             return None
         key, entry = None, None
         try:
-            key = _key(args, session_id, task_id)
+            key = _key(args, session_id, task_id, tool_name)
             if not all(_identifier(s) for s in (turn_id, tool_call_id)):
                 raise BridgeError('CALLER_AMBIGUOUS')
             with lock:
@@ -324,15 +324,17 @@ def register(ctx):
                     raise BridgeError('RESOURCE_BUSY')
                 entry = {'event': None}
                 pending[key] = entry
-            event = _event(ctx, 'bind')
+            event = _event(ctx, 'bind' if tool_name == 'akasha_consult' else 'current_turn')
             event['call'] = {'session_id': session_id, 'task_id': task_id, 'turn_id': turn_id,
                              'tool_call_id': tool_call_id, 'profile_home': key[0],
                              'cwd': ctx.session_cwd()}
-            _exchange(ctx, event)
+            if tool_name == 'akasha_consult':
+                _exchange(ctx, event)
+                event = dict(event, op='consult', args=dict(args))
             with lock:
                 if pending.get(key) is not entry:
                     raise BridgeError('CALLER_AMBIGUOUS')
-                entry['event'] = dict(event, op='consult', args=dict(args))
+                entry['event'] = event
         except BridgeError as error:
             with lock:
                 if entry is not None and pending.get(key) is entry:
@@ -340,9 +342,9 @@ def register(ctx):
             return {'action': 'block', 'message': str(error)}
         return None
 
-    def consult(args, session_id='', task_id='', **_):
+    def consume(tool_name, args, session_id='', task_id='', **_):
         try:
-            key = _key(args, session_id, task_id)
+            key = _key(args, session_id, task_id, tool_name)
             with lock:
                 if key not in pending:
                     raise BridgeError('BINDING_UNAVAILABLE')
@@ -383,13 +385,18 @@ def register(ctx):
                     del pending[key]
         sync(session_id=session_id, **kwargs)
 
-    registered = ctx.register_tool(name='akasha_consult', toolset='akasha', handler=consult,
+    from functools import partial
+    current = ctx.register_tool(name='akasha_current_turn', toolset='akasha',
+                      handler=partial(consume, 'akasha_current_turn'),
+                      schema={'name':'akasha_current_turn', 'description':'Read the original user text and verified source spans for this native turn.',
+                              'parameters':{'type':'object','properties':{},'additionalProperties':False}})
+    registered = ctx.register_tool(name='akasha_consult', toolset='akasha', handler=partial(consume,'akasha_consult'),
                       schema={'name': 'akasha_consult', 'description': 'Consult saved user context. A pending result contains a durable job_id; retrieve it with akasha-otsuge consult show JOB_ID or cancel with akasha-otsuge job cancel JOB_ID.',
                               'parameters': {'type': 'object', 'properties': {
                                   'hint': {'type': ['string', 'null'], 'maxLength': 512,
                                            'description': 'Short optional intent.'}},
                                   'additionalProperties': False}})
-    if registered is None:
+    if current is None or registered is None:
         raise RuntimeError('TOOL_REGISTRATION_CONFLICT')
     ctx.register_hook('pre_tool_call', before)
     ctx.register_hook('on_session_start', sync)

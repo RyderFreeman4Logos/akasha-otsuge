@@ -74,8 +74,10 @@ impl Service {
             let scope = jobs::owner_scope();
             Domain::new(&service.storage).permission(&jobs::context()?, Some(&scope))?;
             let generation = service.config.pin().generation();
+            let current = matches!(&event, NativeEvent::CurrentTurn { .. });
             let (binary, home, session, call, args) = match event {
-                NativeEvent::Bind { binary, home, call } => {
+                NativeEvent::Bind { binary, home, call }
+                | NativeEvent::CurrentTurn { binary, home, call } => {
                     (binary, home, call.session_id.clone(), Some(call), None)
                 }
                 NativeEvent::Consult {
@@ -174,7 +176,14 @@ impl Service {
                 let bound =
                     HermesCaller::new(service.storage.clone(), registration, call, generation)
                         .with_export(bytes)
-                        .bind(&id)
+                        .bind_for(
+                            &id,
+                            if current {
+                                crate::adapter::CallerOperation::CurrentTurn
+                            } else {
+                                crate::adapter::CallerOperation::Consult
+                            },
+                        )
                         .await?;
                 if let Some(args) = args {
                     drop(guard);
@@ -182,6 +191,9 @@ impl Service {
                     return service
                         .show_consult(job["id"].as_str().ok_or(Error("JOB_CORRUPT"))?, false)
                         .await;
+                }
+                if current {
+                    return Ok(service.current_turn_by_id(bound.id()).await?.1);
                 }
                 Ok(serde_json::to_value(bound.diagnostic())?)
             } else {

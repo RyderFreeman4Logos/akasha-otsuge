@@ -1,6 +1,7 @@
 //! Native Hermes protocol and identity bridge.
 use super::{BindingLevel, CapabilityReport, ErrorCode, Result, SelfTest};
 mod caller;
+pub(super) const SOURCE_VERSION: &str = "hermes-export-0.22.5";
 pub mod capture;
 pub mod export;
 pub mod installation;

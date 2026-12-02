@@ -200,6 +200,16 @@ class HermesPlugin(unittest.TestCase):
         return json.loads(self.ctx.tools['akasha_consult']['handler'](
             {'hint': 'preferences'} if args is None else args, **kwargs))
 
+    def test_current_turn_consumes_its_own_hook_once_without_research(self):
+        self.assertIsNone(self.bind(tool_name='akasha_current_turn',args={}))
+        self.assertEqual(self.server.requests, [])
+        handle=self.ctx.tools['akasha_current_turn']['handler']
+        self.assertEqual(self.call(args={})['error']['code'],'BINDING_UNAVAILABLE')
+        data=json.loads(handle({},session_id='session-a',task_id='task-a'))['data']
+        self.assertEqual(data['caller']['tool_call_id'],'call-a')
+        self.assertEqual(json.loads(handle({},session_id='session-a',task_id='task-a'))['error']['code'],'BINDING_UNAVAILABLE')
+        self.assertEqual([r['command']['event']['op'] for r in self.server.requests],['current_turn'])
+
     def test_private_hook_identity_and_two_profile_calls_remain_separate(self):
         self.assertIn('akasha_consult', self.ctx.tools)
         schema = self.ctx.tools['akasha_consult']['schema']['parameters']

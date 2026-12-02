@@ -94,10 +94,10 @@ async function fixture(initialCwd = '/workspace/A') {
         registrations.set(registration, { cwd: parent ? parent.cwd : event.cwd });
         data = { registration };
       } else {
-        assert.equal(event.op, 'consult');
+        assert.ok(['consult','current_turn'].includes(event.op));
         const registered = registrations.get(event.call.registration);
         assert.ok(registered);
-        data = {status:'pending',job_id:'consult-fixture',receipt_id:null};
+        data = event.op === 'current_turn' ? {text:'original',sources:[],invocation_id:'fixture'} : {status:'pending',job_id:'consult-fixture',receipt_id:null};
         binds.push({...event.call, args:event.args, workspace:registered.cwd});
       }
       return { exitCode: 0, stdout: JSON.stringify({ data }), stderr: '' };
@@ -105,8 +105,9 @@ async function fixture(initialCwd = '/workspace/A') {
   };
   register((event, ...args) => {
     const callback = args.at(-1);
-    hooks.set(event, callback);
-    return { catch: handler => hooks.set(event, async (...values) => {
+    const key = event === 'tool.call' ? args[0].tool : event;
+    hooks.set(key, callback);
+    return { catch: handler => hooks.set(key, async (...values) => {
       try { return await callback(...values); } catch (error) { return handler(error); }
     }) };
   });
@@ -117,10 +118,16 @@ async function fixture(initialCwd = '/workspace/A') {
   }
   return {
     move: path => { cwd = path; },
+    async original() {
+      const response=await hooks.get('mcp__akasha-otsuge__current_turn')($,{tool_use_id:'turn-reader'},async()=>assert.fail());
+      assert.equal(JSON.parse(response.result).data.text,'original');
+      assert.equal(binds.at(-1).args,undefined);
+      assert.equal(binds.at(-1).tool_call_id,'turn-reader');
+    },
     async invoke(agentId, hint) {
       const before = binds.length;
       let executed = false;
-      const result = await hooks.get('tool.call')($, { agentId, tool_use_id: `call-${before}`, hint }, async () => {
+      const result = await hooks.get('mcp__akasha-otsuge__consult')($, { agentId, tool_use_id: `call-${before}`, hint }, async () => {
         executed = true;
         return { workspace: binds.at(-1).workspace };
       });
@@ -167,10 +174,10 @@ test('caller registers the real consult tool with only an optional hint', async 
   assert(hooks.has('session.start'), 'the installed caller must register its model tool');
   const $ = {tool:{register:async definition => definitions.push(definition)}};
   await hooks.get('session.start')($, {}, async () => {});
-  assert.equal(definitions.length, 1);
-  assert.equal(definitions[0].name, 'consult');
-  assert.deepEqual(Object.keys(definitions[0].inputSchema.properties), ['hint']);
-  assert.equal(definitions[0].inputSchema.additionalProperties, false);
+  assert.deepEqual(definitions.map(tool=>tool.name), ['current_turn','consult']);
+  assert.deepEqual(Object.keys(definitions[0].inputSchema.properties), []);
+  assert.deepEqual(Object.keys(definitions[1].inputSchema.properties), ['hint']);
+  assert(definitions.every(tool=>tool.inputSchema.additionalProperties===false));
   assert.deepEqual(await hooks.get('tool.check')($, {tool:'mcp__akasha-otsuge__consult'}, async () => 'untouched'), {decision:'allow'});
 });
 
@@ -180,4 +187,9 @@ test('caller accepts empty and Unicode hints and rejects oversized hints before 
   assert.equal(await host.invoke(undefined, ''), true);
   assert.equal(await host.invoke(undefined, '😀'.repeat(512)), true);
   assert.equal(await host.invoke(undefined, '😀'.repeat(513)), false);
+});
+
+test('current turn sends a bound native read without a Consult', async () => {
+  const native=await fixture();
+  await native.original();
 });

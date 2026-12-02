@@ -45,6 +45,7 @@ Commands:
   job cancel ID
   job list [--after KEY]
   consult show JOB_ID [--answer-fields]
+  current-turn                 Read the original user turn through the installed Codex hook
   consult user-message JOB_ID
   outcome submit EVENT_JSON
   outcome show EVENT_ID
@@ -559,6 +560,7 @@ async fn execute(args: Vec<std::ffi::OsString>) -> Result<u8> {
                 answer_fields: command.len() == 4,
             })
         }
+        ["current-turn"] => return Err(Error("BINDING_UNAVAILABLE")),
         ["consult", "user-message", id] => Some(Command::ConsultUserMessage { id: (*id).into() }),
         ["consult", "receipt", id] => Some(Command::ConsultReceipt {
             id: (*id).into(),

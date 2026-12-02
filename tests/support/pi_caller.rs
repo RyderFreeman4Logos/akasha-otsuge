@@ -311,3 +311,44 @@ async fn two_native_sessions_share_a_workspace_without_sharing_context_fences() 
     assert_ne!(a.fence_hash(), b.fence_hash());
     assert_ne!(a.diagnostic().tip, b.diagnostic().tip);
 }
+
+#[tokio::test]
+async fn current_turn_rejects_a_retry_registered_with_another_transcript_path() {
+    let f = Fixture::new();
+    let store = store(&f).await;
+    let (mut registration, mut call) = native(&f, "turn-path");
+    let mut rows: Vec<Value> = std::fs::read_to_string(&registration.transcript)
+        .unwrap()
+        .split_terminator('\n')
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let block = &mut rows
+        .iter_mut()
+        .find(|row| row["id"] == call.turn_id)
+        .unwrap()["message"]["content"][2];
+    block["name"] = json!("akasha_current_turn");
+    block["arguments"] = json!({});
+    std::fs::write(
+        &registration.transcript,
+        rows.iter().map(|v| format!("{v}\n")).collect::<String>(),
+    )
+    .unwrap();
+    let caller = PiCaller::new(store.clone(), registration.clone(), call.clone(), 1);
+    caller
+        .bind_for(&call.tool_call_id, CallerOperation::CurrentTurn)
+        .await
+        .unwrap();
+    let other = registration.agent_dir.join("different.jsonl");
+    std::fs::copy(&registration.transcript, &other).unwrap();
+    registration.transcript = other.clone();
+    call.transcript = other;
+    let retry = PiCaller::new(store, registration, call.clone(), 1);
+    assert_eq!(
+        retry
+            .bind_for(&call.tool_call_id, CallerOperation::CurrentTurn)
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::BindingConflict
+    );
+}
