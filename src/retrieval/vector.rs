@@ -337,7 +337,14 @@ impl VectorIndex {
         pending.flush(&self.table).await?;
         progress.watermark = through;
         progress.indexed_rows = self.table.count_rows(None).await.map_err(index_error)?;
-        if progress.indexed_rows > 0 && ((!mode.bulk() && changed) || progress.watermark == target)
+        // Training/shuffling all vectors at the end can stall a constrained daemon for minutes.
+        // Trigger a coarse native pass after a memory-sized prefix, then bound each unindexed tail.
+        let vector_bytes = progress.dimension as usize * std::mem::size_of::<f32>();
+        let native_budget = config.config().runtime.memory_budget_mib as usize * 1024 * 1024 / 16;
+        let checkpoint_rows = (native_budget / vector_bytes).max(1);
+        let bulk_checkpoint = mode.bulk() && changed && progress.indexed_rows >= checkpoint_rows;
+        if progress.indexed_rows > 0
+            && (bulk_checkpoint || (!mode.bulk() && changed) || progress.watermark == target)
         {
             let indices = self.table.list_indices().await.map_err(index_error)?;
             for column in ["key", "scope"] {
@@ -349,12 +356,30 @@ impl VectorIndex {
                         .map_err(index_error)?;
                 }
             }
-            if progress.watermark == target && !indices.iter().any(|i| i.columns == ["vector"]) {
-                // Training samples and partition count stay inside this owner's configured budget.
-                let bytes = config.config().runtime.memory_budget_mib as usize * 1024 * 1024 / 16;
+            let existing = indices.iter().find(|index| index.columns == ["vector"]);
+            if let Some(index) = existing {
+                if bulk_checkpoint
+                    && self
+                        .table
+                        .index_stats(&index.name)
+                        .await
+                        .map_err(index_error)?
+                        .is_some_and(|stats| stats.num_unindexed_rows >= checkpoint_rows)
+                {
+                    mode.check()?;
+                    self.table
+                        .optimize(lancedb::table::OptimizeAction::Index(
+                            lancedb::table::OptimizeOptions::append(),
+                        ))
+                        .await
+                        .map_err(index_error)?;
+                }
+            } else {
+                mode.check()?;
+                // Trained centroids and their samples share the native checkpoint budget.
                 let partitions = ((progress.indexed_rows as f64).sqrt() as usize)
                     .clamp(1, 1024)
-                    .min((bytes / (progress.dimension as usize * 4 * 16)).max(1));
+                    .min((checkpoint_rows / 16).max(1));
                 self.table
                     .create_index(
                         &["vector"],

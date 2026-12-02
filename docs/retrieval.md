@@ -148,8 +148,9 @@ The bulk writer appends first revisions in bounded native batches. On reopen it
 checks the native revision column for unpublished rows and uses keyed merges
 when replay could encounter one. Updates retain keyed replacement semantics.
 The public lexical table builds FTS before exposing its first checkpoint.
-A private rebuild can defer FTS until the target, and a fresh bulk vector table
-trains IVF at the target. Queries against active generations remain available.
+A private rebuild can defer FTS until the target. A fresh bulk vector table
+trains IVF at the target or when its vectors reach one sixteenth of the memory
+budget. Later native passes append an unindexed tail of that size. Queries against active generations remain available.
 
 `index status` reports requested-generation progress, its model identity and
 dimension, any explicit `embedding_scopes`, the active vector
