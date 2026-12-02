@@ -46,6 +46,16 @@ installed CLI alone proves none of those optional capabilities. `NotRun` is not
 a successful self-test. `CompleteToFence`, `Lagging` and `Unavailable` describe
 retained context; unavailable or missing originals must be reported as gaps.
 
+## Read the current user turn
+
+Use `akasha_current_turn({})` in Pi or Hermes,
+`mcp__akasha-otsuge__current_turn({})` in Claude Code, or the native Codex
+hook command `akasha-otsuge current-turn`. The tool returns
+`data.invocation_id`, `data.text`, and `data.sources`. Each source span names
+the revision, byte range, and hash of the captured original. The call performs
+a local read and starts no Consult job. A historical Consult job can still
+read its original with `consult user-message JOB_ID`.
+
 ## Consult results and continuation
 
 A trusted Consult submission creates a durable job handle. Pi, Hermes and Claude

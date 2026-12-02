@@ -3,6 +3,7 @@ use super::{BindingLevel, CapabilityReport, ErrorCode, Result, SelfTest};
 mod transcript;
 pub use transcript::reconcile_transcript;
 mod caller;
+pub(super) const SOURCE_VERSION: &str = "pi-session-v3";
 pub mod context_bridge;
 pub mod installation;
 mod runner;
@@ -22,6 +23,10 @@ pub enum NativeEvent {
         cwd: std::path::PathBuf,
     },
     Bind {
+        registration: String,
+        call: PiCall,
+    },
+    CurrentTurn {
         registration: String,
         call: PiCall,
     },

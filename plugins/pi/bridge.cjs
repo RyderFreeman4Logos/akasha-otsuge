@@ -114,12 +114,14 @@ function registerCaller(pi, getAgentDir, defaults, parameters) {
       ctx.ui?.notify?.(`Akasha capture: ${code(error)}`, 'warning');
     }
   }
-  pi.registerTool({name:'akasha_consult', label:'Akasha consult',
-    description:'Consult saved user context. A pending result contains a durable job_id; retrieve it with akasha-otsuge consult show JOB_ID or cancel with akasha-otsuge job cancel JOB_ID.', parameters,
+  for (const op of ['consult','current_turn']) {
+    const name = 'akasha_' + op;
+    pi.registerTool({name, label: op === 'consult' ? 'Akasha consult' : 'Akasha current turn',
+    description:op === 'current_turn' ? 'Read the original user text and verified source spans for this native turn.' : 'Consult saved user context. A pending result contains a durable job_id; retrieve it with akasha-otsuge consult show JOB_ID or cancel with akasha-otsuge job cancel JOB_ID.', parameters: op === 'consult' ? parameters : {...parameters,properties:{},required:[],additionalProperties:false},
     async execute(toolCallId, args, signal, _onUpdate, ctx) {
       let result;
       try {
-        if (!args || typeof args !== 'object' || Array.isArray(args) || Object.keys(args).some(k => k !== 'hint')
+        if (!args || typeof args !== 'object' || Array.isArray(args) || Object.keys(args).some(k => op !== 'consult' || k !== 'hint')
             || (args.hint != null && (typeof args.hint !== 'string' || [...args.hint].length > 512))) {
           throw new Error('INVALID_ARGUMENT');
         }
@@ -127,15 +129,16 @@ function registerCaller(pi, getAgentDir, defaults, parameters) {
         if (!identifier(toolCallId) || !Array.isArray(branch) || branch.length > 16384) throw new Error('CALLER_AMBIGUOUS');
         const matches = branch.flatMap(entry => entry.type === 'message' && entry.message?.role === 'assistant'
           && Array.isArray(entry.message.content) ? entry.message.content.filter(block =>
-            block.type === 'toolCall' && block.id === toolCallId && block.name === 'akasha_consult').map(() => entry.id) : []);
+            block.type === 'toolCall' && block.id === toolCallId && block.name === name).map(() => entry.id) : []);
         if (matches.length !== 1 || !identifier(matches[0])) throw new Error('CALLER_AMBIGUOUS');
         const token = await registered(native, signal);
-        const data = await exchange(defaults, {op:'consult', registration:token,
-          call:{...native, turn_id:matches[0], tool_call_id:toolCallId}, args}, signal);
+        const data = await exchange(defaults, {op, registration:token,
+          call:{...native, turn_id:matches[0], tool_call_id:toolCallId}, ...(op === 'consult' ? {args} : {})}, signal);
         result = {schema_version:1, data};
       } catch (error) { result = {schema_version:1, error:{code:code(error)}}; }
       return {content:[{type:'text', text:JSON.stringify(result)}], details:{}};
     }});
+  }
   // These callbacks precede other extensions' transformations and native persistence.
   // Mark pending only; reconciliation uses the final native file at lifecycle boundaries.
   for (const event of ['input', 'message_end']) pi.on(event, (_event, ctx) => {

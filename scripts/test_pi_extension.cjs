@@ -44,7 +44,7 @@ process.stdin.on('end', () => {
 test('lifecycle reads only persisted identity and resumes with a fresh extension runtime', async t => {
   const f = fixture(t);
   registerCaller(f.pi, () => f.agent, f.defaults, {type:'object'});
-  assert.deepEqual(Object.keys(f.tools), ['akasha_consult']);
+  assert.deepEqual(Object.keys(f.tools), ['akasha_consult','akasha_current_turn']);
   await f.hooks.session_start({reason:'startup'}, f.ctx);
   await f.hooks.input({text:'PRIVATE_INPUT', source:'interactive'}, f.ctx);
   await f.hooks.message_end({message:{content:'BEFORE_OTHER_EXTENSION_TRANSFORM'}}, f.ctx);
@@ -72,6 +72,20 @@ test('lifecycle reads only persisted identity and resumes with a fresh extension
   assert.equal(f.requests().filter(r => r.op === 'register').length, 3);
   assert.equal(f.requests().at(-1).until_entry, 'fork-leaf');
   assert(!Object.hasOwn(f.hooks, 'agent_end'));
+});
+
+test('current turn uses its native call and sends no research request', async t => {
+  const f = fixture(t); fs.writeFileSync(f.transcript, 'persisted');
+  registerCaller(f.pi, () => f.agent, f.defaults, {type:'object'});
+  const tool = f.tools.akasha_current_turn;
+  assert.deepEqual(tool.parameters.properties,{});
+  const invoke = async args => JSON.parse((await tool.execute('call-a',args,undefined,undefined,f.ctx)).content[0].text);
+  assert.equal((await invoke({})).error.code,'CALLER_AMBIGUOUS');
+  f.branch[0].message.content[0].name='akasha_current_turn';
+  assert.equal((await invoke({hint:'wrong'})).error.code,'INVALID_ARGUMENT');
+  assert.equal((await invoke({})).data.invocation_id,'session-a');
+  assert.deepEqual(f.requests().map(event=>event.op),['register','current_turn']);
+  assert.equal(f.requests()[1].args,undefined);
 });
 
 test('tool execution binds the unique native call, rejecting nested and model authority fields', async t => {

@@ -52,24 +52,24 @@ limited to 4096 UTF-8 bytes. Supply 1–8 original spans totaling at most 12 KiB
 source revisions/hashes, UTF-8 boundaries, scope and current permissions are
 validated. Internal Extraction/Auto-Grill sources cannot seed a new discussion.
 
-For a short design request in Pi, the agent calls the native `akasha_consult({})` tool in that turn.
-It saves the returned JSON as `call.json` in a private working directory. In Codex, the native hook command is `akasha-otsuge consult`.
-Use a daemon-authorized shell for the following commands.
-This example uses the user's message as both the design question and its evidence. Set the project to the intended decision scope.
+To use the current user request as the question and its source, call
+`akasha_current_turn({})` in Pi or Hermes, `mcp__akasha-otsuge__current_turn({})`
+in Claude Code, or `akasha-otsuge current-turn` through the installed Codex
+hook. Save the returned JSON in a private working directory as `turn.json`.
 
 ```bash
 set -euo pipefail
-request=$(jq -er '.data.job_id' call.json)
-akasha-otsuge consult user-message "$request" |
-  jq -e --arg owner "uid:$(id -u)" --arg project 'cache-reports' '
-    .data | {question: .text, sources: .sources, scope: {user: $owner, project: $project}}' > grill.json
-akasha-otsuge grill run grill.json --idempotency-key "grill-${request#consult/}" > run.json
+request=$(jq -er '.data.invocation_id | split("/") | last' turn.json)
+jq -e --arg owner "uid:$(id -u)" --arg project 'cache-reports' '
+  .data | {question: .text, sources: .sources, scope: {user: $owner, project: $project}}' turn.json > grill.json
+akasha-otsuge grill run grill.json --idempotency-key "grill-${request}" > run.json
 job=$(jq -er '.data.id' run.json)
 akasha-otsuge job show "$job" | jq -c '.data | {id,state,error}'
 ```
 
-If the Consult was only for the original, the agent can cancel it with `akasha-otsuge job cancel "$(jq -er '.data.job_id' call.json)"` after saving the plan.
-For more evidence or a host without this exact-turn read, use verified original spans from the [bound research result](adapters.md#consult-results-and-continuation).
+The read uses the registered native call and its captured parent chain. It
+returns verified UTF-8 spans and starts no research job. If capture cannot
+establish the original, the tool returns a binding or history error.
 When the Grill job succeeds, [record the working decision](#record-an-agents-working-decision).
 To stop an active Grill, use `job cancel JOB_ID`. To continue a terminal discussion, use `grill resume JOB_ID --idempotency-key NEW_KEY`.
 

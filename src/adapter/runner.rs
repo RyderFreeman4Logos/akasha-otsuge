@@ -240,9 +240,57 @@ impl ToolPolicy {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CallerOperation {
+    Consult,
+    CurrentTurn,
+}
+
+impl CallerOperation {
+    pub(super) fn invocation_id(self, id: String) -> String {
+        match self {
+            Self::Consult => id,
+            Self::CurrentTurn => format!("current-turn/{id}"),
+        }
+    }
+
+    pub(super) fn validate_call(
+        self,
+        name: &serde_json::Value,
+        args: &serde_json::Value,
+    ) -> Result<()> {
+        let expected = match self {
+            Self::Consult => "akasha_consult",
+            Self::CurrentTurn => "akasha_current_turn",
+        };
+        if name != expected {
+            return Err(ErrorCode::CallerAmbiguous.into());
+        }
+        match self {
+            Self::Consult => serde_json::from_value::<ConsultArgs>(args.clone())
+                .map(|_| ())
+                .map_err(|_| ErrorCode::InvalidArgument.into()),
+            Self::CurrentTurn if args.as_object().is_some_and(|obj| obj.is_empty()) => Ok(()),
+            Self::CurrentTurn => Err(ErrorCode::InvalidArgument.into()),
+        }
+    }
+}
+
 pub trait CallerAdapter: Send + Sync {
     fn probe(&self) -> Result<CapabilityReport>;
     fn bind<'a>(&'a self, runtime_call: &'a str) -> BoxFuture<'a, Result<Invocation>>;
+    fn bind_for<'a>(
+        &'a self,
+        runtime_call: &'a str,
+        operation: CallerOperation,
+    ) -> BoxFuture<'a, Result<Invocation>> {
+        match operation {
+            CallerOperation::Consult => self.bind(runtime_call),
+            CallerOperation::CurrentTurn => {
+                Box::pin(async { Err(ErrorCode::AdapterUnsupported.into()) })
+            }
+        }
+    }
 }
 pub trait AgentRunner: Send {
     fn probe(&self) -> Result<CapabilityReport>;

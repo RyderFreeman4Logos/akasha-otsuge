@@ -62,6 +62,8 @@ struct StoredBinding {
 #[serde(deny_unknown_fields)]
 struct StoredInvocation {
     schema_version: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    native_paths: Vec<PathBuf>,
     #[serde(deserialize_with = "StoredBinding::deserialize")]
     binding: RuntimeBinding,
 }
@@ -74,15 +76,24 @@ pub enum FenceCoverage {
 }
 #[derive(Clone, Debug)]
 pub struct Invocation {
+    pub(crate) native_paths: Vec<PathBuf>,
     binding: RuntimeBinding,
     revision: u64,
 }
 impl Invocation {
     pub async fn bind(store: &Storage, binding: RuntimeBinding) -> Result<Self> {
+        Self::bind_with_paths(store, binding, vec![]).await
+    }
+    pub(super) async fn bind_with_paths(
+        store: &Storage,
+        binding: RuntimeBinding,
+        native_paths: Vec<PathBuf>,
+    ) -> Result<Self> {
         binding.validate()?;
         let record = StoredInvocation {
             schema_version: 1,
             binding: binding.clone(),
+            native_paths: native_paths.clone(),
         };
         let content = serde_json::to_string(&record).map_err(|_| ErrorCode::ProtocolInvalid)?;
         if content.len() > 32 * 1024 {
@@ -120,6 +131,7 @@ impl Invocation {
         Ok(Self {
             binding,
             revision: receipt.commit_seq,
+            native_paths,
         })
     }
     pub async fn load(store: &Storage, id: &str, principal: &str) -> Result<Self> {
@@ -160,6 +172,7 @@ impl Invocation {
         record.binding.check_anchor(store)?;
         Ok(Self {
             binding: record.binding,
+            native_paths: record.native_paths,
             revision: row.commit_seq,
         })
     }
@@ -198,6 +211,7 @@ impl Invocation {
             &serde_json::to_vec(&StoredInvocation {
                 schema_version: 1,
                 binding: self.binding.clone(),
+                native_paths: self.native_paths.clone(),
             })
             .expect("serializable invocation"),
         )

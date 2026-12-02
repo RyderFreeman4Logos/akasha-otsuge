@@ -48,6 +48,7 @@ impl Service {
             let scope = jobs::owner_scope();
             Domain::new(&service.storage).permission(&jobs::context()?, Some(&scope))?;
             let generation = service.config.pin().generation();
+            let current = matches!(&event, NativeEvent::CurrentTurn { .. });
             match event {
                 NativeEvent::Register {
                     binary,
@@ -138,12 +139,23 @@ impl Service {
                         .await?;
                     Ok(json!({"registration":token}))
                 }
-                NativeEvent::Bind { registration, call } => {
+                NativeEvent::Bind { registration, call }
+                | NativeEvent::CurrentTurn { registration, call } => {
                     let reg = service.pi_registration(&registration)?;
                     let id = call.tool_call_id.clone();
                     let invocation = PiCaller::new(service.storage.clone(), reg, call, generation)
-                        .bind(&id)
+                        .bind_for(
+                            &id,
+                            if current {
+                                crate::adapter::CallerOperation::CurrentTurn
+                            } else {
+                                crate::adapter::CallerOperation::Consult
+                            },
+                        )
                         .await?;
+                    if current {
+                        return service.current_user_message(&invocation).await;
+                    }
                     Ok(serde_json::to_value(invocation.diagnostic())?)
                 }
                 NativeEvent::Consult {

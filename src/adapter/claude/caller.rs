@@ -25,6 +25,9 @@ pub enum NativeEvent {
         agent_id: String,
     },
     Bind(NativeCall),
+    CurrentTurn {
+        call: NativeCall,
+    },
     Consult {
         call: NativeCall,
         args: ConsultArgs,
@@ -89,6 +92,13 @@ impl CallerAdapter for ClaudeCaller {
         &'a self,
         runtime_call: &'a str,
     ) -> futures::future::BoxFuture<'a, Result<Invocation>> {
+        self.bind_for(runtime_call, CallerOperation::Consult)
+    }
+    fn bind_for<'a>(
+        &'a self,
+        runtime_call: &'a str,
+        operation: CallerOperation,
+    ) -> futures::future::BoxFuture<'a, Result<Invocation>> {
         Box::pin(async move {
             let call = &self.call;
             let registered = &self.registration;
@@ -115,13 +125,13 @@ impl CallerAdapter for ClaudeCaller {
                     thread: registered.source.thread.clone(),
                 },
             };
-            let id = format!(
+            let id = operation.invocation_id(format!(
                 "claude/{}",
                 hash(
                     &serde_json::to_vec(&(&registered.source, runtime_call))
                         .map_err(|_| ErrorCode::ProtocolInvalid)?
                 )
-            );
+            ));
             let tip = EventRef {
                 source: registered.source.clone(),
                 event_id: call.tip.clone(),
@@ -205,7 +215,7 @@ impl CallerAdapter for ClaudeCaller {
             })
             .await
             .map_err(|_| ErrorCode::SourceUnavailable)??;
-            Invocation::bind(
+            Invocation::bind_with_paths(
                 &self.store,
                 RuntimeBinding {
                     invocation_id: id,
@@ -224,6 +234,13 @@ impl CallerAdapter for ClaudeCaller {
                     capture_seq,
                     workspace: registered.workspace.clone(),
                     config_generation: self.generation,
+                },
+                if operation == CallerOperation::CurrentTurn {
+                    std::iter::once(registered.transcript.clone())
+                        .chain(registered.native_home.clone())
+                        .collect()
+                } else {
+                    vec![]
                 },
             )
             .await

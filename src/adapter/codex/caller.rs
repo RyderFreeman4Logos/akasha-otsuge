@@ -56,6 +56,10 @@ pub enum NativeEvent {
         registration: String,
         call: CodexCall,
     },
+    CurrentTurn {
+        registration: String,
+        call: CodexCall,
+    },
     Consult {
         registration: String,
         call: CodexCall,
@@ -106,6 +110,13 @@ impl CallerAdapter for CodexCaller {
         &'a self,
         runtime_call: &'a str,
     ) -> futures::future::BoxFuture<'a, Result<Invocation>> {
+        self.bind_for(runtime_call, CallerOperation::Consult)
+    }
+    fn bind_for<'a>(
+        &'a self,
+        runtime_call: &'a str,
+        operation: CallerOperation,
+    ) -> futures::future::BoxFuture<'a, Result<Invocation>> {
         Box::pin(async move {
             let reg = &self.registration;
             let call = &self.call;
@@ -127,13 +138,13 @@ impl CallerAdapter for CodexCaller {
             if call.cwd != reg.workspace || !reg.workspace.is_absolute() {
                 return Err(ErrorCode::BindingUnavailable.into());
             }
-            let id = format!(
+            let id = operation.invocation_id(format!(
                 "codex/{}",
                 hash(
                     &serde_json::to_vec(&(&reg.source, &call.turn_id, runtime_call))
                         .map_err(|_| ErrorCode::ProtocolInvalid)?
                 )
-            );
+            ));
             let read = ReadContext::from_verified_binding(&reg.principal, &id, "codex")?;
             Domain::new(&self.store).permission(&read, Some(&reg.scope))?;
             let proof = CallerProof::RegisteredRoot {
@@ -167,12 +178,13 @@ impl CallerAdapter for CodexCaller {
                     &registration,
                     &native_call,
                     generation,
+                    operation,
                 ))
             })
             .await
             .map_err(|_| ErrorCode::SourceUnavailable)??;
             let cursor = ordinal.checked_add(1).ok_or(ErrorCode::ProtocolInvalid)?;
-            Invocation::bind(
+            Invocation::bind_with_paths(
                 &self.store,
                 RuntimeBinding {
                     invocation_id: id,
@@ -195,6 +207,13 @@ impl CallerAdapter for CodexCaller {
                     workspace: reg.workspace.clone(),
                     config_generation: self.generation,
                 },
+                if operation == CallerOperation::CurrentTurn {
+                    std::iter::once(reg.transcript.clone())
+                        .chain(reg.native_home.clone())
+                        .collect()
+                } else {
+                    vec![]
+                },
             )
             .await
         })
@@ -213,7 +232,11 @@ fn matches_call(row: &Value, call: &CodexCall) -> bool {
             == Some(&call.turn_id)
 }
 
-fn native_fence(reg: &CodexRegistration, call: &CodexCall) -> Result<u64> {
+fn native_fence(
+    reg: &CodexRegistration,
+    call: &CodexCall,
+    operation: CallerOperation,
+) -> Result<u64> {
     let header = super::transcript::header(&reg.transcript, &reg.source)
         .map_err(|error| {
             if error.code == "ADAPTER_UNSUPPORTED" {
@@ -279,6 +302,25 @@ fn native_fence(reg: &CodexRegistration, call: &CodexCall) -> Result<u64> {
             if !matches_call(&row, call) || found.is_some() {
                 return Err(ErrorCode::CallerAmbiguous.into());
             }
+            if operation == CallerOperation::CurrentTurn {
+                let input: Value = serde_json::from_str(
+                    row["payload"]["arguments"]
+                        .as_str()
+                        .ok_or(ErrorCode::ProtocolInvalid)?,
+                )
+                .map_err(|_| ErrorCode::ProtocolInvalid)?;
+                let key = if row["payload"]["name"] == "exec_command" {
+                    "cmd"
+                } else {
+                    "command"
+                };
+                if !input[key]
+                    .as_str()
+                    .is_some_and(|s| s.trim() == "akasha-otsuge current-turn")
+                {
+                    return Err(ErrorCode::CallerAmbiguous.into());
+                }
+            }
             found = Some(row["ordinal"].as_u64().ok_or(ErrorCode::HistoryGap)?);
         }
     }
@@ -290,9 +332,10 @@ async fn capture_fence(
     reg: &CodexRegistration,
     call: &CodexCall,
     generation: u64,
+    operation: CallerOperation,
 ) -> Result<(u64, u64)> {
     let end = Instant::now() + Duration::from_secs(2);
-    let ordinal = native_fence(reg, call)?;
+    let ordinal = native_fence(reg, call, operation)?;
     let binding = CaptureBinding::from_source(
         reg.source.clone(),
         reg.scope.clone(),

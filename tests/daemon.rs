@@ -17,6 +17,9 @@ mod executable;
 #[path = "support/job_wait.rs"]
 mod job_wait;
 
+#[path = "support/daemon_current_turn.rs"]
+mod current_turn_tests;
+
 #[path = "support/daemon_models.rs"]
 mod model_tests;
 

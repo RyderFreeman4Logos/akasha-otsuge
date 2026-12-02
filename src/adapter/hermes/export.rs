@@ -294,7 +294,7 @@ fn frame(
         schema_version: 1,
         event: EventDraft {
             event_id,
-            source_version: "hermes-export-0.22.5".into(),
+            source_version: super::SOURCE_VERSION.into(),
             runtime_instance: source.session.clone(),
             branch: source.session.clone(),
             parent,

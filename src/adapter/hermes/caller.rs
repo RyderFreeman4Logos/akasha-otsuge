@@ -93,6 +93,13 @@ impl CallerAdapter for HermesCaller {
         &'a self,
         runtime_call: &'a str,
     ) -> futures::future::BoxFuture<'a, Result<Invocation>> {
+        self.bind_for(runtime_call, CallerOperation::Consult)
+    }
+    fn bind_for<'a>(
+        &'a self,
+        runtime_call: &'a str,
+        operation: CallerOperation,
+    ) -> futures::future::BoxFuture<'a, Result<Invocation>> {
         Box::pin(async move {
             let r = &self.registration;
             let c = &self.call;
@@ -133,13 +140,13 @@ impl CallerAdapter for HermesCaller {
                 },
                 _ => return Err(ErrorCode::CallerAmbiguous.into()),
             };
-            let id = format!(
+            let id = operation.invocation_id(format!(
                 "hermes/{}",
                 hash(
                     &serde_json::to_vec(&(&r.source, &c.task_id, &c.turn_id, runtime_call))
                         .map_err(|_| ErrorCode::ProtocolInvalid)?
                 )
-            );
+            ));
             let read = ReadContext::from_verified_binding(&r.principal, &id, "hermes")?;
             Domain::new(&self.store).permission(&read, Some(&r.scope))?;
             match Invocation::load(&self.store, &id, &r.principal).await {
@@ -171,12 +178,13 @@ impl CallerAdapter for HermesCaller {
                     &registration,
                     &call,
                     generation,
+                    operation,
                     bytes,
                 ))
             })
             .await
             .map_err(|_| ErrorCode::SourceUnavailable)??;
-            Invocation::bind(
+            Invocation::bind_with_paths(
                 &self.store,
                 RuntimeBinding {
                     invocation_id: id,
@@ -195,6 +203,11 @@ impl CallerAdapter for HermesCaller {
                     capture_seq,
                     workspace: r.workspace.clone(),
                     config_generation: self.generation,
+                },
+                if operation == CallerOperation::CurrentTurn {
+                    vec![r.profile_home.clone()]
+                } else {
+                    vec![]
                 },
             )
             .await
@@ -251,6 +264,7 @@ async fn capture_fence(
     r: &HermesRegistration,
     c: &HermesCall,
     generation: u64,
+    operation: CallerOperation,
     bytes: Option<Vec<u8>>,
 ) -> Result<(u64, EventRef, u64)> {
     let started = Instant::now();
@@ -274,15 +288,16 @@ async fn capture_fence(
             serde_json::from_slice(&raw).map_err(|_| ErrorCode::ProtocolInvalid)?;
         for call in value["tool_calls"].as_array().into_iter().flatten() {
             if call["id"] == c.tool_call_id {
-                if position.is_some() || call["function"]["name"] != "akasha_consult" {
+                if position.is_some() {
                     return Err(ErrorCode::CallerAmbiguous.into());
                 }
-                serde_json::from_str::<ConsultArgs>(
+                let args = serde_json::from_str(
                     call["function"]["arguments"]
                         .as_str()
                         .ok_or(ErrorCode::ProtocolInvalid)?,
                 )
                 .map_err(|_| ErrorCode::InvalidArgument)?;
+                operation.validate_call(&call["function"]["name"], &args)?;
                 position = Some(i);
             }
         }

@@ -3,6 +3,7 @@ mod transcript;
 pub use transcript::reconcile_transcript;
 mod caller;
 pub use caller::{CodexCall, CodexCaller, CodexRegistration, NativeEvent};
+pub(super) const SOURCE_VERSION: &str = "0.164.0";
 pub mod hooks;
 pub mod installation;
 mod runner;

@@ -315,7 +315,7 @@ fn decode(
         schema_version: 1,
         event: EventDraft {
             event_id,
-            source_version: "0.164.0".into(),
+            source_version: super::SOURCE_VERSION.into(),
             runtime_instance: source.session.clone(),
             branch: source.thread.clone(),
             parent,

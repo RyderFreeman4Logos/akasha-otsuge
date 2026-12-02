@@ -90,6 +90,13 @@ impl CallerAdapter for PiCaller {
         &'a self,
         runtime_call: &'a str,
     ) -> futures::future::BoxFuture<'a, Result<Invocation>> {
+        self.bind_for(runtime_call, CallerOperation::Consult)
+    }
+    fn bind_for<'a>(
+        &'a self,
+        runtime_call: &'a str,
+        operation: CallerOperation,
+    ) -> futures::future::BoxFuture<'a, Result<Invocation>> {
         Box::pin(async move {
             let r = &self.registration;
             let c = &self.call;
@@ -115,13 +122,13 @@ impl CallerAdapter for PiCaller {
             {
                 return Err(ErrorCode::BindingUnavailable.into());
             }
-            let id = format!(
+            let id = operation.invocation_id(format!(
                 "pi/{}",
                 hash(
                     &serde_json::to_vec(&(&r.source, &c.turn_id, runtime_call))
                         .map_err(|_| ErrorCode::ProtocolInvalid)?
                 )
-            );
+            ));
             let read = ReadContext::from_verified_binding(&r.principal, &id, "pi")?;
             Domain::new(&self.store).permission(&read, Some(&r.scope))?;
             let proof = CallerProof::RegisteredRoot {
@@ -155,11 +162,13 @@ impl CallerAdapter for PiCaller {
             let generation = self.generation;
             let runtime = tokio::runtime::Handle::current();
             let (count, at) = tokio::task::spawn_blocking(move || {
-                runtime.block_on(capture_fence(&store, &r_copy, &c_copy, generation))
+                runtime.block_on(capture_fence(
+                    &store, &r_copy, &c_copy, generation, operation,
+                ))
             })
             .await
             .map_err(|_| ErrorCode::SourceUnavailable)??;
-            Invocation::bind(
+            Invocation::bind_with_paths(
                 &self.store,
                 RuntimeBinding {
                     invocation_id: id,
@@ -179,6 +188,11 @@ impl CallerAdapter for PiCaller {
                     workspace: r.workspace.clone(),
                     config_generation: self.generation,
                 },
+                if operation == CallerOperation::CurrentTurn {
+                    vec![r.transcript.clone(), r.agent_dir.clone()]
+                } else {
+                    vec![]
+                },
             )
             .await
         })
@@ -187,7 +201,7 @@ impl CallerAdapter for PiCaller {
 
 /// The actual native branch must contain the persisted top-level model call. Nested execution
 /// IDs are not transcript entries and cannot borrow their parent's invocation.
-fn native_fence(r: &PiRegistration, c: &PiCall) -> Result<Value> {
+fn native_fence(r: &PiRegistration, c: &PiCall, operation: CallerOperation) -> Result<Value> {
     let header =
         super::transcript::header(&r.transcript, &r.source)?.ok_or(ErrorCode::HistoryGap)?;
     if header["cwd"].as_str() != r.workspace.to_str() {
@@ -261,11 +275,10 @@ fn native_fence(r: &PiRegistration, c: &PiCall) -> Result<Value> {
         .flatten()
         .filter(|v| v["type"] == "toolCall" && v["id"] == c.tool_call_id)
         .collect();
-    if calls.len() != 1 || calls[0]["name"] != "akasha_consult" {
+    if calls.len() != 1 {
         return Err(ErrorCode::CallerAmbiguous.into());
     }
-    serde_json::from_value::<ConsultArgs>(calls[0]["arguments"].clone())
-        .map_err(|_| ErrorCode::InvalidArgument)?;
+    operation.validate_call(&calls[0]["name"], &calls[0]["arguments"])?;
     Ok(row)
 }
 
@@ -274,9 +287,10 @@ async fn capture_fence(
     r: &PiRegistration,
     c: &PiCall,
     generation: u64,
+    operation: CallerOperation,
 ) -> Result<(u64, u64)> {
     let end = Instant::now() + Duration::from_secs(5);
-    let row = native_fence(r, c)?;
+    let row = native_fence(r, c, operation)?;
     let binding = CaptureBinding::from_source(
         r.source.clone(),
         r.scope.clone(),

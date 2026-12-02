@@ -9,6 +9,8 @@ pub(crate) use executor::NativeOptions;
 mod conclusion;
 pub(crate) use conclusion::*;
 mod binding;
+mod current_turn;
+pub(crate) use current_turn::read_current_turn;
 pub use binding::*;
 mod context;
 pub use context::*;
