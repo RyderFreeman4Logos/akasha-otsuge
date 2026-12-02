@@ -133,7 +133,12 @@ mod tests {
             };
             let handle = async {
                 let (mut stream, _) = listener.accept().await.unwrap();
-                service.connection(&mut stream).await.unwrap();
+                let service = service.clone();
+                // Serve on a separate task, as the daemon does for each accepted connection.
+                tokio::spawn(async move { service.connection(&mut stream).await })
+                    .await
+                    .unwrap()
+                    .unwrap();
             };
             tokio::time::timeout(Duration::from_secs(2), async {
                 tokio::join!(handle, ipc::call(&socket, &request))
