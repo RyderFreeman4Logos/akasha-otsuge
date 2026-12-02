@@ -3,9 +3,17 @@
 import argparse
 import hashlib
 import json
+import os
+import secrets
 from pathlib import Path
 
-from reference_suite import plan, read_reference
+from reference_suite import (
+    ERRATA_MANIFEST_SHA256,
+    FROZEN_MANIFEST_SHA256,
+    file_hash,
+    plan,
+    read_reference,
+)
 
 
 def required_key(item):
@@ -279,6 +287,89 @@ def worksheet(tasks):
     }
 
 
+def blind_packet(tasks, report, receipts, output):
+    """Keep the scoring packet and its coordinator-only strategy mapping in separate files."""
+    rows = {r["id"]: r for r in report["pairs"]}
+    if (
+        set(rows) != {t["id"] for t in tasks}
+        or len(report["pairs"]) != len(tasks)
+        or report["frozen_manifest_sha256"] != FROZEN_MANIFEST_SHA256
+        or report["errata_manifest_sha256"] != ERRATA_MANIFEST_SHA256
+    ):
+        raise ValueError("blind packet requires a full frozen-cohort report")
+    answers, mapping, references = [], [], {}
+    for task in tasks:
+        task_id = task["id"]
+        pair = rows[task_id]
+        if not all(
+            pair[arm].get("model_terminal") == "completed"
+            and "main_tokens" in pair[arm]
+            for arm in ("direct", "consult")
+        ):
+            continue
+        for arm in ("direct", "consult"):
+            if task_id == "H01" and pair.get("source") == "h01-subscription-r1.json":
+                path = (
+                    receipts / f"mvp027-profile-subscription-h01-{arm}-r1-result.json"
+                )
+            else:
+                path = receipts / f"mvp027-real-{task_id}-{arm}-v1.json"
+            digest = file_hash(path)
+            if digest != pair[arm]["private_receipt_sha256"]:
+                raise ValueError(f"paired private receipt changed for {task_id}")
+            receipt = json.loads(path.read_bytes())
+            answer = receipt.get("final_answer")
+            if (
+                "final_answer" not in receipt
+                and len(receipt.get("response_messages", [])) == 1
+            ):
+                answer = receipt["response_messages"][0]
+            if not isinstance(answer, str) or not answer.strip():
+                raise ValueError(f"ambiguous final answer for {task_id}")
+            opaque = secrets.token_hex(16)
+            answer_hash = hashlib.sha256(answer.encode()).hexdigest()
+            mapping.append(
+                {
+                    "opaque_id": opaque,
+                    "strategy": arm,
+                    "subject": task_id,
+                    "private_receipt_sha256": digest,
+                    "answer_sha256": answer_hash,
+                }
+            )
+            answers.append(
+                {
+                    "opaque_id": opaque,
+                    "task_id": task_id,
+                    "request": task["current_task"],
+                    "answer": answer,
+                    "answer_sha256": answer_hash,
+                    "judgment": None,
+                }
+            )
+        references[task_id] = {
+            k: task[k]
+            for k in (
+                "current_task",
+                "sources",
+                "memories",
+                "caller",
+                "as_of",
+                "oracle",
+            )
+            if k in task
+        }
+    secrets.SystemRandom().shuffle(answers)
+    output.mkdir(mode=0o700)
+    for name, data in (
+        ("coordinator-private-key.json", mapping),
+        ("semantic-review.json", {"frozen_tasks": references, "answers": answers}),
+    ):
+        with (output / name).open("x") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+            f.write("\n")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -293,8 +384,32 @@ def main():
         help="prepare blanks without strategy labels for a coordinator",
     )
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument(
+        "--blind-report",
+        type=Path,
+        help="full structural report for a new private scoring packet",
+    )
+    parser.add_argument(
+        "--receipts", type=Path, help="private model-arm receipts used for the report"
+    )
     args = parser.parse_args()
     _, tasks = read_reference()
+    if args.blind_report or args.receipts:
+        if (
+            not args.blind_report
+            or not args.receipts
+            or args.worksheet
+            or args.judgments
+        ):
+            parser.error("use --blind-report and --receipts together")
+        os.umask(0o077)
+        blind_packet(
+            tasks,
+            json.loads(args.blind_report.read_bytes()),
+            args.receipts,
+            args.output,
+        )
+        return 0
     if args.worksheet == bool(args.judgments):
         parser.error("choose a judgments file or --worksheet")
     combined = (

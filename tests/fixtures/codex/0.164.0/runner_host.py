@@ -436,6 +436,11 @@ if scenario.startswith('conclusion_') or 'status' in turn_request['params']['out
     conclusion = dict(answer=json.loads(final['params']['turn']['items'][0]['text'])['answer'],
         status='found' if seen_sources or seen_memories else 'incomplete', sources=seen_sources,
         memories=seen_memories, conditions=[], conflicts=[], gaps=[] if seen_sources or seen_memories else ['no_evidence'])
+    if scenario in ('conclusion_applicability', 'conclusion_context_gap'):
+        fields = turn_request['params']['outputSchema']['properties']
+        assert 'Every gap makes publication incomplete' in fields['gaps']['description']
+        assert 'caveats about applying a recorded decision' in fields['answer']['description']
+        conclusion['answer'] = 'The evidence records the decision. Its implementation has not been verified.'
     if scenario == 'code_policy' and hint == 'many-originals':
         conclusion.update(answer='Use the recorded result only after the full check.',
                           conditions=['Only for the tested input.'],

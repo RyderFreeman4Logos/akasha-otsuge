@@ -32,6 +32,68 @@ class ReceiptTests(unittest.TestCase):
         flags = [part for name in names for part in ("--" + name, str(self.root))]
         return ["reference_direct", *flags, "--output", str(self.output)]
 
+    def test_main_answer_resolves_stream_and_terminal_without_scoring_commentary(self):
+        comment = {"type": "agentMessage", "phase": "commentary", "text": "Working."}
+        final = {"type": "agentMessage", "phase": "final_answer", "text": "Resolved."}
+        self.assertIsNone(driver.main_answer([comment], [comment]))
+        self.assertEqual(driver.main_answer([comment], [final]), "Resolved.")
+        self.assertEqual(driver.main_answer([final], [final]), "Resolved.")
+        self.assertEqual(
+            driver.main_answer([{"type": "agentMessage", "text": "Legacy."}], []),
+            "Legacy.",
+        )
+        with self.assertRaisesRegex(ValueError, "conflicting"):
+            driver.main_answer([final], [{**final, "text": "different"}])
+
+    def test_candidate_retries_frozen_refusal_and_records_native_decision(self):
+        episode = driver.reference_episode
+        task = next(t for t in driver.read_reference()[1] if t["id"] == "V02")
+        archive = (
+            driver.ROOT
+            / "docs/benchmarks/results/mvp027/offline-transitions-r1.json.gz"
+        )
+        native = next(
+            r["native"]
+            for r in json.loads(gzip.decompress(archive.read_bytes()))["rows"]
+            if r["id"] == "V02"
+        )
+        binary = self.root / "import"
+        binary.write_bytes(b"stand-in")
+        product = "d" * 40
+        receipt = self.root / "build.json"
+        receipt.write_text(
+            json.dumps({"binary_sha256": driver.sha(binary), "source_sha256": "test"})
+        )
+        args = SimpleNamespace(
+            product_commit=product, importer=binary, import_build=receipt
+        )
+        result = {}
+        # Control the observer response without opening an account or crediting the candidate.
+        with (
+            patch.object(episode, "verify_observer") as verify,
+            patch.object(
+                episode.subprocess,
+                "run",
+                return_value=SimpleNamespace(
+                    returncode=0,
+                    stdout=json.dumps(native).encode(),
+                    stderr=b"",
+                ),
+            ) as run,
+            self.assertRaisesRegex(
+                episode.EpisodeUnavailable, "unavailable registered Memory"
+            ),
+        ):
+            episode.prepare(task, args, self.root, result)
+        verify.assert_called_once()
+        run.assert_called_once()
+        self.assertEqual(result["native_import"]["compiled_library_commit"], product)
+        self.assertEqual(
+            [m["error"] for m in result["native_import"]["refused_revisions"]],
+            ["AUTHORITY_DENIED", "PREDECESSOR_NOT_IMPORTED"],
+        )
+        self.assertFalse((self.root / "authority/seed.json").exists())
+
     def test_unregistered_consult_argument_stops_before_service_submission(self):
         for registered, supplied in (
             (None, {"hint": "extra"}),

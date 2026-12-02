@@ -19,6 +19,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(ROOT / "scripts"))
 import reference_consult
+from build_reference import BASE, add_product_argument, observer_digest, verify_observer
 import reference_episode
 from check_reference import (
     ERRATA_MANIFEST_SHA256,
@@ -26,7 +27,6 @@ from check_reference import (
     read_reference,
 )
 
-BASE = "a177d6e23568b627ec9eef593d88289bc8634041"
 # Preserve the policy from BASE when the live host tools change, including in source archives.
 FROZEN_CODEX_POLICY = "scripts/evaluation/fixtures/a177d6e-codex-runner-policy.rs.txt"
 FROZEN_INPUTS = {
@@ -93,26 +93,15 @@ def clean_error(message):
     return text[:1400]
 
 
-def sandbox(args, private, profile):
-    home = private / "home"
-    codex_home = home / ".codex"
-    codex_home.mkdir(mode=0o700, parents=True)
-    (private / "work").mkdir(mode=0o700)
-    if args.preflight:
+def model_catalog(profile, catalog):
+    if catalog is None:
         # Preflight probes the pinned executable and the native data path without an account or network.
         model = {
             "slug": profile["model"],
             "supported_reasoning_levels": [{"effort": "high"}],
         }
     else:
-        auth_stat = args.auth.lstat()
-        if (
-            not stat.S_ISREG(auth_stat.st_mode)
-            or auth_stat.st_uid != os.getuid()
-            or auth_stat.st_mode & 0o077
-        ):
-            raise ValueError("host auth path must be a private user-owned regular file")
-        models = json.loads(args.catalog.read_bytes())["models"]
+        models = json.loads(catalog.read_bytes())["models"]
         (model,) = (m for m in models if m["slug"] == profile["model"])
         assert profile["reasoning_effort"] in {
             e["effort"] for e in model["supported_reasoning_levels"]
@@ -125,7 +114,48 @@ def sandbox(args, private, profile):
         node_repl_disabled=True,
         tool_mode="direct",
     )
-    dump(private / "catalog.json", {"models": [model]})
+    return (
+        json.dumps({"models": [model]}, indent=2, ensure_ascii=False) + "\n"
+    ).encode()
+
+
+def main_answer(streamed, completed):
+    """A completed turn may repeat streamed message items, or contain its only final item."""
+    answers = []
+    for items in (streamed, completed):
+        messages = [item for item in items if item.get("type") == "agentMessage"]
+        finals = [item for item in messages if item.get("phase") == "final_answer"]
+        if not finals and len(messages) == 1 and messages[0].get("phase") is None:
+            finals = messages
+        if len(finals) > 1:
+            raise ValueError("multiple final main messages")
+        if finals:
+            answers.append(finals[0]["text"])
+    if len(set(answers)) > 1:
+        raise ValueError("conflicting final main messages")
+    return answers[0] if answers else None
+
+
+def sandbox(args, private, profile):
+    home = private / "home"
+    codex_home = home / ".codex"
+    codex_home.mkdir(mode=0o700, parents=True)
+    (private / "work").mkdir(mode=0o700)
+    if not args.preflight:
+        auth_stat = args.auth.lstat()
+        if (
+            not stat.S_ISREG(auth_stat.st_mode)
+            or auth_stat.st_uid != os.getuid()
+            or auth_stat.st_mode & 0o077
+        ):
+            raise ValueError("host auth path must be a private user-owned regular file")
+    catalog_data = model_catalog(profile, None if args.preflight else args.catalog)
+    with (private / "catalog.json").open("xb") as stream:
+        stream.write(catalog_data)
+    catalog_sha = digest(catalog_data)
+    expected = getattr(args, "expected_catalog_sha256", None)
+    if expected is not None and catalog_sha != expected:
+        raise ValueError(f"sanitized model catalog SHA-256 differs: {catalog_sha}")
     policy = (ROOT / FROZEN_CODEX_POLICY).read_text()
     disabled = re.findall(
         r'"([^"]+)"',
@@ -217,7 +247,7 @@ def sandbox(args, private, profile):
         cmd + ["--", "/host/codex", "app-server", "--stdio"],
         version,
         sha(codex_home / "config.toml"),
-        sha(private / "catalog.json"),
+        catalog_sha,
     )
 
 
@@ -269,22 +299,19 @@ async def run(args, private, result):
     task_input = main_input(case)
     tool = reference_consult.tool(case["hint"]) if consult else TOOL
     build = json.loads(args.observer_build.read_bytes())
-    assert build["base"] == build["compiled_library_commit"] == BASE and build[
-        "binary_sha256"
-    ] == sha(args.observer)
+    product = getattr(args, "product_commit", BASE)
+    verify_observer(
+        build,
+        product,
+        args.observer,
+        "reference_service.rs" if consult else "reference_read.rs",
+    )
     if consult:
-        assert build["source_sha256"] == sha(
-            ROOT / "scripts/evaluation/reference_service.rs"
-        )
-        assert build["main_sha256"] == sha(
-            ROOT / "scripts/evaluation/reference_service_main.rs"
+        assert build["main_sha256"] == observer_digest(
+            product, "reference_service_main.rs"
         )
         state_cmd, result["runner_policy"] = reference_consult.service_command(
             args, private, case, profile, sandbox, sha
-        )
-    else:
-        assert build["source_sha256"] == sha(
-            ROOT / "scripts/evaluation/reference_read.rs"
         )
     result.update(
         reference_manifest_sha256=FROZEN_MANIFEST_SHA256,
@@ -294,7 +321,7 @@ async def run(args, private, result):
         profile_sha256=manifest["files"]["profile.json"],
         codex_version=version,
         codex_sha256=sha(args.codex),
-        git_source=BASE,
+        git_source=product,
         authority_build=build["binary_sha256"],
         episode_input_sha256=sha(area / "episode.json"),
         task=case["current_task"],
@@ -309,6 +336,7 @@ async def run(args, private, result):
         reasoning=profile["reasoning_effort"],
     )
     state = host = None
+    streamed_messages = []
     error_stream = []
     clock = time.monotonic
     started = clock()
@@ -562,7 +590,9 @@ async def run(args, private, result):
             elif (
                 method == "item/completed" and params["item"]["type"] == "agentMessage"
             ):
-                result["response_messages"].append(params["item"]["text"])
+                item = params["item"]
+                result["response_messages"].append(item["text"])
+                streamed_messages.append(item)
             elif method == "error":
                 err = params.get("error") or {}
                 result["native_errors"].append(
@@ -581,6 +611,9 @@ async def run(args, private, result):
                     "message": clean_error(err.get("message", "")),
                     "info": err.get("codexErrorInfo"),
                 }
+                result["final_answer"] = main_answer(
+                    streamed_messages, terminal.get("items", [])
+                )
                 timers["model_turn_s"] = clock() - t
                 result["status"] = (
                     "NATIVE_"
@@ -641,6 +674,11 @@ def main():
     )
     parser.add_argument("--preflight", action="store_true")
     parser.add_argument("--setup-only", action="store_true")
+    parser.add_argument(
+        "--expected-catalog-sha256",
+        help="require the same sanitized catalog before starting the model",
+    )
+    add_product_argument(parser)
     args = parser.parse_args()
     if args.preflight and args.setup_only:
         parser.error("--preflight and --setup-only are mutually exclusive")
@@ -662,12 +700,14 @@ def main():
         "utc": datetime.datetime.now(datetime.UTC).isoformat(),
         "strategy": args.strategy,
         "task_id": args.task,
+        "requested_product_commit": args.product_commit,
         "attempt_kind": attempt_kind,
         "model_turn_submitted": False,
         "model_turn_accepted": False,
         "reads": [],
         "reported_token_usage": None,
         "response_messages": [],
+        "final_answer": None,
         "native_errors": [],
         "incremental_billed_cost": None,
         "incremental_cost_visibility": "No per-turn monetary invoice or account-level quota delta is exposed by this harness.",
@@ -681,6 +721,7 @@ def main():
         json.dump(
             {
                 "status": "IN_PROGRESS",
+                "requested_product_commit": args.product_commit,
                 "task_id": args.task,
                 "utc": result["utc"],
                 "strategy": args.strategy,

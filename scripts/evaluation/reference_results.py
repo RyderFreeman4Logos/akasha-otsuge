@@ -6,6 +6,7 @@ import json
 from collections import Counter
 from pathlib import Path
 
+from build_reference import add_product_argument, observer_digest
 from reference_suite import (
     BASE,
     ERRATA_MANIFEST_SHA256,
@@ -37,6 +38,89 @@ CODES = {
     "PROTOCOL_INVALID",
     "SOURCE_UNAVAILABLE",
 }
+
+
+# Never copy free-form tool arguments, labels, or messages into a public report.
+TRACE_LABELS = {
+    "stage": {
+        "context_dispatch",
+        "context_boundary",
+        "context_page",
+        "recall_coverage",
+        "conclusion",
+        "conclusion_validation",
+        "runner",
+    },
+    "tool": {
+        "context.describe",
+        "context.list",
+        "context.read",
+        "context.search",
+        "memory.search",
+        "memory.get",
+        "code.search",
+        "code.read",
+        "delegate",
+    },
+    "code": {
+        "INVALID_ARGUMENT",
+        "PROTOCOL_INVALID",
+        "OUTPUT_LIMIT",
+        "BUDGET_EXHAUSTED",
+        "DELEGATION_UNAVAILABLE",
+        "CANCELLED",
+        "WORKFLOW_TIMEOUT",
+        "QUEUE_TIMEOUT",
+        "PROVIDER_TIMEOUT",
+        "RUNNER_TIMEOUT",
+        "CONFIG_INVALID",
+        "BINDING_UNAVAILABLE",
+        "CALLER_AMBIGUOUS",
+        "ADAPTER_UNSUPPORTED",
+        "HISTORY_GAP",
+        "EXECUTOR_UNAVAILABLE",
+        "AUTH_REQUIRED",
+        "RUNNER_INCOMPLETE",
+        "RUNNER_FAILED",
+        "TOOL_DENIED",
+        "READ_DENIED",
+        "SOURCE_UNAVAILABLE",
+        "BINDING_CONFLICT",
+        "SOURCE_CHANGED",
+        "INDEX_NOT_READY",
+    },
+    "reason": {
+        "max_bytes_zero",
+        "max_bytes_above_limit",
+        "start_past_end",
+        "start_not_utf8_boundary",
+        "empty_incident_range",
+    },
+}
+
+
+def public_diagnostics(raw):
+    entries = raw["entries"]
+    require(isinstance(entries, list) and len(entries) <= 32, "invalid diagnostic rows")
+
+    def count(n):
+        require(type(n) is int and 0 <= n <= 65535, "invalid diagnostic count")
+        return n
+
+    result = {"omitted": count(raw["omitted"]), "entries": []}
+    for entry in entries:
+        require({"code", "stage", "count"} <= entry.keys(), "incomplete diagnostic")
+        result["entries"].append(
+            {
+                **{
+                    k: entry[k] if entry[k] in allowed else "other"
+                    for k, allowed in TRACE_LABELS.items()
+                    if k in entry
+                },
+                "count": count(entry["count"]),
+            }
+        )
+    return result
 
 
 def require(condition, message):
@@ -162,7 +246,7 @@ def terminal_fields(row, name):
     }
 
 
-def arm(task, name, path, profile, profile_hash):
+def arm(task, name, path, profile, profile_hash, product=BASE):
     raw = path.read_bytes()
     row = json.loads(raw)
     frozen = plan(task)
@@ -172,7 +256,8 @@ def arm(task, name, path, profile, profile_hash):
         and row["attempt_kind"] == "model_arm"
         and row["model_turn_submitted"] is True
         and row["model_turn_accepted"] is True
-        and row["git_source"] == BASE
+        and row["git_source"] == product
+        and row["codex_sha256"] == profile["installation_observed"]["native_sha256"]
         and row["reference_manifest_sha256"] == FROZEN_MANIFEST_SHA256
         and row["errata_manifest_sha256"] == ERRATA_MANIFEST_SHA256
         and row["profile_sha256"] == profile_hash
@@ -196,6 +281,16 @@ def arm(task, name, path, profile, profile_hash):
         and row["incremental_billed_cost"] is None,
         "receipt does not match registered model arm",
     )
+    if product != BASE:
+        for field, driver in (
+            ("driver_sha256", "reference_direct.py"),
+            ("episode_driver_sha256", "reference_episode.py"),
+            ("consult_driver_sha256", "reference_consult.py"),
+        ):
+            require(
+                row[field] == observer_digest(product, driver),
+                "model-arm driver commit mismatch",
+            )
     out = {
         **terminal_fields(row, name),
         "private_receipt_sha256": sha(raw),
@@ -222,7 +317,10 @@ def arm(task, name, path, profile, profile_hash):
         require(
             row["runner_policy"]["model"] == profile["model"]
             and row["runner_policy"]["reasoning"] == profile["reasoning_effort"]
-            and row["runner_policy"]["provider"] == "openai",
+            and row["runner_policy"]["provider"] == "openai"
+            and row["runner_policy"]["catalog_sha256"]
+            == row["sanitized_model_catalog_sha256"]
+            and row["runner_policy"]["config_sha256"] == row["config_sha256"],
             "external profile mismatch",
         )
         trace = t["run_trace"]
@@ -253,6 +351,8 @@ def arm(task, name, path, profile, profile_hash):
             max_observed_depth=max((r["depth"] for r in trace["runs"]), default=None),
             result=structural(task, t["publication"], t["receipt"] is not None),
         )
+        if "diagnostics" in trace:
+            out["external_diagnostics"] = public_diagnostics(trace["diagnostics"])
     return row, out
 
 
@@ -321,10 +421,101 @@ def historical(task, profile_hash):
     return out
 
 
+def unfinished(task, name, path, product):
+    """Retain a missing arm or an interrupted attempt without interpreting private error text."""
+    kind = "model_arm"
+    if not path.exists():
+        path = path.parent / "preflight" / f"{task['id']}-{name}.json"
+        if not path.exists():
+            return {"driver_status": "MISSING_RECEIPT"}
+        kind = "offline_preflight"
+    raw = path.read_bytes()
+    row = json.loads(raw)
+    require(
+        (
+            row["task_id"],
+            row["strategy"],
+            row["attempt_kind"],
+            row.get(
+                "requested_product_commit",
+                row.get("git_source") if product == BASE else None,
+            ),
+        )
+        == (task["id"], name, kind, product),
+        "unbound or mixed-product attempt",
+    )
+    if "registered_input_sha256" in row:
+        require(
+            row["registered_input_sha256"] == plan(task)["subject_sha256"],
+            "attempt input mismatch",
+        )
+    if (
+        kind == "model_arm"
+        and row.get("terminal", {}).get("status") == "completed"
+        and (row.get("reported_token_usage") or {}).get("total") is not None
+        and (name == "direct" or "consult_terminal" in row)
+    ):
+        return None
+    status = row["status"]
+    require(
+        status
+        in {
+            "SYNTHETIC_DIRECT_READ_NO_MODEL_TURN",
+            "SYNTHETIC_ADMISSION_NO_MODEL_TURN",
+            "IN_PROGRESS",
+            "REGISTERED_INPUT_UNAVAILABLE",
+            "HARNESS_OR_HOST_FAILURE",
+            "NATIVE_CONSULT_TERMINAL_FAILED",
+            "NATIVE_CONSULT_TERMINAL_INTERRUPTED",
+            "NATIVE_CONSULT_TERMINAL_COMPLETED",
+            "NATIVE_DIRECT_TERMINAL_FAILED",
+            "NATIVE_DIRECT_TERMINAL_INTERRUPTED",
+            "NATIVE_DIRECT_TERMINAL_COMPLETED",
+        },
+        "unknown nonterminal attempt",
+    )
+    out = {
+        "driver_status": status,
+        "attempt_kind": kind,
+        "private_receipt_sha256": sha(raw),
+    }
+    if terminal := row.get("terminal"):
+        out.update(terminal_fields(row, name))
+    if usage := row.get("reported_token_usage"):
+        out["observed_main_tokens"] = token_counts(usage["total"])
+    for key in ("model_turn_submitted", "model_turn_accepted"):
+        if key in row:
+            require(type(row[key]) is bool, "invalid turn marker")
+            out[key] = row[key]
+    native = row.get("native_import")
+    if native:
+        source = native.get(
+            "compiled_library_commit",
+            row.get("git_source") if product == BASE else None,
+        )
+        require(source == product, "mixed-product importer")
+        out["import_exit_code"] = native["exit_code"]
+        out["refused_revision_counts"] = dict(
+            Counter(
+                m["error"]
+                if m["error"] in {"AUTHORITY_DENIED", "PREDECESSOR_NOT_IMPORTED"}
+                else "other"
+                for m in native.get("refused_revisions", [])
+            )
+        )
+    return out
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("receipt_dir", type=Path)
-    parser.add_argument("episodes", nargs="+")
+    parser.add_argument("episodes", nargs="*")
+    parser.add_argument(
+        "--all-tasks",
+        action="store_true",
+        help="include all 60 tasks, even when receipts are missing or attempts failed",
+    )
+    add_product_argument(parser)
     parser.add_argument("--with-public-h01", action="store_true")
     parser.add_argument(
         "--output", type=Path, required=True, help="new .json or .json.gz file"
@@ -332,6 +523,14 @@ def main():
     args = parser.parse_args()
     manifest, tasks = read_reference()
     catalog = {t["id"]: t for t in tasks}
+    if args.all_tasks:
+        require(not args.episodes, "do not list individual episodes with --all-tasks")
+        args.episodes = [t for t in catalog if t != "H01" or not args.with_public_h01]
+    require(args.episodes, "select episodes or --all-tasks")
+    require(
+        not args.with_public_h01 or args.product_commit == BASE,
+        "historical H01 cannot be used for a different product",
+    )
     require(
         set(args.episodes) <= catalog.keys()
         and len(set(args.episodes)) == len(args.episodes),
@@ -342,6 +541,7 @@ def main():
         (ROOT / "docs/evaluation/reference-v1/profile.json").read_bytes()
     )
     rows = []
+    cohort = None
     if args.with_public_h01:
         require("H01" not in args.episodes, "duplicate H01")
         rows.append(historical(catalog["H01"], profile_hash))
@@ -351,7 +551,27 @@ def main():
         inputs = []
         for name in ("direct", "consult"):
             path = args.receipt_dir / f"mvp027-real-{task_id}-{name}-v1.json"
-            private, row[name] = arm(task, name, path, profile, profile_hash)
+            if args.all_tasks:
+                pending = unfinished(task, name, path, args.product_commit)
+                if pending is not None:
+                    row[name] = pending
+                    continue
+            private, row[name] = arm(
+                task, name, path, profile, profile_hash, args.product_commit
+            )
+            identity = tuple(
+                private[k]
+                for k in (
+                    "codex_sha256",
+                    "config_sha256",
+                    "sanitized_model_catalog_sha256",
+                )
+            )
+            if cohort is None:
+                cohort = identity
+            require(
+                cohort == identity, "mixed model installation or catalog across arms"
+            )
             if task["hint"] is not None:
                 require(
                     private["hint_sha256"] == plan(task)["hint_sha256"]
@@ -377,11 +597,13 @@ def main():
                 )
             )
         require(
-            inputs[0] == inputs[1],
+            len(inputs) < 2 or inputs[0] == inputs[1],
             "arms do not share registered input and main model settings",
         )
         rows.append(row)
     for row in rows:
+        if any("main_tokens" not in row[name] for name in ("direct", "consult")):
+            continue
         direct = row["direct"]["main_tokens"]
         consult = row["consult"]["main_tokens"]
         row["consult_minus_direct_main_tokens"] = {
@@ -390,7 +612,7 @@ def main():
         }
     report = {
         "schema_version": 1,
-        "product_source": BASE,
+        "product_source": args.product_commit,
         "profile_sha256": profile_hash,
         "frozen_manifest_sha256": FROZEN_MANIFEST_SHA256,
         "errata_manifest_sha256": ERRATA_MANIFEST_SHA256,
@@ -401,6 +623,16 @@ def main():
         "monetary_charge": None,
         "account_quota_delta": None,
     }
+    if args.all_tasks:
+        report["cohort"] = (
+            dict(zip(("codex_sha256", "config_sha256", "model_catalog_sha256"), cohort))
+            if cohort
+            else None
+        )
+        report["terminal_pairs"] = sum(
+            "consult_minus_direct_main_tokens" in row for row in rows
+        )
+        report["incomplete_pairs"] = len(rows) - report["terminal_pairs"]
     data = canonical(report) + b"\n"
     if args.output.name.endswith(".json.gz"):
         data = gzip.compress(data, mtime=0)
