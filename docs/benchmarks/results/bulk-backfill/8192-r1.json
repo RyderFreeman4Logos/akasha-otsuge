@@ -1,0 +1,223 @@
+{
+  "admission": {
+    "binaries": {
+      "baseline": "2c9449408cad58b8c5deed5e0f134f186ec2caa772b0313a1f93a607dc4b2dfe",
+      "candidate": "c17dd4fc812185bae3e9eacf17a778737f7c4dcfba357ce85955f7e450621653",
+      "seeder": "2f721520786b2b6a29b9c7989ef63bae8f4f4340224d2a2eff2e09ef869dd952"
+    },
+    "rows": 8192,
+    "scripts": {
+      "bulk_prefix.py": "95f59da74564220d6a9f93fa9eb703b8f103e6a6fad57c024986c0400784a572",
+      "precomputed.py": "494e3afe8ea66f8084751c6231ba80aa4128f31ba899cc2aecc46519d0987cc2",
+      "prepare_corpus.py": "0218ccfe3db90314683fccf7d914290d5c2a890ba330d8933f4aed5d0d3f8e56"
+    },
+    "started_unix_s": 1796190961.9852424
+  },
+  "baseline_commit": "c46cb56d15d989b0636af3dea4c0aca0ce753b7d",
+  "inputs": {
+    "dimensions": 1536,
+    "model": "retained-dbpedia-1536",
+    "repository": "Qdrant/dbpedia-entities-openai3-text-embedding-3-large-1536-1M",
+    "revision": "4a9731217921bc476a0f03544f11f22ae4903fa5",
+    "rows": 8192,
+    "sources": [
+      {
+        "layout": "dbpedia",
+        "path": "vectors-00000.parquet",
+        "sha256": "27519d7104c8ac6d0f51ac18e8ac23b29d67cbab8465bc3302b458ca3dcbbb78",
+        "size": 367354366
+      }
+    ]
+  },
+  "metrics": {
+    "baseline": {
+      "before_allocated_bytes": 33423360,
+      "build_seconds": 384.92613138165325,
+      "closed_allocated_bytes": 150077440,
+      "closed_index_bytes": 108662784,
+      "closed_ledger_and_native_indexes": {
+        "mode": "incremental",
+        "tables": [
+          {
+            "generation": "lexical-icu-v1",
+            "indexed": 8192,
+            "memories": 8192,
+            "native_index": "FTS",
+            "range_records": 0,
+            "sequences": 16390
+          },
+          {
+            "generation": "663f0dc96ea26b7ab96889f3b3ba00d71368152ed9f5c668a5c4676bef119ed0",
+            "indexed": 8191,
+            "memories": 8192,
+            "native_index": "IVF_FLAT",
+            "range_records": 0,
+            "sequences": 16390
+          }
+        ]
+      },
+      "daemon_max_rss_bytes": 251551744,
+      "embedding_requests": 3621,
+      "live_after_allocated_bytes": 150077440,
+      "logical_text_and_float32_bytes": 53158841,
+      "pair_multiset_sha256": "a5e2c5b55a5ba0af3752cb03e17fc6d0ac8d66b39939528ed3a421953b5c74d0",
+      "peak_memory_events": {
+        "high": "0",
+        "low": "0",
+        "max": "0",
+        "oom": "0",
+        "oom_group_kill": "0",
+        "oom_kill": "0"
+      },
+      "process_write_bytes": 400781312,
+      "reopened_scope_witnesses": [
+        {
+          "id": "corpus/0d2f7283f6f37e4a7d71486b5069e0f2703b52d6407a398c4ada6031a8941f53/0",
+          "partition": "p0",
+          "revision": 25
+        },
+        {
+          "id": "corpus/51864c51c06b56496d245b2d9bce2ac5cb36fb0c2cb215134bb8412b86af3702/0",
+          "partition": "p1",
+          "revision": 15
+        },
+        {
+          "id": "corpus/d082e7af25f5a72d40bb30d819d887725ba775a6b7858600e66aa5b6ec9ca0ec/0",
+          "partition": "p2",
+          "revision": 23
+        },
+        {
+          "id": "corpus/42786ae335932a90503debab4eb6a75df2441526b3bbba76dc50d5b42f2fc18c/0",
+          "partition": "p3",
+          "revision": 3
+        },
+        {
+          "id": "corpus/9107786b86168215284a80621bff66d825b630aee2438805cce9f53b8595ad34/0",
+          "partition": "p4",
+          "revision": 17
+        },
+        {
+          "id": "corpus/ca8bbfd2606ad6972955424968cb2779f897fd8ac649797aa8588930c6ce8130/0",
+          "partition": "p5",
+          "revision": 21
+        },
+        {
+          "id": "corpus/7f1d01f4121fe06e56aa354f7c95095b5a0414492e2c356087e03f5d83d110a5/0",
+          "partition": "p6",
+          "revision": 7
+        },
+        {
+          "id": "corpus/518a5b4f9f73c4bb3e422d9fef788432cc256351b1f385dc1990a91ebb498765/0",
+          "partition": "p7",
+          "revision": 5
+        }
+      ],
+      "rows": 8192,
+      "rows_per_s": 21.28200538268381,
+      "sample_count": 382,
+      "samples_sha256": "ccbdc1512e34a7ae7c0af539e59634db3190599d8ef7013d1da3fdfd6a08281a",
+      "vectors": 8191,
+      "wal_bytes_after_reopened_queries": 9838592,
+      "write_bytes_per_logical_byte": 7.539316216469054
+    },
+    "candidate": {
+      "before_allocated_bytes": 33423360,
+      "build_seconds": 116.88666990119964,
+      "closed_allocated_bytes": 141750272,
+      "closed_index_bytes": 108163072,
+      "closed_ledger_and_native_indexes": {
+        "mode": "bulk",
+        "tables": [
+          {
+            "generation": "lexical-icu-v1",
+            "indexed": 8192,
+            "memories": 8192,
+            "native_index": "FTS",
+            "range_records": 9,
+            "sequences": 16390
+          },
+          {
+            "generation": "663f0dc96ea26b7ab96889f3b3ba00d71368152ed9f5c668a5c4676bef119ed0",
+            "indexed": 8191,
+            "memories": 8192,
+            "native_index": "IVF_FLAT",
+            "range_records": 9,
+            "sequences": 16390
+          }
+        ]
+      },
+      "daemon_max_rss_bytes": 379523072,
+      "embedding_requests": 937,
+      "live_after_allocated_bytes": 141750272,
+      "logical_text_and_float32_bytes": 53158841,
+      "pair_multiset_sha256": "a5e2c5b55a5ba0af3752cb03e17fc6d0ac8d66b39939528ed3a421953b5c74d0",
+      "peak_memory_events": {
+        "high": "25",
+        "low": "0",
+        "max": "0",
+        "oom": "0",
+        "oom_group_kill": "0",
+        "oom_kill": "0"
+      },
+      "process_write_bytes": 319279104,
+      "reopened_scope_witnesses": [
+        {
+          "id": "corpus/0d2f7283f6f37e4a7d71486b5069e0f2703b52d6407a398c4ada6031a8941f53/0",
+          "partition": "p0",
+          "revision": 25
+        },
+        {
+          "id": "corpus/51864c51c06b56496d245b2d9bce2ac5cb36fb0c2cb215134bb8412b86af3702/0",
+          "partition": "p1",
+          "revision": 15
+        },
+        {
+          "id": "corpus/d082e7af25f5a72d40bb30d819d887725ba775a6b7858600e66aa5b6ec9ca0ec/0",
+          "partition": "p2",
+          "revision": 23
+        },
+        {
+          "id": "corpus/42786ae335932a90503debab4eb6a75df2441526b3bbba76dc50d5b42f2fc18c/0",
+          "partition": "p3",
+          "revision": 3
+        },
+        {
+          "id": "corpus/9107786b86168215284a80621bff66d825b630aee2438805cce9f53b8595ad34/0",
+          "partition": "p4",
+          "revision": 17
+        },
+        {
+          "id": "corpus/ca8bbfd2606ad6972955424968cb2779f897fd8ac649797aa8588930c6ce8130/0",
+          "partition": "p5",
+          "revision": 21
+        },
+        {
+          "id": "corpus/7f1d01f4121fe06e56aa354f7c95095b5a0414492e2c356087e03f5d83d110a5/0",
+          "partition": "p6",
+          "revision": 7
+        },
+        {
+          "id": "corpus/518a5b4f9f73c4bb3e422d9fef788432cc256351b1f385dc1990a91ebb498765/0",
+          "partition": "p7",
+          "revision": 5
+        }
+      ],
+      "rows": 8192,
+      "rows_per_s": 70.08498066481337,
+      "sample_count": 117,
+      "samples_sha256": "2536b8e8521b53981872b84438ac9006533c8d896195f34427bf1f3a92a9b76c",
+      "vectors": 8191,
+      "wal_bytes_after_reopened_queries": 323584,
+      "write_bytes_per_logical_byte": 6.0061336551713005
+    }
+  },
+  "paired_receipt_sha256": "5fcefabbd1a121611113367a73293a659368bd0f6b954fe931b529a84f9e9647",
+  "post_trial_auditor_sha256": "0e30ad81ddc203173a32db1a4028111bc3eb48497ae5e01f124bc1d6d23d7870",
+  "seed": {
+    "acknowledgements_sha256": "ba433b27da6e052b45ef66dcae80a97922ed46607b9d5f5a836bf5f0de822007",
+    "allocated_bytes": 33415168,
+    "indexed_text_bytes": 2833337,
+    "rows": 8192,
+    "vectors": 8191
+  }
+}
