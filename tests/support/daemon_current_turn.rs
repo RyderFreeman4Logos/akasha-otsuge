@@ -379,7 +379,13 @@ fn native_decisions_check_recorded_arguments_and_return_a_fresh_revision() {
 #[test]
 fn native_grillme_uses_the_captured_request_as_its_question() {
     let mut daemon = Daemon::new();
-    daemon.configure(&format!("[access]\nread_roots=[{:?}]\n", daemon.root));
+    let binary = daemon.root.join("codex");
+    executable::write(
+        &binary,
+        include_str!("../fixtures/codex/0.164.0/runner_host.py"),
+    );
+    std::fs::write(daemon.root.join("scenario"), "grill").unwrap();
+    daemon.configure(&format!("[access]\nread_roots=[{root:?}]\n[executors.design]\nkind='codex'\nbinary={binary:?}\nnative_home={root:?}\n[grill]\ninterviewer='design'\nexpert='design'\nreviewer='design'\nmax_runner_starts=1\n",root=daemon.root));
     daemon.start();
     let event = native_decision(
         &daemon,
