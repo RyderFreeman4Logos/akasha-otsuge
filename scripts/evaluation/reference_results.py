@@ -6,7 +6,7 @@ import json
 from collections import Counter
 from pathlib import Path
 
-from build_reference import add_product_argument
+from build_reference import add_product_argument, observer_digest
 from reference_suite import (
     BASE,
     ERRATA_MANIFEST_SHA256,
@@ -281,6 +281,16 @@ def arm(task, name, path, profile, profile_hash, product=BASE):
         and row["incremental_billed_cost"] is None,
         "receipt does not match registered model arm",
     )
+    if product != BASE:
+        for field, driver in (
+            ("driver_sha256", "reference_direct.py"),
+            ("episode_driver_sha256", "reference_episode.py"),
+            ("consult_driver_sha256", "reference_consult.py"),
+        ):
+            require(
+                row[field] == observer_digest(product, driver),
+                "model-arm driver commit mismatch",
+            )
     out = {
         **terminal_fields(row, name),
         "private_receipt_sha256": sha(raw),
@@ -426,7 +436,10 @@ def unfinished(task, name, path, product):
             row["task_id"],
             row["strategy"],
             row["attempt_kind"],
-            row["requested_product_commit"],
+            row.get(
+                "requested_product_commit",
+                row.get("git_source") if product == BASE else None,
+            ),
         )
         == (task["id"], name, kind, product),
         "unbound or mixed-product attempt",
@@ -438,7 +451,8 @@ def unfinished(task, name, path, product):
         )
     if (
         kind == "model_arm"
-        and "terminal" in row
+        and row.get("terminal", {}).get("status") == "completed"
+        and (row.get("reported_token_usage") or {}).get("total") is not None
         and (name == "direct" or "consult_terminal" in row)
     ):
         return None
@@ -454,6 +468,9 @@ def unfinished(task, name, path, product):
             "NATIVE_CONSULT_TERMINAL_FAILED",
             "NATIVE_CONSULT_TERMINAL_INTERRUPTED",
             "NATIVE_CONSULT_TERMINAL_COMPLETED",
+            "NATIVE_DIRECT_TERMINAL_FAILED",
+            "NATIVE_DIRECT_TERMINAL_INTERRUPTED",
+            "NATIVE_DIRECT_TERMINAL_COMPLETED",
         },
         "unknown nonterminal attempt",
     )
@@ -462,6 +479,10 @@ def unfinished(task, name, path, product):
         "attempt_kind": kind,
         "private_receipt_sha256": sha(raw),
     }
+    if terminal := row.get("terminal"):
+        out.update(terminal_fields(row, name))
+    if usage := row.get("reported_token_usage"):
+        out["observed_main_tokens"] = token_counts(usage["total"])
     for key in ("model_turn_submitted", "model_turn_accepted"):
         if key in row:
             require(type(row[key]) is bool, "invalid turn marker")
@@ -499,10 +520,8 @@ def main():
     manifest, tasks = read_reference()
     catalog = {t["id"]: t for t in tasks}
     if args.all_tasks:
-        require(
-            not args.episodes and not args.with_public_h01, "use --all-tasks by itself"
-        )
-        args.episodes = list(catalog)
+        require(not args.episodes, "do not list individual episodes with --all-tasks")
+        args.episodes = [t for t in catalog if t != "H01" or not args.with_public_h01]
     require(args.episodes, "select episodes or --all-tasks")
     require(
         not args.with_public_h01 or args.product_commit == BASE,

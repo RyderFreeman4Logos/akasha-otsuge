@@ -14,7 +14,13 @@ from reference_results import (
 )
 from build_reference import verify_observer, BASE
 from reference_campaign import PREFLIGHT, status
-from reference_suite import plan
+from reference_judgment import blind_packet
+from reference_suite import (
+    ERRATA_MANIFEST_SHA256,
+    FROZEN_MANIFEST_SHA256,
+    file_hash,
+    plan,
+)
 from reference_suite import read_reference
 
 
@@ -23,6 +29,71 @@ class PublicResults(unittest.TestCase):
     def setUpClass(cls):
         _, tasks = read_reference()
         cls.task = next(t for t in tasks if t["id"] == "A01")
+
+    def test_failed_direct_main_keeps_its_terminal_without_inventing_usage(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "direct.json"
+            row = {
+                "task_id": "A01",
+                "strategy": "direct",
+                "attempt_kind": "model_arm",
+                "requested_product_commit": BASE,
+                "status": "NATIVE_DIRECT_TERMINAL_INTERRUPTED",
+                "terminal": {"status": "interrupted"},
+                "reported_token_usage": None,
+                "model_turn_accepted": True,
+                "model_turn_submitted": True,
+            }
+            path.write_text(json.dumps(row))
+            pending = unfinished(self.task, "direct", path, BASE)
+            self.assertEqual(pending["model_terminal"], "interrupted")
+            self.assertNotIn("main_tokens", pending)
+
+    def test_blind_packet_binds_the_main_answer_and_keeps_its_mapping_private(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            row = {"id": "A01"}
+            for name in ("direct", "consult"):
+                path = root / f"mvp027-real-A01-{name}-v1.json"
+                path.write_text(
+                    json.dumps(
+                        {
+                            "response_messages": ["intermediate", "final"],
+                            "final_answer": "final",
+                        }
+                    )
+                )
+                row[name] = {
+                    "model_terminal": "completed",
+                    "main_tokens": {},
+                    "private_receipt_sha256": file_hash(path),
+                }
+            report = {
+                "pairs": [row],
+                "frozen_manifest_sha256": FROZEN_MANIFEST_SHA256,
+                "errata_manifest_sha256": ERRATA_MANIFEST_SHA256,
+            }
+            blind_packet([self.task], report, root, root / "blind")
+            packet = json.loads((root / "blind/semantic-review.json").read_bytes())
+            slots = [a["opaque_id"] for a in packet["answers"]]
+            self.assertEqual(len(set(slots)), 2)
+            for answer in packet["answers"]:
+                self.assertEqual(answer["answer"], "final")
+                self.assertIsNone(answer["judgment"])
+                self.assertNotIn("strategy", answer)
+            self.assertEqual(
+                {
+                    m["strategy"]
+                    for m in json.loads(
+                        (root / "blind/coordinator-private-key.json").read_bytes()
+                    )
+                },
+                {"direct", "consult"},
+            )
+            path.write_text("{}")
+            with self.assertRaisesRegex(ValueError, "receipt changed"):
+                blind_packet([self.task], report, root, root / "bad")
+            self.assertFalse((root / "bad").exists())
 
     def test_resume_never_reopens_an_unresolved_or_cross_product_attempt(self):
         with tempfile.TemporaryDirectory() as d:

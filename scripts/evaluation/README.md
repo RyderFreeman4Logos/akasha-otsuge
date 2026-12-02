@@ -26,9 +26,11 @@ python3 -B scripts/evaluation/reference_campaign.py model --product-commit "$RC"
     --auth "$PRIVATE_AUTH" --catalog "$CODEX_CATALOG" --expected-catalog-sha256 "$CATALOG_SHA256"
 python3 -B scripts/evaluation/reference_results.py "$PRIVATE_RECEIPTS" --all-tasks \
     --product-commit "$RC" --output "$PRIVATE_SCRATCH/candidate-60.json"
+python3 -B scripts/evaluation/reference_judgment.py --blind-report "$PRIVATE_SCRATCH/candidate-60.json" \
+    --receipts "$PRIVATE_RECEIPTS" --output "$PRIVATE_SCRATCH/blind"
 ```
 
-The serial preflight tries the current importer on each nonempty registered input before account access. A refusal reports the observed revisions. The model phase runs only when both arms of the task passed preflight. Each phase returns a nonzero status if any task remains blocked. The report includes all 60 tasks, missing arms, private receipt hashes and available typed runner diagnostics. Blind semantic scoring still needs the actual main answers and independent human judgments. For an exact replay of the historical model catalog, use `a6f2a7e96c8931e4f2de7930f0e1baec99d06e4db4fb94da4b1252e43203342d`. Record any deliberately selected new catalog as a separate comparison.
+The serial preflight tries the current importer on each nonempty registered input before account access. A refusal reports the observed revisions. The model phase runs only when both arms of the task passed preflight. Each phase returns a nonzero status if any task remains blocked. The report includes all 60 tasks, missing arms, private receipt hashes and available typed runner diagnostics. The last command checks the private receipt digests, shuffles completed paired answers, and writes a separate coordinator key. Give only `semantic-review.json` to the human scorer. For an exact replay of the historical model catalog, use `a6f2a7e96c8931e4f2de7930f0e1baec99d06e4db4fb94da4b1252e43203342d`. Record any deliberately selected new catalog as a separate comparison.
 
 Across the [27 historical pairs](../../docs/benchmarks/results/mvp027/terminal-pairs-r2.json.gz), 22 Consult results reported an extra `INVALID_ARGUMENT`. I01-none and I03-none also reported `SOURCE_UNAVAILABLE`. H01 added `INDEX_NOT_READY` and `DELEGATION_UNAVAILABLE`. A03 and H02 failed with `PROTOCOL_INVALID`. Those receipts contain no stage or operation that identifies the precise failing request. The [controlled diagnostic comparison](../../docs/benchmarks/results/mvp027/typed-diagnostics-r1.json) reproduces distinct causes for the same historical signature.
 

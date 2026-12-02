@@ -8,7 +8,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from build_reference import BASE, product_commit, verify_observer
+from build_reference import BASE, observer_digest, product_commit, verify_observer
 from reference_suite import file_hash, plan, read_reference
 
 PREFLIGHT = {
@@ -76,6 +76,18 @@ def main():
         parser.error(
             "model phase requires --auth, --catalog and --expected-catalog-sha256"
         )
+    for driver in (
+        "build_reference.py",
+        "reference_campaign.py",
+        "reference_direct.py",
+        "reference_episode.py",
+        "reference_consult.py",
+        "reference_suite.py",
+    ):
+        if file_hash(Path(__file__).with_name(driver)) != observer_digest(
+            args.product_commit, driver
+        ):
+            parser.error(f"run the campaign from the selected commit: {driver}")
     os.umask(0o077)
     args.receipts.mkdir(mode=0o700, exist_ok=True)
     preflight = args.receipts / "preflight"

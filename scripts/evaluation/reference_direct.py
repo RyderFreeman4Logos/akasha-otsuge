@@ -563,7 +563,12 @@ async def run(args, private, result):
             elif (
                 method == "item/completed" and params["item"]["type"] == "agentMessage"
             ):
-                result["response_messages"].append(params["item"]["text"])
+                item = params["item"]
+                result["response_messages"].append(item["text"])
+                if item.get("phase") == "final_answer":
+                    if "final_answer" in result:
+                        raise ValueError("multiple final main messages")
+                    result["final_answer"] = item["text"]
             elif method == "error":
                 err = params.get("error") or {}
                 result["native_errors"].append(
