@@ -257,6 +257,8 @@ impl TaskManager {
 									if !merged {
 										break;
 									}
+									// The single-thread runtime also owns memtable flushes and shutdown.
+									tokio::task::yield_now().await;
 									if stop_flag.load(Ordering::SeqCst) {
 										signal.end();
 										break 'task;
@@ -724,6 +726,20 @@ mod tests {
 		assert_eq!(core.level_compactions.load(Ordering::SeqCst), 4);
 
 		task_manager.stop().await;
+	}
+
+	#[test(tokio::test(flavor = "current_thread"))]
+	async fn stop_can_run_between_level_merges() {
+		let core = Arc::new(MockCoreInner::with_delays(0, 0));
+		core.level_backlog.store(8, Ordering::SeqCst);
+		let tasks =
+			TaskManager::new(core.clone(), Arc::new(Options::default()), test_write_stall());
+		tasks.wake_up_level();
+		while core.level_compactions.load(Ordering::SeqCst) == 0 {
+			tokio::task::yield_now().await;
+		}
+		tasks.stop().await;
+		assert!(core.level_backlog.load(Ordering::SeqCst) > 0);
 	}
 
 	/// One wakeup runs every merge the strategy finds, not only the first: the merge that would
