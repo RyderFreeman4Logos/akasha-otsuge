@@ -120,9 +120,7 @@ for the same scoped question and original inputs conflicts, including after
 `grill resume`. Subsequent corrections use `decision correct`
 on the returned ID with its current revision and the correction's original
 source. See [Apply a correction from the current conversation](editor.md#apply-a-correction-from-the-current-conversation).
-To make the revision available to a subsequent topic search, run
-`index sync --idempotency-key ID` and wait for `job show ID` to report success.
-[Search and index progress](retrieval.md)
+The correction schedules index sync for later searches. Its receipt includes the new revision and sync state. [Search and index progress](retrieval.md)
 
 For a resolved discussion, automatic policy can already have adopted both role
 proposals for one question. `job show JOB_ID` lists their IDs and published

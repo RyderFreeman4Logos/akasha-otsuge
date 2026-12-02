@@ -17,7 +17,7 @@ pub(super) async fn finish(
         ["grill", "answers", ..] => ("job_id", false, true),
         _ => return Ok(response),
     };
-    if response["data"]["sync_state"] == "not_queued" {
+    if response["data"].get("sync_error").is_some() {
         response["error"] = json!({"code":response["data"]["sync_error"]});
         return Ok(response);
     }
@@ -51,7 +51,23 @@ pub(super) async fn finish(
             .await
         }
     })
-    .await?;
+    .await;
+    if id_field == "sync_job_id" {
+        if let Ok(reply) = &read
+            && matches!(
+                reply["error"]["code"].as_str(),
+                Some("READ_DENIED" | "SCOPE_DENIED")
+            )
+        {
+            return Ok(reply.clone());
+        }
+        ipc::update_correction_sync(&mut response["data"], read);
+        if let Some(code) = response["data"].get("sync_error") {
+            response["error"] = json!({"code":code});
+        }
+        return Ok(response);
+    }
+    let read = read?;
     if read["data"]["state"].is_null() {
         response["error"] = read
             .get("error")
@@ -68,8 +84,6 @@ pub(super) async fn finish(
         if state == "succeeded" {
             response["data"]["result"] = checked_result(&job["result"])?;
         }
-    } else {
-        response["data"]["sync_state"] = json!(state);
     }
     if let Some(error) = read.get("error") {
         response["error"] = error.clone();
@@ -107,6 +121,25 @@ fn checked_result(result: &Value) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn correction_follow_errors_preserve_the_receipt_and_last_known_state() {
+        for (read, code) in [
+            (Err(Error("IO_ERROR")), "IO_ERROR"),
+            (
+                Ok(json!({"error":{"code":"JOB_NOT_FOUND"}})),
+                "JOB_NOT_FOUND",
+            ),
+            (Ok(json!({"data":{}})), "PROTOCOL_INVALID"),
+        ] {
+            let mut receipt = json!({"revision":12,"sync_state":"queued"});
+            ipc::update_correction_sync(&mut receipt, read);
+            assert_eq!(
+                receipt,
+                json!({"revision":12,"sync_state":"queued","sync_error":code})
+            );
+        }
+    }
 
     #[test]
     fn active_recall_requires_checked_selection_even_for_a_cached_job() {

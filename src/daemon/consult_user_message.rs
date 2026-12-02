@@ -25,7 +25,10 @@ impl Service {
                         key.clone(),
                     )
                     .await?;
-                if let Some(sync) = receipt["sync_job_id"].as_str() {
+                if let Some(sync) = receipt["sync_job_id"]
+                    .as_str()
+                    .filter(|_| receipt.get("sync_error").is_none())
+                {
                     let read = ipc::wait_job(Duration::from_secs(2), || {
                         let service = Arc::clone(self);
                         let sync = sync.to_owned();
@@ -34,17 +37,22 @@ impl Service {
                             Ok(json!({"data": data}))
                         }
                     })
-                    .await?;
-                    receipt["sync_state"] = read["data"]["state"].clone();
-                    if read["error"]["code"] == "WAIT_TIMEOUT" {
-                        receipt["sync_pending"] = json!(true);
-                    } else if matches!(read["data"]["state"].as_str(), Some("failed" | "cancelled"))
-                    {
-                        receipt["sync_error"] =
-                            json!(read["data"]["error"].as_str().unwrap_or("JOB_FAILED"));
+                    .await;
+                    ipc::update_correction_sync(&mut receipt, read);
+                    if receipt.get("sync_error").is_some() {
+                        self.authorize_correction_receipt(invocation, &key).await?;
                     }
                 }
-                if receipt["sync_state"] != "succeeded" {
+                if receipt["sync_recovery"] == "new_index_sync" {
+                    let repair = format!("index-repair/{}/{}", receipt["revision"], ipc::now_ms()?);
+                    receipt["resume_command"] = json!([
+                        "akasha-otsuge",
+                        "index",
+                        "sync",
+                        "--idempotency-key",
+                        repair
+                    ]);
+                } else if receipt["sync_state"] != "succeeded" {
                     receipt["resume_command"] = json!([
                         "akasha-otsuge",
                         "decision",

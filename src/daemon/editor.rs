@@ -120,31 +120,50 @@ impl Service {
             let revision = saved.revision.commit_seq;
             let mut receipt = json!({"memory_id":memory_id,"revision":revision,"authority":saved.record.authority,
                 "lifecycle":saved.record.lifecycle,"patch_id":id});
-            let mut sync_id = format!("decision-sync/{}/{}", crate::storage::hash(id.as_bytes()), revision);
-            loop {
-                match service.submit_retrieval(sync_id.clone(), crate::retrieval::Request::Sync).await {
+            let sync_id = format!("decision-sync/{}/{}", crate::storage::hash(id.as_bytes()), revision);
+            let retry_id = format!("decision-sync/retry/{}", crate::storage::hash(sync_id.as_bytes()));
+            for (attempt, job_id) in [sync_id, retry_id].into_iter().enumerate() {
+                match service.submit_retrieval(job_id.clone(), crate::retrieval::Request::Sync).await {
                     Ok(job) => {
-                        if matches!(job["state"].as_str(), Some("failed" | "cancelled"))
-                            || job["retrieval_target_seq"].as_u64().ok_or(Error("JOB_CORRUPT"))? < revision
-                        {
-                            // A caller retry may replace a failed sync, never the committed edit.
-                            sync_id = format!("decision-sync/retry/{}", crate::storage::hash(sync_id.as_bytes()));
-                            continue;
+                        let state = job["state"].as_str().unwrap_or("unknown");
+                        let error = match (state, job["retrieval_target_seq"].as_u64()) {
+                            ("failed" | "cancelled", _) => Some(job["error"].as_str().unwrap_or("JOB_FAILED")),
+                            ("queued" | "running" | "succeeded", Some(target)) if target >= revision => None,
+                            ("queued" | "running" | "succeeded", Some(_)) => Some("INDEX_TARGET_STALE"),
+                            _ => Some("JOB_CORRUPT"),
+                        };
+                        if error.is_some() && attempt == 0 { continue; }
+                        receipt["sync_job_id"] = json!(job_id);
+                        receipt["sync_state"] = json!(state);
+                        if let Some(code) = error {
+                            receipt["sync_error"] = json!(code);
+                            receipt["sync_recovery"] = json!("new_index_sync");
                         }
-                        receipt["sync_job_id"] = json!(sync_id);
-                        receipt["sync_state"] = job["state"].clone();
                     }
                     Err(error) => {
-                        // Admission happens after the patch commit. Recheck disclosure before reporting it.
-                        let _guard = service.admission.lock().await;
-                        service.current_turn_by_id(&invocation_id).await?;
-                        Domain::new(&service.storage).permission(&jobs::context()?, Some(&saved.record.draft.scope))?;
                         receipt["sync_state"] = json!("not_queued");
                         receipt["sync_error"] = json!(error.0);
                     }
                 }
-                return Ok(receipt);
+                break;
             }
+            if receipt.get("sync_error").is_some() {
+                service.authorize_correction_receipt(&invocation_id, &id).await?;
+            }
+            Ok(receipt)
         }).await
+    }
+
+    pub(super) async fn authorize_correction_receipt(
+        &self,
+        invocation: &str,
+        patch: &str,
+    ) -> Result<()> {
+        let _guard = self.admission.lock().await;
+        self.current_turn_by_id(invocation).await?;
+        Domain::new(&self.storage)
+            .show_patch(&jobs::context()?, patch)
+            .await?;
+        Ok(())
     }
 }

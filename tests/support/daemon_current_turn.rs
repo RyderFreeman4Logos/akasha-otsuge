@@ -264,6 +264,59 @@ fn bound_correction_is_idempotent_and_scoped_and_recall_reads_the_synced_revisio
     assert_eq!(selected["revision"], corrected["revision"]);
     assert_eq!(selected["conditions"], json!(["Linux"]));
     assert_eq!(selected["claim"], args[7]);
+    // Seed two historical sync outcomes and replay the original committed correction.
+    use akasha_otsuge::storage::{Change, CommitRequest, RecordKey, RecordKind, Storage};
+    use sha2::{Digest, Sha256};
+    let sync = corrected["sync_job_id"].as_str().unwrap();
+    let retry = format!("decision-sync/retry/{:x}", Sha256::digest(sync.as_bytes()));
+    daemon.cli(&["daemon", "stop"]);
+    daemon.wait();
+    extraction_tests::runtime().block_on(async {
+        let store = Storage::open(&extraction_tests::storage_config(&daemon))
+            .await
+            .unwrap();
+        let job_key = |id: &str| RecordKey {
+            kind: RecordKind::Job,
+            id: format!("daemon-job/{:x}", Sha256::digest(id.as_bytes())),
+        };
+        let first = store.current(&job_key(sync)).unwrap().unwrap();
+        let mut job: Value = serde_json::from_str(&first.content).unwrap();
+        job["retrieval_target_seq"] = json!(0);
+        let stale = Change {
+            key: first.key,
+            expected_revision: Some(first.commit_seq),
+            content: job.to_string(),
+        };
+        job["id"] = json!(retry);
+        job["state"] = json!("failed");
+        job["error"] = json!("INDEX_UNAVAILABLE");
+        job["result"] = Value::Null;
+        store
+            .commit(&CommitRequest {
+                request_id: "seed-terminal-syncs".into(),
+                config_generation: 1,
+                policy_revision: None,
+                changes: vec![
+                    stale,
+                    Change {
+                        key: job_key(&retry),
+                        expected_revision: None,
+                        content: job.to_string(),
+                    },
+                ],
+            })
+            .await
+            .unwrap();
+        store.close().await.unwrap();
+    });
+    daemon.start();
+    let exhausted = daemon.command().args(args).output().unwrap();
+    assert!(!exhausted.status.success());
+    let exhausted: Value = serde_json::from_slice(&exhausted.stderr).unwrap();
+    assert_eq!(exhausted["error"]["code"], "INDEX_UNAVAILABLE");
+    assert_eq!(exhausted["data"]["sync_recovery"], "new_index_sync");
+    assert_eq!(exhausted["data"]["sync_job_id"], retry);
+    assert_eq!(exhausted["data"]["revision"], corrected["revision"]);
     daemon.cli(&["access", "revoke"]);
     let denied = daemon.command().args(args).output().unwrap();
     assert_eq!(

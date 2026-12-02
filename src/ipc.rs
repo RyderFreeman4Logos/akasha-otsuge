@@ -38,6 +38,31 @@ pub async fn wait_job<F: Future<Output = Result<Value>> + Send>(
     }
 }
 
+/// A failed follow-up read cannot undo a committed correction.
+pub fn update_correction_sync(receipt: &mut Value, read: Result<Value>) {
+    let response = match read {
+        Ok(response) => response,
+        Err(error) => {
+            receipt["sync_error"] = json!(error.0);
+            return;
+        }
+    };
+    let state = response["data"]["state"].as_str();
+    if let Some(state) = state {
+        receipt["sync_state"] = json!(state);
+    }
+    if let Some(code) = response["error"]["code"].as_str() {
+        receipt["sync_error"] = json!(code);
+        if code == "WAIT_TIMEOUT" {
+            receipt["sync_pending"] = json!(true);
+        }
+    } else if matches!(state, Some("failed" | "cancelled")) {
+        receipt["sync_error"] = json!(response["data"]["error"].as_str().unwrap_or("JOB_FAILED"));
+    } else if state.is_none() {
+        receipt["sync_error"] = json!("PROTOCOL_INVALID");
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct Error(pub &'static str);
 pub type Result<T> = std::result::Result<T, Error>;
