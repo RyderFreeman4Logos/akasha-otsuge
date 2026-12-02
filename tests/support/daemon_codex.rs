@@ -968,9 +968,16 @@ fn consult_conclusions_validate_evidence_no_hit_conditions_and_conflicts() {
             assert!(Instant::now() < end);
             std::thread::sleep(Duration::from_millis(10));
         };
+        if matches!(scenario, "conclusion_found" | "conclusion_context_gap") {
+            assert_eq!(
+                result["answer"],
+                "The evidence records the decision. Its implementation has not been verified."
+            );
+        }
         match scenario {
             "conclusion_found" => {
                 assert_eq!(result["status"], "found", "{result}");
+                assert_eq!(result["gaps"], json!([]));
                 assert_eq!(result["evidence"].as_array().unwrap().len(), 1);
             }
             "conclusion_no_hit" => {
