@@ -60,4 +60,34 @@ An offline audit subsequently opened fresh reflinks of both stopped stores.
 It checked both indexes against all 16,390 covered outbox sequences per
 generation. Each baseline generation had 16,390 individual completions. Each
 bulk generation used nine contiguous ranges and zero individual completions.
-Both stores had native FTS, IVF_FLAT, scope and key indexes.
+Both stores' FTS and lexical scope/key indexes covered all 8,192 rows. IVF_FLAT
+and vector scope/key indexes covered all 8,191 vectors. Each index reported zero
+unindexed rows. The last native lexical/vector versions were 566/567 in the
+baseline and 40/39 in the candidate.
+
+The provider client enforces a 100 ms interval between request starts. Saving
+2,684 requests reduced the minimum interval time by 268.4 seconds. The observed
+build time decreased by 268.0 seconds. This pair therefore supports a
+batching-related throughput improvement. It cannot isolate the latency
+contribution of direct native appends. These vector-heavy prefixes cover the
+beginning of the licensed corpus. The full 50 GB fixture also includes a much
+larger text population.
+
+## 65,536-source initial trial
+
+The incremental baseline finished in 3,156.03 seconds (20.77 rows/s) with 29,056
+provider calls. It wrote 3,847,393,280 bytes, or 9.04 per logical byte. The
+closed store occupied 1,138,888,704 bytes including 863,260,672 for native
+indexes. All eight reopened hybrid witnesses passed. Peak daemon RSS was
+368,623,616 bytes. The cgroup recorded 4,227 high events and zero OOM kills.
+
+The earlier bulk candidate stopped on a failed read-only job poll. A cold copy
+of that store had 65,536 lexical rows and 65,530 of 65,531 eligible vectors
+published. Both native tables had used direct appends in later windows. The
+candidate did not produce a final footprint or a build time.
+
+A second copy reopened at the same model identity and retried the final vector
+work. Its IPC polls repeatedly timed out over a 15-minute diagnostic window.
+Cgroup memory peaked at 580,825,088 bytes, with 84,669 high events and zero OOM
+kills. The diagnostics preceded the change to bounded IVF training and append
+checkpoints. [Partial trial and recovery probe](65536-r1-interrupted.json)

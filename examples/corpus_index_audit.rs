@@ -119,6 +119,48 @@ fn ledger(
     )
 }
 
+// Read only live native metadata. Pruning can retire an observed version before
+// its transaction is read; report only transactions we actually obtained.
+async fn appends(path: &Path) -> Result<Value> {
+    let root = path.join("search");
+    let mut observed = serde_json::Map::new();
+    if root.is_dir() {
+        let db = lancedb::connect(root.to_str().ok_or("invalid search path")?)
+            .execute()
+            .await?;
+        for name in db.table_names().execute().await? {
+            let label = if name == "memory_lexical_v1" {
+                "lexical"
+            } else if name.starts_with("memory_vector_") {
+                "vector"
+            } else {
+                continue;
+            };
+            let table = db.open_table(name).execute().await?;
+            let dataset = table.dataset().ok_or("local table missing")?.get().await?;
+            let current = dataset.version().version;
+            let mut versions = Vec::new();
+            for version in current.saturating_sub(15).max(1)..=current {
+                if let Ok(Some(tx)) = dataset.read_transaction_by_version(version).await
+                    && tx.operation.name() == "Append"
+                {
+                    versions.push(version);
+                }
+            }
+            let mut sample = json!({"version":current,"appends":versions});
+            if label == "vector" {
+                sample["rows"] = dataset.count_rows(None).await?.into();
+                if let Some(stats) = table.index_stats("vector_idx").await? {
+                    sample["ivf_rows"] = stats.num_indexed_rows.into();
+                    sample["ivf_tail"] = stats.num_unindexed_rows.into();
+                }
+            }
+            observed.insert(label.into(), sample);
+        }
+    }
+    Ok(observed.into())
+}
+
 async fn run(path: &Path, bulk: bool) -> Result<Value> {
     if !path.join("authority/kv").is_dir() {
         return Err("authority store missing".into());
@@ -184,6 +226,22 @@ async fn run(path: &Path, bulk: bool) -> Result<Value> {
                     .any(|index| index.columns == [column] && index.index_type == IndexType::BTree)
             );
         }
+        let mut coverage = serde_json::Map::new();
+        for index in indices {
+            let stats = table
+                .index_stats(&index.name)
+                .await?
+                .ok_or("index stats missing")?;
+            assert_eq!(
+                (stats.num_indexed_rows, stats.num_unindexed_rows),
+                (count, 0),
+                "incomplete native index {}",
+                index.name
+            );
+            coverage.insert(index.name, json!({"indexed_rows":stats.num_indexed_rows,"unindexed_rows":stats.num_unindexed_rows}));
+        }
+        report["coverage"] = coverage.into();
+        report["native_version"] = table.version().await?.into();
         report["generation"] = generation.into();
         report["native_index"] = kind.to_string().into();
         reports.push(report);
@@ -196,8 +254,12 @@ async fn run(path: &Path, bulk: bool) -> Result<Value> {
 async fn main() -> Result<()> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     let [data, mode] = args.as_slice() else {
-        return Err("usage: corpus_index_audit DATA bulk|incremental".into());
+        return Err("usage: corpus_index_audit DATA bulk|incremental|appends".into());
     };
+    if mode == "appends" {
+        println!("{}", appends(Path::new(data)).await?);
+        return Ok(());
+    }
     let bulk = match mode.to_str() {
         Some("bulk") => true,
         Some("incremental") => false,

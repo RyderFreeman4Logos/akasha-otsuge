@@ -125,7 +125,14 @@ def daemon(binary, config, socket, log):
     base = [binary, "--config", config, "--socket", socket]
 
     def cli(*args, timeout=30):
-        reply = subprocess.run([*base, *args], capture_output=True, timeout=timeout, check=True)
+        require(process.poll() is None, f"daemon exited with {process.returncode}")
+        reply = subprocess.run([*base, *args], capture_output=True, timeout=timeout)
+        if reply.returncode:
+            diagnostic = reply.stderr.decode(errors="replace").strip()
+            if (args[:2] in (("job", "show"), ("index", "status"))
+                    and '"code":"IPC_TIMEOUT"' in diagnostic and process.poll() is None):
+                raise TimeoutError(diagnostic)
+            raise RuntimeError(f"{args[:2]} exit {reply.returncode}: {diagnostic}")
         return json.loads(reply.stdout)["data"]
 
     with log.open("xb") as output:
@@ -157,13 +164,24 @@ def daemon(binary, config, socket, log):
 def wait_job(cli, job_id, deadline, root, observe=lambda: None):
     while time.monotonic() < deadline:
         headroom(root)
-        observe()
-        job = cli("job", "show", job_id)
+        try:
+            observe()
+            job = cli("job", "show", job_id)
+        except TimeoutError as error:
+            with (root / "poll-timeouts.ndjson").open("a") as out:
+                print(json.dumps({"job": job_id, "monotonic_s": time.monotonic(), "error": str(error)}), file=out)
+            continue
         if job["state"] == "succeeded":
             return job
         require(job["state"] in ("queued", "running"), f"{job_id}: {job['state']} {job.get('error')}")
         time.sleep(1)
     raise TimeoutError(job_id)
+
+
+def audit_native(auditor, data, mode):
+    audit = subprocess.run([auditor, data, mode], capture_output=True, timeout=600, check=False)
+    require(audit.returncode == 0, f"native audit failed: {audit.stderr.decode(errors='replace')[-2000:]}")
+    return json.loads(audit.stdout)
 
 
 def run_arm(args, label, binary, httpd, lookup, expected, text_bytes, witnesses):
@@ -199,10 +217,40 @@ def run_arm(args, label, binary, httpd, lookup, expected, text_bytes, witnesses)
             start = time.monotonic()
             cli("index", "sync", "--idempotency-key", "prefix-build")
             samples = []
+            first_versions = {}
+            later_versions = {}
+            check_at = start
+            ivf_coverage = []
             def sample():
+                nonlocal first_versions, later_versions, check_at
                 written, peak = read_proc(process.pid)
-                samples.append((time.monotonic() - start, written - before_io, peak))
-            wait_job(cli, "prefix-build", start + args.timeout, root, sample)
+                now = time.monotonic()
+                samples.append((now - start, written - before_io, peak))
+                if now < check_at:
+                    return
+                check_at = now + (15 if later_versions else 5)
+                if not first_versions:
+                    progress = cli("index", "status")
+                    if not progress["lexical_watermark"] or not progress["vector"]["watermark"]:
+                        return
+                live = audit_native(args.auditor, data, "appends")
+                vector = live["vector"]
+                coverage = [vector["rows"], vector.get("ivf_rows", 0), vector.get("ivf_tail", vector["rows"])]
+                if not ivf_coverage or ivf_coverage[-1][1:] != coverage:
+                    ivf_coverage.append([now - start, *coverage])
+                if not first_versions:
+                    first_versions = {table: info["version"] for table, info in live.items()}
+                elif not later_versions and all(live[table]["version"] > version for table, version in first_versions.items()):
+                    newer = {table: [v for v in live[table]["appends"] if v > version]
+                             for table, version in first_versions.items()}
+                    if label == "baseline" or all(newer.values()):
+                        later_versions = {table: {"observed_version": info["version"], "appends": newer[table]}
+                                          for table, info in live.items()}
+            try:
+                wait_job(cli, "prefix-build", start + args.timeout, root, sample)
+            finally:
+                publish(root / "samples.json", samples)
+                publish(root / "ivf-coverage.json", ivf_coverage)
             seconds = time.monotonic() - start
             io, peak = read_proc(process.pid)
             status = cli("index", "status")
@@ -218,8 +266,21 @@ def run_arm(args, label, binary, httpd, lookup, expected, text_bytes, witnesses)
                            "embedding_requests": lookup.requests - before_calls, "peak_memory_events": events(),
                            "observed_pair_stream_sha256": lookup.stream.hexdigest(),
                            "pair_multiset_sha256": hashlib.sha256(b"".join(sorted(lookup.pairs.elements()))).hexdigest()}
+            require(set(first_versions) == {"lexical", "vector"} and set(later_versions) == set(first_versions),
+                    "missing live native transaction samples")
+            metrics["native_versions_after_first_published_prefix"] = first_versions
+            metrics["later_native_transactions"] = later_versions
+            metrics["ivf_coverage_samples_sha256"] = sha(root / "ivf-coverage.json")
+            trained = [sample for sample in ivf_coverage if sample[2] > 0]
+            if trained:
+                metrics["first_observed_ivf"] = dict(zip(("seconds", "physical_rows", "indexed_rows", "tail_rows"), trained[0]))
+            # 65k crosses several 32 MiB checkpoints. Observe growing native IVF coverage while the build is live.
+            if label == "candidate" and expected.total() * 1536 * 4 > 2 * 32 * MIB:
+                require(len({row[2] for row in trained if row[1] < expected.total()}) >= 2,
+                        "no subsequent coarse IVF checkpoint observed before the final target")
+            timeouts = root / "poll-timeouts.ndjson"
+            metrics["build_poll_timeouts"] = len(timeouts.read_text().splitlines()) if timeouts.exists() else 0
             publish(root / "build.json", metrics)
-            publish(root / "samples.json", samples)
         metrics["closed_allocated_bytes"] = allocation(data)
         metrics["closed_index_bytes"] = allocation(data / "search")
         with daemon(binary, config, socket, root / "reopen.log") as (cli, _, _):
@@ -240,10 +301,7 @@ def run_arm(args, label, binary, httpd, lookup, expected, text_bytes, witnesses)
                                 for row in rows), f"failed reopened scope/revision witness: {part}")
                 witnessed.append({"partition": part, "id": identity, "revision": revision})
         metrics["reopened_scope_witnesses"] = witnessed
-        audit = subprocess.run([args.auditor, data, "bulk" if label == "candidate" else "incremental"],
-                               capture_output=True, timeout=600, check=False)
-        require(audit.returncode == 0, f"closed audit failed: {audit.stderr.decode(errors='replace')[-2000:]}")
-        metrics["closed_ledger_and_native_indexes"] = json.loads(audit.stdout)
+        metrics["closed_ledger_and_native_indexes"] = audit_native(args.auditor, data, "bulk" if label == "candidate" else "incremental")
         publish(root / "result.json", metrics)
         return metrics
 
@@ -296,6 +354,8 @@ def main():
                 if label not in results:
                     results[label] = run_arm(args, label, getattr(args, label), httpd, lookup, pairs, text_bytes, witnesses)
             publish(args.output / "paired.json", results)
+            require(results["candidate"]["write_bytes_per_logical_byte"] < results["baseline"]["write_bytes_per_logical_byte"],
+                    "candidate write bytes per logical byte did not decrease; see paired.json")
         finally:
             httpd.shutdown()
             thread.join()

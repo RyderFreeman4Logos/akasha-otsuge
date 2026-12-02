@@ -39,18 +39,48 @@
         "mode": "incremental",
         "tables": [
           {
+            "coverage": {
+              "body_idx": {
+                "indexed_rows": 8192,
+                "unindexed_rows": 0
+              },
+              "key_idx": {
+                "indexed_rows": 8192,
+                "unindexed_rows": 0
+              },
+              "scope_idx": {
+                "indexed_rows": 8192,
+                "unindexed_rows": 0
+              }
+            },
             "generation": "lexical-icu-v1",
             "indexed": 8192,
             "memories": 8192,
             "native_index": "FTS",
+            "native_version": 566,
             "range_records": 0,
             "sequences": 16390
           },
           {
+            "coverage": {
+              "key_idx": {
+                "indexed_rows": 8191,
+                "unindexed_rows": 0
+              },
+              "scope_idx": {
+                "indexed_rows": 8191,
+                "unindexed_rows": 0
+              },
+              "vector_idx": {
+                "indexed_rows": 8191,
+                "unindexed_rows": 0
+              }
+            },
             "generation": "663f0dc96ea26b7ab96889f3b3ba00d71368152ed9f5c668a5c4676bef119ed0",
             "indexed": 8191,
             "memories": 8192,
             "native_index": "IVF_FLAT",
+            "native_version": 567,
             "range_records": 0,
             "sequences": 16390
           }
@@ -129,18 +159,48 @@
         "mode": "bulk",
         "tables": [
           {
+            "coverage": {
+              "body_idx": {
+                "indexed_rows": 8192,
+                "unindexed_rows": 0
+              },
+              "key_idx": {
+                "indexed_rows": 8192,
+                "unindexed_rows": 0
+              },
+              "scope_idx": {
+                "indexed_rows": 8192,
+                "unindexed_rows": 0
+              }
+            },
             "generation": "lexical-icu-v1",
             "indexed": 8192,
             "memories": 8192,
             "native_index": "FTS",
+            "native_version": 40,
             "range_records": 9,
             "sequences": 16390
           },
           {
+            "coverage": {
+              "key_idx": {
+                "indexed_rows": 8191,
+                "unindexed_rows": 0
+              },
+              "scope_idx": {
+                "indexed_rows": 8191,
+                "unindexed_rows": 0
+              },
+              "vector_idx": {
+                "indexed_rows": 8191,
+                "unindexed_rows": 0
+              }
+            },
             "generation": "663f0dc96ea26b7ab96889f3b3ba00d71368152ed9f5c668a5c4676bef119ed0",
             "indexed": 8191,
             "memories": 8192,
             "native_index": "IVF_FLAT",
+            "native_version": 39,
             "range_records": 9,
             "sequences": 16390
           }
@@ -212,7 +272,7 @@
     }
   },
   "paired_receipt_sha256": "5fcefabbd1a121611113367a73293a659368bd0f6b954fe931b529a84f9e9647",
-  "post_trial_auditor_sha256": "0e30ad81ddc203173a32db1a4028111bc3eb48497ae5e01f124bc1d6d23d7870",
+  "post_trial_auditor_sha256": "d020552089774e9b8fc27a27bb6949e7f33c67eb7cb0c417edd341d0323d8ebf",
   "seed": {
     "acknowledgements_sha256": "ba433b27da6e052b45ef66dcae80a97922ed46607b9d5f5a836bf5f0de822007",
     "allocated_bytes": 33415168,

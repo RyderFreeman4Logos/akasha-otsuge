@@ -1,0 +1,173 @@
+{
+  "admission": {
+    "binaries": {
+      "baseline": "2c9449408cad58b8c5deed5e0f134f186ec2caa772b0313a1f93a607dc4b2dfe",
+      "candidate": "c17dd4fc812185bae3e9eacf17a778737f7c4dcfba357ce85955f7e450621653",
+      "seeder": "2f721520786b2b6a29b9c7989ef63bae8f4f4340224d2a2eff2e09ef869dd952"
+    },
+    "rows": 65536,
+    "scripts": {
+      "bulk_prefix.py": "f5dbc9c638054ac8aac6dc48b31506e7f90d0d87c6e37387e3ae92623b95a0e3",
+      "precomputed.py": "494e3afe8ea66f8084751c6231ba80aa4128f31ba899cc2aecc46519d0987cc2",
+      "prepare_corpus.py": "0218ccfe3db90314683fccf7d914290d5c2a890ba330d8933f4aed5d0d3f8e56"
+    },
+    "started_unix_s": 1796191822.0192652
+  },
+  "baseline": {
+    "before_allocated_bytes": 221245440,
+    "build_seconds": 3156.0305082891136,
+    "closed_allocated_bytes": 1138888704,
+    "closed_index_bytes": 863260672,
+    "daemon_max_rss_bytes": 368623616,
+    "embedding_requests": 29056,
+    "live_after_allocated_bytes": 1138888704,
+    "logical_text_and_float32_bytes": 425385245,
+    "pair_multiset_sha256": "65909f9158f9f9e0f2a26b1e3085a67c42bfaa1b385bce122b4346ef4b4ef3ea",
+    "peak_memory_events": {
+      "high": "4227",
+      "low": "0",
+      "max": "0",
+      "oom": "0",
+      "oom_group_kill": "0",
+      "oom_kill": "0"
+    },
+    "process_write_bytes": 3847393280,
+    "reopened_scope_witnesses": [
+      {
+        "id": "corpus/c630b209953b543d18c7e949b9a1393bb679f1f6bda2effe33a70cb02fa9e68b/0",
+        "partition": "p0",
+        "revision": 25
+      },
+      {
+        "id": "corpus/38a7a78f7607aef0d9b1bda44236beac00552b52e9aaa7d970ace96246dcfaf5/0",
+        "partition": "p1",
+        "revision": 15
+      },
+      {
+        "id": "corpus/bdb21f0bcd4f419d56bc4da11e4c713f6000c17230176e8399d39fdc0056aeb5/0",
+        "partition": "p2",
+        "revision": 23
+      },
+      {
+        "id": "corpus/5371417ee325fda6ba0845a58c5bee0d88800b17b30b4da0bba59fa6a93f40de/0",
+        "partition": "p3",
+        "revision": 3
+      },
+      {
+        "id": "corpus/7297cef3a6cadf4583edafed3df69276e0aba0a15b566abea186b00885d03486/0",
+        "partition": "p4",
+        "revision": 17
+      },
+      {
+        "id": "corpus/5e9fd0ca6892032814273ef9cc8a4165a240e2fd8f85a80b77f4ba99a0272b94/0",
+        "partition": "p5",
+        "revision": 21
+      },
+      {
+        "id": "corpus/8ce36a62b5684232b6bb9605c61cafa0c054d54ed49e8ed86085e3008ba73896/0",
+        "partition": "p6",
+        "revision": 7
+      },
+      {
+        "id": "corpus/c9238fbb456d1feb1bf986ed57d07c91b1b852d2cbf3870901ef9c5f5b0cd6fe/0",
+        "partition": "p7",
+        "revision": 5
+      }
+    ],
+    "rows": 65536,
+    "rows_per_s": 20.76532524887635,
+    "vectors": 65531,
+    "write_bytes_per_logical_byte": 9.044491611362778
+  },
+  "baseline_commit": "c46cb56d15d989b0636af3dea4c0aca0ce753b7d",
+  "candidate": {
+    "cold_reopened_checkpoint": {
+      "active_vector": null,
+      "lexical_rows": 65536,
+      "lexical_watermark": 131078,
+      "vector_rows": 65530,
+      "vector_watermark": 131072
+    },
+    "disposition": "incomplete: first read-only poll failure stopped original controller",
+    "later_native_append": {
+      "floor": {
+        "unix_s": 1796195520.3253317,
+        "versions": {
+          "lexical": 92,
+          "vector": 85
+        }
+      },
+      "observed_unix_s": 1796195653.883407,
+      "transactions": {
+        "lexical": {
+          "native_operation": "Append",
+          "path": "131-f8f03c5e-ca2c-405b-9cfa-e73106c94b4b.txn",
+          "read_version": 131,
+          "sha256": "fc16303f5a4ddc0d23083a29eda73830cf9652cd041d67d130a7659653f113aa",
+          "table": "memory_lexical_v1.lance"
+        },
+        "vector": {
+          "native_operation": "Append",
+          "path": "128-0b75dd89-c4e1-4399-9f1a-4a0cabbcf2ce.txn",
+          "read_version": 128,
+          "sha256": "7611618382b26f261aa13b5a6c482ea06523bbdb6d5dd3d3156c9aa96e296d32",
+          "table": "memory_vector_90f5ebd27407f080d8a516f2a95eb10126a27949797862cd6740575490a07fc0.lance"
+        }
+      }
+    },
+    "recovery_probe": {
+      "elapsed_s": 924.6100857965648,
+      "initial_memory_events": {
+        "high": "0",
+        "low": "0",
+        "max": "0",
+        "oom": "0",
+        "oom_group_kill": "0",
+        "oom_kill": "0"
+      },
+      "job_poll_ipc_timeouts": 75,
+      "last_memory_events": {
+        "high": "84669",
+        "low": "0",
+        "max": "0",
+        "oom": "0",
+        "oom_group_kill": "0",
+        "oom_kill": "0"
+      },
+      "peak_cgroup_bytes": 580825088,
+      "same_model_generation": "90f5ebd27407f080d8a516f2a95eb10126a27949797862cd6740575490a07fc0",
+      "samples": 3687,
+      "samples_sha256": "188f0ab28e72472019575a60acc4cf0fe250005610d0908bd4d9f711096e63fd",
+      "termination": "15-minute recovery observation ended, ordinary stop and SIGTERM timed out; disposable clone daemon stopped with SIGKILL"
+    }
+  },
+  "inputs": {
+    "dimensions": 1536,
+    "model": "retained-dbpedia-1536",
+    "repository": "Qdrant/dbpedia-entities-openai3-text-embedding-3-large-1536-1M",
+    "revision": "4a9731217921bc476a0f03544f11f22ae4903fa5",
+    "rows": 65536,
+    "sources": [
+      {
+        "layout": "dbpedia",
+        "path": "vectors-00000.parquet",
+        "sha256": "27519d7104c8ac6d0f51ac18e8ac23b29d67cbab8465bc3302b458ca3dcbbb78",
+        "size": 367354366
+      },
+      {
+        "layout": "dbpedia",
+        "path": "vectors-00001.parquet",
+        "sha256": "26c2339d6318674a8e12cb95efc09bc7447fe87513f52dcd40155af74f6389a3",
+        "size": 367384973
+      }
+    ]
+  },
+  "rows": 65536,
+  "seed": {
+    "acknowledgements_sha256": "7ce279efa6c5fbd2aa124286aafe47abe3be05a69238770f707461b9a867e9c5",
+    "allocated_bytes": 221237248,
+    "indexed_text_bytes": 22762781,
+    "rows": 65536,
+    "vectors": 65531
+  }
+}
