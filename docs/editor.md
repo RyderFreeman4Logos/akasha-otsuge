@@ -69,8 +69,11 @@ The command waits for search and checks that each selected revision is still app
 For an investigation that needs model or code analysis, supply the Editor with the verified invocation ID, the feedback, a named executor, target IDs with their expected revisions, and a future expiry in milliseconds. Save these fields as `feedback.json`.
 
 ```sh
-akasha-otsuge editor run feedback.json --idempotency-key investigate-42
-akasha-otsuge job show investigate-42
+job_id=$(
+  akasha-otsuge editor run feedback.json --idempotency-key investigate-42 |
+    python3 -c 'import json, sys; print(json.load(sys.stdin)["data"]["id"])'
+)
+akasha-otsuge job show "$job_id"
 ```
 
 Use `job cancel JOB_ID` to cancel an investigation. When the Editor applies a patch, `patch show JOB_ID` returns its audit record.

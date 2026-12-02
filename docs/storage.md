@@ -28,7 +28,7 @@ point-read P95 through the daemon rose from 0.45–0.48 ms to 0.82–0.85 ms.
 A single-client history query over 100 memories took 9.99 ms and 10.79 ms
 at P95 respectively after the first traversal. A separate fresh-capture
 workload occupied 7.6% less space at 8 KiB. Each package read back the
-other package's original bytes. [Package measurements](benchmarks/results/mvp024-storage-pressure/completion-write-threshold.json)
+other package's original bytes. [Package measurements][source-storage-pressure]
 
 ## Records and transactions
 
@@ -160,3 +160,4 @@ power-loss, encrypted-at-rest, daemon/worker, four-host or release acceptance.
 
 <!-- Source links for the Linux archive -->
 [source-storage-decision]: <benchmarks/storage-decision.md>
+[source-storage-pressure]: <benchmarks/results/mvp024-storage-pressure/completion-write-threshold.json>
