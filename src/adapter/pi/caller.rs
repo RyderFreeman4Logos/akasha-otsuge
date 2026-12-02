@@ -188,7 +188,7 @@ impl CallerAdapter for PiCaller {
                     workspace: r.workspace.clone(),
                     config_generation: self.generation,
                 },
-                if operation == CallerOperation::CurrentTurn {
+                if operation != CallerOperation::Consult {
                     vec![r.transcript.clone(), r.agent_dir.clone()]
                 } else {
                     vec![]

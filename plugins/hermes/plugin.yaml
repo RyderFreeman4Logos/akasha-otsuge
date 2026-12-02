@@ -10,6 +10,7 @@ provides_hooks:
 provides_tools:
   - akasha_consult
   - akasha_current_turn
+  - akasha_decision
   - context_describe
   - context_list
   - context_read

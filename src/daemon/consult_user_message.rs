@@ -1,6 +1,29 @@
 use super::*;
 
 impl Service {
+    pub(in crate::daemon) async fn run_caller_decision(
+        self: &Arc<Self>,
+        invocation: &str,
+        action: crate::adapter::CallerDecision,
+    ) -> Result<Value> {
+        let key = format!(
+            "caller-decision/{}",
+            crate::storage::hash(invocation.as_bytes())
+        );
+        match action {
+            crate::adapter::CallerDecision::Grill { project } => {
+                self.start_bound_grill(invocation, project, None, key).await
+            }
+            crate::adapter::CallerDecision::Correct {
+                memory_id,
+                revision,
+                claim,
+            } => {
+                self.correct_decision(invocation.to_owned(), memory_id, revision, claim, key)
+                    .await
+            }
+        }
+    }
     pub(in crate::daemon) async fn current_turn_by_id(
         &self,
         id: &str,

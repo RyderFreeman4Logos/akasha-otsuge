@@ -204,7 +204,7 @@ impl CallerAdapter for HermesCaller {
                     workspace: r.workspace.clone(),
                     config_generation: self.generation,
                 },
-                if operation == CallerOperation::CurrentTurn {
+                if operation != CallerOperation::Consult {
                     vec![r.profile_home.clone()]
                 } else {
                     vec![]

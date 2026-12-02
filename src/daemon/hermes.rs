@@ -74,12 +74,22 @@ impl Service {
             let scope = jobs::owner_scope();
             Domain::new(&service.storage).permission(&jobs::context()?, Some(&scope))?;
             let generation = service.config.pin().generation();
+            let action = match &event {
+                NativeEvent::Decision { action, .. } => Some(action.clone()),
+                _ => None,
+            };
             let current = matches!(&event, NativeEvent::CurrentTurn { .. });
+            let operation = match &action {
+                Some(action) => action.operation()?,
+                None if current => crate::adapter::CallerOperation::CurrentTurn,
+                None => crate::adapter::CallerOperation::Consult,
+            };
             let (binary, home, session, call, args) = match event {
                 NativeEvent::Bind { binary, home, call }
-                | NativeEvent::CurrentTurn { binary, home, call } => {
-                    (binary, home, call.session_id.clone(), Some(call), None)
-                }
+                | NativeEvent::CurrentTurn { binary, home, call }
+                | NativeEvent::Decision {
+                    binary, home, call, ..
+                } => (binary, home, call.session_id.clone(), Some(call), None),
                 NativeEvent::Consult {
                     binary,
                     home,
@@ -176,14 +186,7 @@ impl Service {
                 let bound =
                     HermesCaller::new(service.storage.clone(), registration, call, generation)
                         .with_export(bytes)
-                        .bind_for(
-                            &id,
-                            if current {
-                                crate::adapter::CallerOperation::CurrentTurn
-                            } else {
-                                crate::adapter::CallerOperation::Consult
-                            },
-                        )
+                        .bind_for(&id, operation)
                         .await?;
                 if let Some(args) = args {
                     drop(guard);
@@ -191,6 +194,10 @@ impl Service {
                     return service
                         .show_consult(job["id"].as_str().ok_or(Error("JOB_CORRUPT"))?, false)
                         .await;
+                }
+                if let Some(action) = action {
+                    drop(guard);
+                    return service.run_caller_decision(bound.id(), action).await;
                 }
                 if current {
                     return Ok(service.current_turn_by_id(bound.id()).await?.1);

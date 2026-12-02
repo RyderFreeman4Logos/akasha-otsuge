@@ -86,12 +86,35 @@ pub(crate) fn read_current_turn(store: &Storage, invocation: &Invocation) -> Sto
                     json!({"invocation_id":invocation.id(),"text":text,"sources":event.normalized}),
                 );
             }
-            let tool_name = if invocation.id().starts_with("current-turn/") {
+            let tool_name = if invocation.id().starts_with("current-turn/decision/") {
+                "akasha_decision"
+            } else if invocation.id().starts_with("current-turn/") {
                 "akasha_current_turn"
             } else {
                 "akasha_consult"
             };
             let tip = (depth == 0).then_some((call, tool_name));
+            if depth == 0 && host == Host::ClaudeCode && tool_name == "akasha_decision" {
+                let entry = raw["message"]["content"]
+                    .as_array()
+                    .and_then(|blocks| {
+                        blocks.iter().find(|block| {
+                            block["id"].as_str() == Some(call)
+                                && block["type"] == "tool_use"
+                                && block["name"] == "mcp__akasha-otsuge__decision"
+                        })
+                    })
+                    .ok_or_else(unavailable)?;
+                let action: super::CallerDecision =
+                    serde_json::from_value(entry["input"].clone()).map_err(|_| unavailable())?;
+                let prefix = action
+                    .operation()
+                    .map_err(|_| unavailable())?
+                    .invocation_id(String::new());
+                if !invocation.id().starts_with(&prefix) {
+                    return Err(unavailable());
+                }
+            }
             if !continuation(host, &raw, meta.visibility, turn, tip) {
                 return Err(unavailable());
             }
@@ -220,6 +243,8 @@ fn continuation(
                             Host::ClaudeCode => {
                                 name == if expected == "akasha_consult" {
                                     "mcp__akasha-otsuge__consult"
+                                } else if expected == "akasha_decision" {
+                                    "mcp__akasha-otsuge__decision"
                                 } else {
                                     "mcp__akasha-otsuge__current_turn"
                                 }

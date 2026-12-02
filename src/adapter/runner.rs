@@ -240,16 +240,39 @@ impl ToolPolicy {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub enum CallerDecision {
+    #[serde(rename = "grillme")]
+    Grill { project: Option<String> },
+    Correct {
+        memory_id: String,
+        revision: u64,
+        claim: String,
+    },
+}
+impl CallerDecision {
+    pub(crate) fn operation(&self) -> Result<CallerOperation> {
+        use sha2::Digest;
+        let data = serde_json::to_vec(self).map_err(|_| ErrorCode::ProtocolInvalid)?;
+        Ok(CallerOperation::Decision(sha2::Sha256::digest(data).into()))
+    }
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CallerOperation {
     Consult,
     CurrentTurn,
+    Decision([u8; 32]),
 }
 
 impl CallerOperation {
     pub(super) fn invocation_id(self, id: String) -> String {
         match self {
             Self::Consult => id,
+            Self::Decision(digest) => {
+                let digest: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+                format!("current-turn/decision/{digest}/{id}")
+            }
             Self::CurrentTurn => format!("current-turn/{id}"),
         }
     }
@@ -261,6 +284,7 @@ impl CallerOperation {
     ) -> Result<()> {
         let expected = match self {
             Self::Consult => "akasha_consult",
+            Self::Decision(_) => "akasha_decision",
             Self::CurrentTurn => "akasha_current_turn",
         };
         if name != expected {
@@ -272,6 +296,14 @@ impl CallerOperation {
                 .map_err(|_| ErrorCode::InvalidArgument.into()),
             Self::CurrentTurn if args.as_object().is_some_and(|obj| obj.is_empty()) => Ok(()),
             Self::CurrentTurn => Err(ErrorCode::InvalidArgument.into()),
+            Self::Decision(_) => {
+                let verified: CallerDecision =
+                    serde_json::from_value(args.clone()).map_err(|_| ErrorCode::InvalidArgument)?;
+                if verified.operation()? != self {
+                    return Err(ErrorCode::BindingConflict.into());
+                }
+                Ok(())
+            }
         }
     }
 }
@@ -286,7 +318,7 @@ pub trait CallerAdapter: Send + Sync {
     ) -> BoxFuture<'a, Result<Invocation>> {
         match operation {
             CallerOperation::Consult => self.bind(runtime_call),
-            CallerOperation::CurrentTurn => {
+            CallerOperation::CurrentTurn | CallerOperation::Decision(_) => {
                 Box::pin(async { Err(ErrorCode::AdapterUnsupported.into()) })
             }
         }
@@ -606,5 +638,44 @@ impl RunSpec {
     }
     pub fn check(&self) -> Result<()> {
         self.lease.check_deadline(&self.deadline)
+    }
+}
+
+#[cfg(test)]
+mod decision_tests {
+    use super::*;
+    use serde_json::json;
+    #[test]
+    fn a_native_action_binds_its_exact_target_revision_claim_and_scope() {
+        let args = json!({"action":"correct","memory_id":"choice","revision":4,"claim":"Use TSV"});
+        let action: CallerDecision = serde_json::from_value(args.clone()).unwrap();
+        let operation = action.operation().unwrap();
+        let name = json!("akasha_decision");
+        operation.validate_call(&name, &args).unwrap();
+        for (key, value) in [
+            ("revision", json!(5)),
+            ("claim", json!("Use CSV")),
+            ("memory_id", json!("other")),
+        ] {
+            let mut changed = args.clone();
+            changed[key] = value;
+            assert_eq!(
+                operation.validate_call(&name, &changed).unwrap_err().code,
+                ErrorCode::BindingConflict
+            );
+        }
+        let mut changed = args.clone();
+        changed["scope"] = json!("foreign");
+        assert_eq!(
+            operation.validate_call(&name, &changed).unwrap_err().code,
+            ErrorCode::InvalidArgument
+        );
+        assert_eq!(
+            operation
+                .validate_call(&json!("akasha_consult"), &args)
+                .unwrap_err()
+                .code,
+            ErrorCode::CallerAmbiguous
+        );
     }
 }

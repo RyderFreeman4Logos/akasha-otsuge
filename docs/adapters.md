@@ -56,6 +56,32 @@ the revision, byte range, and hash of the captured original. The call performs
 a local read and starts no Consult job. A historical Consult job can still
 read its original with `consult user-message JOB_ID`.
 
+## Start a Grill or correct a working decision
+
+In Pi or Hermes, call `akasha_decision`. In Claude Code, call
+`mcp__akasha-otsuge__decision`. Both actions use the original user message
+from the native call in which the action runs. The `grillme` action starts
+an unattended Grill. The `correct` action requires the existing decision
+and its expected revision.
+
+```json
+{"action":"grillme","project":"reports"}
+```
+
+```json
+{"action":"correct","memory_id":"report-format","revision":7,"claim":"Use TSV for operations."}
+```
+
+The tool returns the Grill job or the correction receipt. Read the candidates
+with `akasha-otsuge grill answers JOB_ID`. In a later task, use
+`akasha-otsuge decision recall QUERY --project PROJECT --idempotency-key ID`
+to retrieve current decisions.
+
+In Codex, run `akasha-otsuge current-turn`, then pass its invocation ID to
+`akasha-otsuge grill start` or `akasha-otsuge decision correct` in the
+regular shell. These commands use the host’s normal permission flow. See the
+[Grill](grill.md) and [Editor](editor.md) guides for arguments and examples.
+
 ## Consult results and continuation
 
 A trusted Consult submission creates a durable job handle. Pi, Hermes and Claude
