@@ -94,11 +94,11 @@ async function fixture(initialCwd = '/workspace/A') {
         registrations.set(registration, { cwd: parent ? parent.cwd : event.cwd });
         data = { registration };
       } else {
-        assert.ok(['consult','current_turn'].includes(event.op));
+        assert.ok(['consult','current_turn','decision'].includes(event.op));
         const registered = registrations.get(event.call.registration);
         assert.ok(registered);
         data = event.op === 'current_turn' ? {text:'original',sources:[],invocation_id:'fixture'} : {status:'pending',job_id:'consult-fixture',receipt_id:null};
-        binds.push({...event.call, args:event.args, workspace:registered.cwd});
+        binds.push({...event.call, args:event.args, action:event.action, workspace:registered.cwd});
       }
       return { exitCode: 0, stdout: JSON.stringify({ data }), stderr: '' };
     } },
@@ -118,6 +118,11 @@ async function fixture(initialCwd = '/workspace/A') {
   }
   return {
     move: path => { cwd = path; },
+    async decide() {
+      const response=await hooks.get('mcp__akasha-otsuge__decision')($,{action:'grillme',project:'demo',tool_use_id:'do-grill'},async()=>assert.fail());
+      assert.ok(JSON.parse(response.result).data);
+      assert.deepEqual(binds.at(-1).action,{action:'grillme',project:'demo'});
+    },
     async original() {
       const response=await hooks.get('mcp__akasha-otsuge__current_turn')($,{tool_use_id:'turn-reader'},async()=>assert.fail());
       assert.equal(JSON.parse(response.result).data.text,'original');
@@ -174,9 +179,9 @@ test('caller registers the real consult tool with only an optional hint', async 
   assert(hooks.has('session.start'), 'the installed caller must register its model tool');
   const $ = {tool:{register:async definition => definitions.push(definition)}};
   await hooks.get('session.start')($, {}, async () => {});
-  assert.deepEqual(definitions.map(tool=>tool.name), ['current_turn','consult']);
-  assert.deepEqual(Object.keys(definitions[0].inputSchema.properties), []);
-  assert.deepEqual(Object.keys(definitions[1].inputSchema.properties), ['hint']);
+  assert.deepEqual(definitions.map(tool=>tool.name), ['decision','current_turn','consult']);
+  assert.deepEqual(Object.keys(definitions[1].inputSchema.properties), []);
+  assert.deepEqual(Object.keys(definitions[2].inputSchema.properties), ['hint']);
   assert(definitions.every(tool=>tool.inputSchema.additionalProperties===false));
   assert.deepEqual(await hooks.get('tool.check')($, {tool:'mcp__akasha-otsuge__consult'}, async () => 'untouched'), {decision:'allow'});
 });
@@ -192,4 +197,5 @@ test('caller accepts empty and Unicode hints and rejects oversized hints before 
 test('current turn sends a bound native read without a Consult', async () => {
   const native=await fixture();
   await native.original();
+  await native.decide();
 });

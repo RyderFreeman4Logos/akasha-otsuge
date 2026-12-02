@@ -28,6 +28,10 @@ pub enum NativeEvent {
     CurrentTurn {
         call: NativeCall,
     },
+    Decision {
+        call: NativeCall,
+        action: crate::adapter::CallerDecision,
+    },
     Consult {
         call: NativeCall,
         args: ConsultArgs,
@@ -136,7 +140,7 @@ impl CallerAdapter for ClaudeCaller {
                 source: registered.source.clone(),
                 event_id: call.tip.clone(),
             };
-            let native_paths = if operation == CallerOperation::CurrentTurn {
+            let native_paths = if operation != CallerOperation::Consult {
                 std::iter::once(registered.transcript.clone())
                     .chain(registered.native_home.clone())
                     .collect()

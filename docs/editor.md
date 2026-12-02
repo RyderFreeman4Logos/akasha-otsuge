@@ -38,109 +38,42 @@ a new patch against the current head, preserving all earlier revisions.
 
 ## Apply a correction from the current conversation
 
-After a user corrects a working choice, call `akasha_current_turn({})`
-in Pi or Hermes, `mcp__akasha-otsuge__current_turn({})` in Claude Code, or
-`akasha-otsuge current-turn` through the installed Codex hook. Save the result
-as `turn.json` in a private working directory. Its `invocation_id` identifies
-this captured call, including when an earlier message had identical text.
+Capture the user's correction in its own native turn. Call `akasha_current_turn({})` in Pi or Hermes, `mcp__akasha-otsuge__current_turn({})` in Claude Code, or `akasha-otsuge current-turn` via the Codex hook. Use the returned `invocation_id`. An earlier capture continues to identify its original turn.
 
-Use the earlier `grill choose` result or `memory export` as `choice.json`.
-If needed, [search by topic in the project scope](retrieval.md#commands) and
-export the applicable decision. Check the original text and source spans from
-the current turn before applying the correction.
+Get the target's `memory_id` and `revision` from the Grill choice or from a fresh `decision recall`. Supply the complete revised claim. For example, preserve the existing application-client format when the user changes the operations spreadsheet:
 
-```bash
-set -euo pipefail
-memory=$(jq -er '.data.memory_id // .data.revision.key.id' choice.json)
-akasha-otsuge memory export "$memory" > before.json
-jq -e '.data | select((.text | length) > 0 and (.sources | length) > 0) | .sources' turn.json > sources.json
+```sh
+akasha-otsuge decision correct TURN_ID MEMORY_ID --revision 42 \
+  --claim 'Use TSV for the operations spreadsheet and JSON for application clients.' \
+  --idempotency-key correct-format-42
 ```
 
-This template changes the claim when its existing conditions still apply.
-Update stale conditions according to the user's correction and keep unverified
-engineering qualifications in `assumptions`. Check the rationale against the
-corrected decision.
-
-```bash
-set -euo pipefail
-turn=$(jq -er '.data.invocation_id | split("/") | last' turn.json)
-claim='Use TSV with a key/value header for the operations spreadsheet and JSON for application clients.'
-jq --arg claim "$claim" --slurpfile source sources.json '
-  .data | {scope: .record.draft.scope,
-    changes: [{memory_id: .revision.key.id, expected_revision: .revision.commit_seq,
-      draft: (.record.draft | .claim = $claim | .source_spans += $source[0])}],
-    reason: $claim, evidence: $source[0], expires_at_ms: ((now + 3600) * 1000 | floor)}' \
-  before.json > patch.json
-key="correct-${turn}"
-akasha-otsuge memory patch patch.json --idempotency-key "$key" | jq -e '.data.commit_seq'
-akasha-otsuge patch show "$key" > patch-audit.json
-```
-
-Keep the saved patch and key for retries. If the target revision changed,
-export it again and review the new head before preparing a new patch.
+The daemon appends the original correction as evidence, checks the expected revision and current grant, and enqueues index sync. The command waits for sync and reports the resulting revision, authority, and sync state. The review policy applies to the edit. This command edits the claim and retains the existing conditions, assumptions and validity period. Use a full patch if the user changes those fields. A stale revision returns `REVISION_CONFLICT`. If index sync could not start, the command reports the committed revision, `sync_state: not_queued` and the scheduling error. Repeat the same input and key when capacity returns. A follow-up read error includes the last known sync state. Repeating the correction can replace one failed or stale sync job. If both attempts fail, the receipt reports `sync_recovery: new_index_sync`. Run `akasha-otsuge index sync --idempotency-key NEW_KEY` with a fresh key and follow that job to completion.
 
 ### Use the corrected decision in later work
 
-Save the decision scope in the project’s private working directory. Submit an index sync for this correction.
-
-```bash
-set -euo pipefail
-job=$(jq -er '.data.job_id' call.json)
-sync="sync-${job#consult/}"
-jq -e '.data.record.draft.scope' before.json > scope.json
-akasha-otsuge index sync --idempotency-key "$sync" | jq -er '.data.id'
-akasha-otsuge job show "$sync" | jq -c '.data | {state,error}'
+```sh
+akasha-otsuge decision recall 'spreadsheet export format' --project cache-reports --idempotency-key lookup-43
 ```
 
-After sync succeeds, a later agent can search by topic with the project’s `scope.json`.
-A native Consult uses the scope of its own host binding.
-Use a fresh key for a new lookup. If the job is queued or running, repeat the `job show` command.
+If the project already has a search scope file, pass it directly. The lookup uses the file's project, branch and session under the current grant.
 
-In Codex with separate approvals for `search` and `job show`, a compound Bash block can return `DAEMON_UNAVAILABLE`.
-Use two standalone shell calls with your scope file and a fresh key.
-For example, first run `akasha-otsuge search 'spreadsheet' --scope /absolute/scope.json --idempotency-key lookup-42`.
-Then run `akasha-otsuge job show lookup-42 --check-selected` as its own call. Read the records in `result.output` when the job succeeds.
-
-```bash
-set -euo pipefail
-akasha-otsuge search 'spreadsheet' --scope "$PWD/scope.json" \
-  --idempotency-key "lookup-$(date +%s%N)" > lookup.json
-akasha-otsuge job show "$(jq -er '.data.id' lookup.json)" --check-selected | jq -c '
-  .data | if .state == "succeeded" then (.result.output | fromjson |
-    {status,coverage,memories:[(.rules[],.items[]) | .memory | {id:.revision.key.id,
-      authority:.record.authority, draft:(.record.draft | {claim,conditions,assumptions})}]})
-  else {state,error} end'
+```sh
+akasha-otsuge decision recall 'topic from the task' --scope scope.json --idempotency-key lookup-44
 ```
 
-On `STALE_RECALL`, sync the index and search again with fresh keys. The check covers the original selections. To discover additions since that search, including after a `no_hit`, run a fresh lookup against the updated index.
-Apply the matching decision to its intended consumer. For the example above, check both the spreadsheet and the application client.
-See [search scope and coverage](retrieval.md#query-and-authority).
+The command waits for search and checks that each selected revision is still applicable under the current grant before returning its claim, scope, conditions and assumptions. Use a fresh key to include newly indexed decisions. If a selected revision has changed, the command returns `STALE_RECALL`. Use the current claim where its scope and conditions apply, then verify each affected consumer. A revision with `origin: memory_edit` may retain assumptions from the earlier discussion. Use its `source_spans` to read exact evidence when an assumption conflicts with the current claim. Run `akasha-otsuge show EVENT_ID --revision REVISION --range START END` using the four values in that span. Historical receipts remain available through `receipt replay`. See [search coverage](retrieval.md#query-and-authority).
 
 ## Ask a configured Runner to investigate
 
-An admitted Consult that fails still has a bound invocation. The Editor can
-read the original user message within that capture boundary. If the host
-returned an error before admission, resolve the error and retry the host tool.
+For an investigation that needs model or code analysis, supply the Editor with the verified invocation ID, the feedback, a named executor, target IDs with their expected revisions, and a future expiry in milliseconds. Save these fields as `feedback.json`.
 
-With the current call and target files above, use a configured named
-[executor](configuration.md). This example assumes an executor named `editor`.
-
-```bash
-set -euo pipefail
-job=$(jq -er '.data.job_id' call.json)
-akasha-otsuge job show "$job" > bound.json
-jq --slurpfile bound bound.json --rawfile turn correction.txt '
-  .data | {invocation_id: $bound[0].data.consult_plan.invocation_id,
-    executor: "editor", targets: [{memory_id: .revision.key.id,
-      expected_revision: .revision.commit_seq}], feedback: $turn,
-    expires_at_ms: ((now + 3600) * 1000 | floor)}' before.json > feedback.json
-akasha-otsuge editor run feedback.json --idempotency-key "investigate-${job#consult/}" > editor.json
-editor_job=$(jq -er '.data.id' editor.json)
-akasha-otsuge job show "$editor_job"
+```sh
+akasha-otsuge editor run feedback.json --idempotency-key investigate-42
+akasha-otsuge job show investigate-42
 ```
 
-Use `job cancel "$editor_job"` to cancel an investigation. When the Editor
-applies a patch, `patch show "$editor_job"` returns its audit record.
+Use `job cancel JOB_ID` to cancel an investigation. When the Editor applies a patch, `patch show JOB_ID` returns its audit record.
 
 Use an existing verified invocation. Its identity, workspace and scope come from
 the stored Caller binding; feedback cannot replace them. The job pins the

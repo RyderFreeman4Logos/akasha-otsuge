@@ -44,7 +44,7 @@ process.stdin.on('end', () => {
 test('lifecycle reads only persisted identity and resumes with a fresh extension runtime', async t => {
   const f = fixture(t);
   registerCaller(f.pi, () => f.agent, f.defaults, {type:'object'});
-  assert.deepEqual(Object.keys(f.tools), ['akasha_consult','akasha_current_turn']);
+  assert.deepEqual(Object.keys(f.tools), ['akasha_consult','akasha_current_turn','akasha_decision']);
   await f.hooks.session_start({reason:'startup'}, f.ctx);
   await f.hooks.input({text:'PRIVATE_INPUT', source:'interactive'}, f.ctx);
   await f.hooks.message_end({message:{content:'BEFORE_OTHER_EXTENSION_TRANSFORM'}}, f.ctx);
@@ -72,6 +72,18 @@ test('lifecycle reads only persisted identity and resumes with a fresh extension
   assert.equal(f.requests().filter(r => r.op === 'register').length, 3);
   assert.equal(f.requests().at(-1).until_entry, 'fork-leaf');
   assert(!Object.hasOwn(f.hooks, 'agent_end'));
+});
+
+test('native decision passes only the explicit choice and the pinned caller context', async t => {
+  const f=fixture(t); fs.writeFileSync(f.transcript,'persisted');
+  registerCaller(f.pi,()=>f.agent,f.defaults,{type:'object'},{type:'object'});
+  const action={action:'correct',memory_id:'saved-choice',revision:7,claim:'Use TSV.'};
+  const call=f.branch[0].message.content[0]; Object.assign(call,{name:'akasha_decision',arguments:action});
+  await f.tools.akasha_decision.execute('call-a',action,undefined,undefined,f.ctx);
+  const event=f.requests().at(-1);
+  assert.equal(event.op,'decision'); assert.equal(event.call.turn_id,'assistant');
+  assert.equal(event.call.tool_call_id,'call-a'); assert.deepEqual(event.action,action);
+  assert.equal(event.args,undefined);
 });
 
 test('current turn uses its native call and sends no research request', async t => {

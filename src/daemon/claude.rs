@@ -98,7 +98,16 @@ impl Service {
             let scope = jobs::owner_scope();
             Domain::new(&service.storage).permission(&jobs::context()?, Some(&scope))?;
             let generation = service.config.pin().generation();
+            let action = match &event {
+                NativeEvent::Decision { action, .. } => Some(action.clone()),
+                _ => None,
+            };
             let current = matches!(&event, NativeEvent::CurrentTurn { .. });
+            let operation = match &action {
+                Some(action) => action.operation()?,
+                None if current => crate::adapter::CallerOperation::CurrentTurn,
+                None => crate::adapter::CallerOperation::Consult,
+            };
             match event {
                 NativeEvent::Register {
                     binary,
@@ -192,7 +201,9 @@ impl Service {
                         .save_claude_registration(registration, generation)
                         .await
                 }
-                NativeEvent::Bind(call) | NativeEvent::CurrentTurn { call } => {
+                NativeEvent::Bind(call)
+                | NativeEvent::CurrentTurn { call }
+                | NativeEvent::Decision { call, .. } => {
                     let registration = service.claude_registration(&call.registration)?;
                     let caller = ClaudeCaller {
                         store: service.storage.clone(),
@@ -201,15 +212,12 @@ impl Service {
                         generation,
                     };
                     let invocation = caller
-                        .bind_for(
-                            &caller.call.tool_call_id,
-                            if current {
-                                crate::adapter::CallerOperation::CurrentTurn
-                            } else {
-                                crate::adapter::CallerOperation::Consult
-                            },
-                        )
+                        .bind_for(&caller.call.tool_call_id, operation)
                         .await?;
+                    if let Some(action) = action {
+                        drop(_guard);
+                        return service.run_caller_decision(invocation.id(), action).await;
+                    }
                     if current {
                         return Ok(service.current_turn_by_id(invocation.id()).await?.1);
                     }

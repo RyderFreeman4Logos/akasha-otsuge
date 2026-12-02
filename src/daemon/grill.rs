@@ -7,6 +7,40 @@ use crate::domain::{Generator, Ingress, MemoryWrite, Origin, Policy, SourceDraft
 use crate::grill::{Discussion, PROMPT_VERSION, Pending, Plan, Report, Role, Step};
 
 impl Service {
+    pub(in crate::daemon) async fn start_bound_grill(
+        self: &Arc<Self>,
+        invocation_id: &str,
+        project: Option<String>,
+        question: Option<String>,
+        id: String,
+    ) -> Result<Value> {
+        crate::adapter::CallerDecision::Grill {
+            project: project.clone(),
+            query: question.clone(),
+        }
+        .authorize_write(invocation_id, &id)?;
+        let (scope, turn) = self.current_turn_project(invocation_id, project).await?;
+        let sources: Vec<SourceSpan> = serde_json::from_value(turn["sources"].clone())?;
+        let question = question.unwrap_or(
+            turn["text"]
+                .as_str()
+                .ok_or(Error("INVALID_EVIDENCE"))?
+                .to_owned(),
+        );
+        let job = self
+            .submit_grill(
+                id.clone(),
+                Plan {
+                    scope,
+                    sources,
+                    question,
+                    resume_from: None,
+                },
+            )
+            .await?;
+        Ok(json!({"job_id":id,"state":job["state"]}))
+    }
+
     pub(in crate::daemon) async fn submit_grill(
         self: &Arc<Self>,
         id: String,

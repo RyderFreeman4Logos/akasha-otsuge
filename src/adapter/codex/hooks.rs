@@ -398,6 +398,13 @@ pub async fn handle(socket: &Path, binary: &Path, state: &Path, payload: &[u8]) 
             },
         )
         .await?;
+        if hook.hook_event_name == "SessionStart" {
+            return Ok(
+                json!({"hookSpecificOutput":{"hookEventName":"SessionStart","additionalContext":
+                    "Akasha decision tools: use akasha-otsuge current-turn to capture the original user request. In the regular shell, use grill start INVOCATION_ID for an unattended Grill, decision correct INVOCATION_ID for a correction, and akasha-otsuge decision recall QUERY --project PROJECT --idempotency-key NEW_KEY to read current project decisions. If the checkout supplies a scope file, use --scope FILE in place of --project PROJECT. Apply each returned claim where its scope and conditions fit."
+                }}),
+            );
+        }
         return Ok(json!({}));
     }
     let args = args.unwrap_or(ConsultArgs::new(None)?);
@@ -490,4 +497,26 @@ pub async fn handle(socket: &Path, binary: &Path, state: &Path, payload: &[u8]) 
 pub fn bound_response(path: &Path) -> Result<Value> {
     // Native sandbox commands cannot connect to the daemon; the trusted hook already did.
     Ok(json!({"schema_version":1,"data":read_call(path)?.response}))
+}
+
+#[cfg(test)]
+mod decision_hook_tests {
+    use super::*;
+    #[tokio::test]
+    async fn decision_and_grill_commands_keep_native_shell_approval() {
+        for cmd in [
+            "akasha-otsuge grill start captured --idempotency-key request",
+            "akasha-otsuge decision correct captured choice --revision 4 --claim 'use red' --idempotency-key repair",
+            "akasha-otsuge decision recall color --project app --idempotency-key read",
+        ] {
+            let hook = json!({"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":cmd},"turn_id":"turn","session_id":"session","tool_use_id":"tool","cwd":"/workspace","transcript_path":"/history"});
+            let path = Path::new("/absent");
+            assert_eq!(
+                handle(path, path, path, &serde_json::to_vec(&hook).unwrap())
+                    .await
+                    .unwrap(),
+                json!({})
+            );
+        }
+    }
 }

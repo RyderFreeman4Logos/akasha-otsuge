@@ -48,7 +48,16 @@ impl Service {
             let scope = jobs::owner_scope();
             Domain::new(&service.storage).permission(&jobs::context()?, Some(&scope))?;
             let generation = service.config.pin().generation();
+            let action = match &event {
+                NativeEvent::Decision { action, .. } => Some(action.clone()),
+                _ => None,
+            };
             let current = matches!(&event, NativeEvent::CurrentTurn { .. });
+            let operation = match &action {
+                Some(action) => action.operation()?,
+                None if current => crate::adapter::CallerOperation::CurrentTurn,
+                None => crate::adapter::CallerOperation::Consult,
+            };
             match event {
                 NativeEvent::Register {
                     binary,
@@ -140,19 +149,19 @@ impl Service {
                     Ok(json!({"registration":token}))
                 }
                 NativeEvent::Bind { registration, call }
-                | NativeEvent::CurrentTurn { registration, call } => {
+                | NativeEvent::CurrentTurn { registration, call }
+                | NativeEvent::Decision {
+                    registration, call, ..
+                } => {
                     let reg = service.pi_registration(&registration)?;
                     let id = call.tool_call_id.clone();
                     let invocation = PiCaller::new(service.storage.clone(), reg, call, generation)
-                        .bind_for(
-                            &id,
-                            if current {
-                                crate::adapter::CallerOperation::CurrentTurn
-                            } else {
-                                crate::adapter::CallerOperation::Consult
-                            },
-                        )
+                        .bind_for(&id, operation)
                         .await?;
+                    if let Some(action) = action {
+                        drop(guard);
+                        return service.run_caller_decision(invocation.id(), action).await;
+                    }
                     if current {
                         return Ok(service.current_turn_by_id(invocation.id()).await?.1);
                     }

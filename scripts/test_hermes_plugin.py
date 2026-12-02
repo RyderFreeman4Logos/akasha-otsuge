@@ -200,6 +200,17 @@ class HermesPlugin(unittest.TestCase):
         return json.loads(self.ctx.tools['akasha_consult']['handler'](
             {'hint': 'preferences'} if args is None else args, **kwargs))
 
+    def test_decision_waits_for_the_approved_tool_handler(self):
+        action={'action':'correct','claim':'Use TSV','memory_id':'choice','revision':7}
+        self.assertIsNone(self.bind(tool_name='akasha_decision',args=action))
+        self.assertEqual(self.server.requests,[])
+        handle=self.ctx.tools['akasha_decision']['handler']
+        self.assertIn('data',json.loads(handle(action,session_id='session-a',task_id='task-a')))
+        event=self.server.requests[-1]['command']['event']
+        self.assertEqual(event['op'],'decision')
+        self.assertEqual(event['action'],action)
+        self.assertEqual(event['call']['tool_call_id'],'call-a')
+
     def test_current_turn_consumes_its_own_hook_once_without_research(self):
         self.assertIsNone(self.bind(tool_name='akasha_current_turn',args={}))
         self.assertEqual(self.server.requests, [])
@@ -301,7 +312,7 @@ class HermesPlugin(unittest.TestCase):
             self.assertEqual(events, [])
             self.assertIn('akasha-runner', runner.commands)
             for name in ('terminal', 'execute_code', 'delegate_task', 'tool_call',
-                         'write_file', 'akasha_consult'):
+                         'write_file', 'akasha_consult', 'akasha_decision'):
                 self.assertEqual(runner.hooks['pre_tool_call'](tool_name=name),
                                  {'action': 'block', 'message': 'TOOL_DENIED'})
             result = json.loads(runner.tools['context_describe']['handler']({}))

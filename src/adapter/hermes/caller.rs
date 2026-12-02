@@ -149,7 +149,7 @@ impl CallerAdapter for HermesCaller {
             ));
             let read = ReadContext::from_verified_binding(&r.principal, &id, "hermes")?;
             Domain::new(&self.store).permission(&read, Some(&r.scope))?;
-            let native_paths = if operation == CallerOperation::CurrentTurn {
+            let native_paths = if operation != CallerOperation::Consult {
                 vec![r.profile_home.clone()]
             } else {
                 vec![]

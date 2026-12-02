@@ -62,6 +62,42 @@ the root caller for evidence of the user’s words. Adjacent text blocks use the
 host capture’s newline separator. A missing anchor, ambiguous turn boundary,
 or mixed attachment returns an error.
 
+## Start a Grill or correct a working decision
+
+In Pi or Hermes, call `akasha_decision`. In Claude Code, call
+`mcp__akasha-otsuge__decision`. Both actions use the original user message
+from the native call in which the action runs. The `grillme` action starts
+an unattended Grill. The `correct` action requires the existing decision
+and its expected revision.
+
+```json
+{"action":"grillme","project":"reports"}
+```
+
+```json
+{"action":"correct","memory_id":"report-format","revision":7,"claim":"Use TSV for operations."}
+```
+
+For `grillme`, the current user turn supplies the sources and the default question. Pass `query` to ask a specific design question about those sources.
+
+To recover an existing choice for an implementation task, use the same native tool.
+
+```json
+{"action":"recall","project":"reports","query":"report format"}
+```
+
+Recall returns the grant-checked decision or a pending job with a command for checking it. The other actions return the Grill job or the correction receipt. A correction waits briefly for the updated decision to be indexed. A succeeded sync is ready for recall. If `sync_pending` is true, run the returned `resume_command` argument list to wait for the same revision and sync job. A failed sync includes `sync_error`. Read the candidates
+with `akasha-otsuge grill answers JOB_ID`. In a later task, use
+`akasha-otsuge decision recall QUERY --project PROJECT --idempotency-key ID`
+to retrieve current decisions. Apply an active choice when its scope and conditions fit the task. A later correction can supersede the initial Grill recommendation. When original evidence matters, the recall result gives exact source IDs, revisions and byte ranges.
+
+For a checkout with a search scope file, `akasha-otsuge decision recall QUERY --scope scope.json --idempotency-key ID` reads its project and any branch or session restrictions in one call.
+
+In Codex, run `akasha-otsuge current-turn`, then pass its invocation ID to
+`akasha-otsuge grill start` or `akasha-otsuge decision correct` in the
+regular shell. These commands use the host’s normal permission flow. See the
+[Grill](grill.md) and [Editor](editor.md) guides for arguments and examples.
+
 ## Consult results and continuation
 
 A trusted Consult submission creates a durable job handle. Pi, Hermes and Claude

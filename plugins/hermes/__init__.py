@@ -120,7 +120,8 @@ def _exchange(ctx, event, *, runner=False):
 
 
 def _key(args, session_id, task_id, tool_name):
-    if (not isinstance(args, dict) or set(args) - ({'hint'} if tool_name == 'akasha_consult' else set())
+    fields = {'akasha_consult': {'hint'}, 'akasha_decision': {'action','project','query','memory_id','revision','claim'}}
+    if (not isinstance(args, dict) or set(args) - fields.get(tool_name,set())
             or (args.get('hint') is not None
                 and (not isinstance(args['hint'], str) or len(args['hint']) > 512))):
         raise BridgeError('INVALID_ARGUMENT')
@@ -308,7 +309,7 @@ def register(ctx):
     lock = threading.Lock()
 
     def before(tool_name='', args=None, session_id='', task_id='', turn_id='', tool_call_id='', **_):
-        if tool_name not in ('akasha_consult', 'akasha_current_turn'):
+        if tool_name not in ('akasha_consult', 'akasha_current_turn', 'akasha_decision'):
             return None
         key, entry = None, None
         try:
@@ -324,7 +325,9 @@ def register(ctx):
                     raise BridgeError('RESOURCE_BUSY')
                 entry = {'event': None}
                 pending[key] = entry
-            event = _event(ctx, 'bind' if tool_name == 'akasha_consult' else 'current_turn')
+            event = _event(ctx, 'bind' if tool_name == 'akasha_consult' else tool_name.removeprefix('akasha_'))
+            if tool_name == 'akasha_decision':
+                event['action'] = dict(args)
             event['call'] = {'session_id': session_id, 'task_id': task_id, 'turn_id': turn_id,
                              'tool_call_id': tool_call_id, 'profile_home': key[0],
                              'cwd': ctx.session_cwd()}
@@ -386,6 +389,12 @@ def register(ctx):
         sync(session_id=session_id, **kwargs)
 
     from functools import partial
+    decision = ctx.register_tool(name='akasha_decision',toolset='akasha',
+                      handler=partial(consume,'akasha_decision'),
+                      schema={'name':'akasha_decision','description':'Recall an existing project decision using action recall with project and query. Use grillme for a new unattended decision, with optional project and query (the design question). Apply a user correction with correct, memory_id, revision and claim.',
+                              'parameters':{'type':'object','required':['action'],'properties':{
+                                  'action':{'enum':['recall','grillme','correct']},'project':{'type':'string'},'query':{'type':'string'},'memory_id':{'type':'string'},
+                                  'revision':{'type':'integer','minimum':1},'claim':{'type':'string'}},'additionalProperties':False}})
     current = ctx.register_tool(name='akasha_current_turn', toolset='akasha',
                       handler=partial(consume, 'akasha_current_turn'),
                       schema={'name':'akasha_current_turn', 'description':'Read the original user text and verified source spans for this native turn.',
@@ -396,7 +405,7 @@ def register(ctx):
                                   'hint': {'type': ['string', 'null'], 'maxLength': 512,
                                            'description': 'Short optional intent.'}},
                                   'additionalProperties': False}})
-    if current is None or registered is None:
+    if decision is None or current is None or registered is None:
         raise RuntimeError('TOOL_REGISTRATION_CONFLICT')
     ctx.register_hook('pre_tool_call', before)
     ctx.register_hook('on_session_start', sync)

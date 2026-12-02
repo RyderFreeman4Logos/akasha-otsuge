@@ -42,36 +42,16 @@ See the [review policy](review.md#policy-and-applicability).
 
 ## Start from the current request
 
-The principal agent needs a shell with access to the daemon for `grill` and `memory patch`.
-An installed Pi session can use its ordinary Bash tool. The Codex read-only hook handles Consult and follow-ups on its jobs, including cancellation.
-On either host, allow the caller profile, session file and workspace in the daemon's read roots.
+Call `akasha_current_turn({})` in Pi or Hermes, `mcp__akasha-otsuge__current_turn({})` in Claude Code, or `akasha-otsuge current-turn` through the installed Codex hook. Use the returned `invocation_id` as `TURN_ID`. The daemon reads the original user message and its verified source spans. A later correction starts with a new capture in that user's turn.
 
-Create `grill.json` with `question`, `scope` and `sources`. Scope and exact source
-span objects have the same format as [extraction](extraction.md). The question is
-limited to 4096 UTF-8 bytes. Supply 1–8 original spans totaling at most 12 KiB;
-source revisions/hashes, UTF-8 boundaries, scope and current permissions are
-validated. Internal Extraction/Auto-Grill sources cannot seed a new discussion.
-
-To use the current user request as the question and its source, call
-`akasha_current_turn({})` in Pi or Hermes, `mcp__akasha-otsuge__current_turn({})`
-in Claude Code, or `akasha-otsuge current-turn` through the installed Codex
-hook. Save the returned JSON in a private working directory as `turn.json`.
-
-```bash
-set -euo pipefail
-request=$(jq -er '.data.invocation_id | split("/") | last' turn.json)
-jq -e --arg owner "uid:$(id -u)" --arg project 'cache-reports' '
-  .data | {question: .text, sources: .sources, scope: {user: $owner, project: $project}}' turn.json > grill.json
-akasha-otsuge grill run grill.json --idempotency-key "grill-${request}" > run.json
-job=$(jq -er '.data.id' run.json)
-akasha-otsuge job show "$job" | jq -c '.data | {id,state,error}'
+```sh
+akasha-otsuge grill start TURN_ID --project cache-reports --idempotency-key design-42
+akasha-otsuge grill answers design-42
 ```
 
-The read uses the registered native call and its captured parent chain. It
-returns verified UTF-8 spans and starts no research job. If capture cannot
-establish the original, the tool returns a binding or history error.
-When the Grill job succeeds, [record the working decision](#record-an-agents-working-decision).
-To stop an active Grill, use `job cancel JOB_ID`. To continue a terminal discussion, use `grill resume JOB_ID --idempotency-key NEW_KEY`.
+The first command starts the discussion and returns its job ID. The second waits for the latest expert and reviewer answers and includes the question IDs, citations, conditions and objections. The agent can supply an explicit `--question` to focus the discussion. The daemon checks the bound scope, each original and the grant. For explicit original ranges, `grill run PLAN_JSON --idempotency-key ID` accepts 1–8 spans totaling up to 12 KiB and a question up to 4,096 UTF-8 bytes.
+
+Use `job cancel JOB_ID` to stop an active discussion or `grill resume JOB_ID --idempotency-key NEW_KEY` to continue a terminal one.
 
 The interviewer selects a finite dependency graph in prerequisite order. Expert
 and reviewer answer independently in round zero; neither sees the other's answer.
@@ -122,36 +102,11 @@ Pi/Codex samples, precise source identities and the retained failures.
 
 ## Record an agent's working decision
 
-A principal agent can choose a recommendation after a successful discussion,
-even when the roles disagree or retain assumptions. Read the latest expert and
-reviewer outputs listed in `job show JOB_ID` with the `show` command above.
-Each report's `answers[].question` identifies its question. Choose a role that
-returned a `decision` for that question with at least one original citation.
+Read the question ID and both recommendations from `grill answers`. The agent weighs the trade-offs and adopts a cited decision under the configured policy. For example, if the expert's proposal fits question `format`:
 
-`run.json` below is the saved response to `grill run` or `grill resume`. After
-the job succeeds, read the latest report for the role the principal selected.
-This example chooses its only source-backed decision. If the report contains
-several decisions, select the question that matches the task.
-
-```bash
-set -euo pipefail
-job=$(jq -er '.data.id' run.json)
-role=expert
-akasha-otsuge job show "$job" > discussion.json
-read -r event rev start end < <(jq -er --arg role "$role" '
-  [.data.result.discussion[] | select(.stage.role == $role)] | last | .output |
-  [.event_id,.revision,.start,.end] | @tsv' discussion.json)
-akasha-otsuge show "$event" --revision "$rev" --range "$start" "$end" |
-  jq -e '.data | select(.truncated == false) | .output | fromjson' > report.json
-question=$(jq -er '[.answers[] | select(.kind == "decision" and (.sources | length > 0))] |
-  select(length == 1) | .[0].question' report.json)
-akasha-otsuge grill choose "$job" "$question" "$role" \
-  --reason 'Try this reversible option first.' --idempotency-key "choice-$job" > choice.json
+```sh
+akasha-otsuge grill choose design-42 format expert --reason 'Operators can import this format directly.' --idempotency-key choice-42
 ```
-
-If the original read is truncated, continue from its returned end and join
-the pieces before parsing the report. Use a distinct key for each choice and
-keep the same input and key for a retry.
 
 The response includes the new `memory_id`, revision and authority. Its draft
 keeps the selected recommendation, conditions, assumptions, strongest
@@ -162,12 +117,10 @@ usual domain restrictions. Manual and policy modes put this decision in review.
 
 The same key and input replay the original selection. A competing selection
 for the same scoped question and original inputs conflicts, including after
-`grill resume`. Subsequent corrections use `memory export` and `memory patch`
+`grill resume`. Subsequent corrections use `decision correct`
 on the returned ID with its current revision and the correction's original
 source. See [Apply a correction from the current conversation](editor.md#apply-a-correction-from-the-current-conversation).
-To make the revision available to a subsequent topic search, run
-`index sync --idempotency-key ID` and wait for `job show ID` to report success.
-[Search and index progress](retrieval.md)
+The correction schedules index sync for later searches. Its receipt includes the new revision and sync state. [Search and index progress](retrieval.md)
 
 For a resolved discussion, automatic policy can already have adopted both role
 proposals for one question. `job show JOB_ID` lists their IDs and published

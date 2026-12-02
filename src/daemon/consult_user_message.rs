@@ -1,10 +1,135 @@
 use super::*;
 
 impl Service {
+    pub(in crate::daemon) async fn run_caller_decision(
+        self: &Arc<Self>,
+        invocation: &str,
+        action: crate::adapter::CallerDecision,
+    ) -> Result<Value> {
+        action.verify_action(invocation)?;
+        let key = crate::adapter::CallerDecision::key(invocation);
+        let mut data = match action {
+            crate::adapter::CallerDecision::Recall { project, query } => {
+                let (scope, _) = self.current_turn_project(invocation, Some(project)).await?;
+                self.submit_retrieval(
+                    key.clone(),
+                    crate::retrieval::Request::Search { query, scope },
+                )
+                .await?;
+                let read = ipc::wait_job(Duration::from_secs(2), || {
+                    let service = Arc::clone(self);
+                    let id = key.clone();
+                    async move { Ok(json!({"data":service.show_job(&id, true).await?})) }
+                })
+                .await?;
+                self.current_turn_by_id(invocation).await?;
+                let job = &read["data"];
+                let mut result = json!({"job_id":key,"state":job["state"]});
+                if job["state"] == "succeeded" {
+                    result["result"] = ipc::checked_decision_result(&job["result"])?;
+                } else if read["error"]["code"] == "WAIT_TIMEOUT" {
+                    result["resume_command"] =
+                        json!(["akasha-otsuge", "job", "show", key, "--check-selected"]);
+                } else {
+                    result["error"] = json!(job["error"].as_str().unwrap_or("JOB_FAILED"));
+                    if result["error"] == "INDEX_NOT_READY" {
+                        result["message"] = json!(ipc::INDEX_NOT_READY_HELP);
+                    }
+                }
+                Ok(result)
+            }
+            crate::adapter::CallerDecision::Grill { project, query } => {
+                self.start_bound_grill(invocation, project, query, key)
+                    .await
+            }
+            crate::adapter::CallerDecision::Correct {
+                memory_id,
+                revision,
+                claim,
+            } => {
+                let mut receipt = self
+                    .correct_decision(
+                        invocation.to_owned(),
+                        memory_id.clone(),
+                        revision,
+                        claim.clone(),
+                        key.clone(),
+                    )
+                    .await?;
+                if let Some(sync) = receipt["sync_job_id"]
+                    .as_str()
+                    .filter(|_| receipt.get("sync_error").is_none())
+                {
+                    let read = ipc::wait_job(Duration::from_secs(2), || {
+                        let service = Arc::clone(self);
+                        let sync = sync.to_owned();
+                        async move {
+                            let data = service.show_job(&sync, false).await?;
+                            Ok(json!({"data": data}))
+                        }
+                    })
+                    .await;
+                    ipc::update_correction_sync(&mut receipt, read);
+                    if receipt.get("sync_error").is_some() {
+                        self.authorize_correction_receipt(invocation, &key).await?;
+                    }
+                }
+                if receipt["sync_recovery"] == "new_index_sync" {
+                    let repair = format!("index-repair/{}/{}", receipt["revision"], ipc::now_ms()?);
+                    receipt["resume_command"] = json!([
+                        "akasha-otsuge",
+                        "index",
+                        "sync",
+                        "--idempotency-key",
+                        repair
+                    ]);
+                } else if receipt["sync_state"] != "succeeded" {
+                    receipt["resume_command"] = json!([
+                        "akasha-otsuge",
+                        "decision",
+                        "correct",
+                        invocation,
+                        memory_id,
+                        "--revision",
+                        revision.to_string(),
+                        "--claim",
+                        claim,
+                        "--idempotency-key",
+                        key
+                    ]);
+                }
+                Ok(receipt)
+            }
+        }?;
+        data["invocation_id"] = json!(invocation);
+        Ok(data)
+    }
+    pub(in crate::daemon) async fn current_turn_project(
+        &self,
+        invocation_id: &str,
+        project: Option<String>,
+    ) -> Result<(crate::domain::Scope, Value)> {
+        let (mut scope, turn) = self.current_turn_by_id(invocation_id).await?;
+        if let Some(project) = project {
+            if scope
+                .project
+                .as_ref()
+                .is_some_and(|bound| bound != &project)
+            {
+                return Err(Error("SCOPE_DENIED"));
+            }
+            scope.project = Some(project);
+        }
+        Ok((scope, turn))
+    }
+
     pub(in crate::daemon) async fn current_turn_by_id(
         &self,
         id: &str,
     ) -> Result<(crate::domain::Scope, Value)> {
+        if !id.starts_with("current-turn/") {
+            return Err(Error("BINDING_UNAVAILABLE"));
+        }
         let invocation = Invocation::load(&self.storage, id, &jobs::owner_scope().user).await?;
         if invocation.native_paths.is_empty() {
             return Err(Error("BINDING_UNAVAILABLE"));
