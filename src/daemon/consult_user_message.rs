@@ -39,7 +39,8 @@ impl Service {
                 Ok(result)
             }
             crate::adapter::CallerDecision::Grill { project, query } => {
-                self.start_bound_grill(invocation, project, query, key).await
+                self.start_bound_grill(invocation, project, query, key)
+                    .await
             }
             crate::adapter::CallerDecision::Correct {
                 memory_id,
