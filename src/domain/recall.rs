@@ -85,7 +85,8 @@ pub struct RecallReceipt {
     pub recorded_at_ms: u64,
 }
 
-const ENGINE: &str = "surrealkv-1.0.0@4338a790c8edc56ef5ea1e46157427af4815be3c";
+const ENGINE: &str = "surrealkv-1.0.0@44b0e6c7e864866ce97714283abf1d4fdabb6c01";
+const ORIGINAL_ENGINE: &str = "surrealkv-1.0.0@4338a790c8edc56ef5ea1e46157427af4815be3c";
 
 fn recall_key(receipt: &str) -> RecordKey {
     RecordKey {
@@ -264,7 +265,7 @@ impl Domain<'_> {
             || record.permission_revision == 0
             || record.permission_revision > record.validated_at_seq
             || record.storage_format != crate::storage::FORMAT_VERSION
-            || record.storage_engine != ENGINE
+            || !matches!(record.storage_engine.as_str(), ENGINE | ORIGINAL_ENGINE)
             || record.scope.validate().is_err()
         {
             return Err(error("RECALL_CORRUPT"));

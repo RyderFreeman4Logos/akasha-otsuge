@@ -15,7 +15,8 @@ serde_json = "1.0.154"
 serde_path_to_error = "0.1.20"
 sha2 = "0.11.1"
 rustix = { version = "1.1.6", features = ["process", "fs", "net"] }
-surrealkv = { git = "https://github.com/surrealdb/surrealkv", rev = "4338a790c8edc56ef5ea1e46157427af4815be3c" }
+# SurrealKV 1.0.0 with upstream #519 backported on vendor/surrealkv-1.0-compaction.
+surrealkv = { git = "https://github.com/RyderFreeman4Logos/akasha-otsuge.git", rev = "44b0e6c7e864866ce97714283abf1d4fdabb6c01" }
 tokio = { version = "1.54.1", features = ["rt", "sync", "time", "net", "io-util", "signal", "macros", "process"] }
 toml = "1.1.8"
 url = { version = "2.5.8", features = ["serde"] }

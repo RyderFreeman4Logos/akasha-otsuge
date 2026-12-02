@@ -5562,7 +5562,7 @@ checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
 [[package]]
 name = "surrealkv"
 version = "1.0.0"
-source = "git+https://github.com/surrealdb/surrealkv?rev=4338a790c8edc56ef5ea1e46157427af4815be3c#4338a790c8edc56ef5ea1e46157427af4815be3c"
+source = "git+https://github.com/RyderFreeman4Logos/akasha-otsuge.git?rev=44b0e6c7e864866ce97714283abf1d4fdabb6c01#44b0e6c7e864866ce97714283abf1d4fdabb6c01"
 dependencies = [
  "aes-gcm",
  "affinitypool",
@@ -5600,7 +5600,7 @@ dependencies = [
 [[package]]
 name = "surrealkv-compat-indxdb"
 version = "0.1.0"
-source = "git+https://github.com/surrealdb/surrealkv?rev=4338a790c8edc56ef5ea1e46157427af4815be3c#4338a790c8edc56ef5ea1e46157427af4815be3c"
+source = "git+https://github.com/RyderFreeman4Logos/akasha-otsuge.git?rev=44b0e6c7e864866ce97714283abf1d4fdabb6c01#44b0e6c7e864866ce97714283abf1d4fdabb6c01"
 dependencies = [
  "js-sys",
  "thiserror 2.0.21",
@@ -5612,7 +5612,7 @@ dependencies = [
 [[package]]
 name = "surrealkv-compat-rocksdb"
 version = "0.1.0"
-source = "git+https://github.com/surrealdb/surrealkv?rev=4338a790c8edc56ef5ea1e46157427af4815be3c#4338a790c8edc56ef5ea1e46157427af4815be3c"
+source = "git+https://github.com/RyderFreeman4Logos/akasha-otsuge.git?rev=44b0e6c7e864866ce97714283abf1d4fdabb6c01#44b0e6c7e864866ce97714283abf1d4fdabb6c01"
 dependencies = [
  "lz4_flex 0.12.2",
  "rustix",
@@ -5625,7 +5625,7 @@ dependencies = [
 [[package]]
 name = "surrealkv-compat-v1"
 version = "0.1.0"
-source = "git+https://github.com/surrealdb/surrealkv?rev=4338a790c8edc56ef5ea1e46157427af4815be3c#4338a790c8edc56ef5ea1e46157427af4815be3c"
+source = "git+https://github.com/RyderFreeman4Logos/akasha-otsuge.git?rev=44b0e6c7e864866ce97714283abf1d4fdabb6c01#44b0e6c7e864866ce97714283abf1d4fdabb6c01"
 dependencies = [
  "crc32fast",
  "lz4_flex 0.12.2",

@@ -1,10 +1,17 @@
 # Authority storage format 2
 
-MVP-004 introduces the sole product authority store, using Apache-2.0 SurrealKV
-1.0.0 at `4338a790c8edc56ef5ea1e46157427af4815be3c`. Its source and transitive
-dependencies are pinned by the root `Cargo.lock`. LanceDB remains the selected
-derived backend; its product integration belongs to MVP-010. No SQLite metadata
-store or alternative authority backend is used.
+The authority store uses Apache-2.0 SurrealKV 1.0.0 with the upstream fix for
+writers waiting for L0 compaction. The backport starts at `4338a79` and changes
+compaction scheduling. Between merges it lets the storage runtime flush writes
+and process shutdown. `Cargo.lock` pins its source and dependencies.
+[Upstream fix](https://github.com/surrealdb/surrealkv/pull/519) · [Backport](https://github.com/RyderFreeman4Logos/akasha-otsuge/compare/4338a790c8edc56ef5ea1e46157427af4815be3c...44b0e6c7e864866ce97714283abf1d4fdabb6c01)
+
+Existing and new stores use the same native files and format-2 marker. New recall
+receipts record the backported engine revision. This build reads receipts from
+both revisions. RC2 can reopen the store but cannot replay receipts created by
+the backport. Keep a pre-upgrade checkpoint for a complete application rollback.
+
+LanceDB stores the derived indexes.
 
 The offline [mempal converter](mempal-migration.md) uses bundled rusqlite only to
 read an independently prepared immutable legacy snapshot. It writes the neutral
