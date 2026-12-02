@@ -153,6 +153,7 @@ fn plain_user_text(host: Host, raw: &Value, turn: &str) -> Option<String> {
                 || item["type"] != "message"
                 || item["role"] != "user"
                 || native["turn_id"].as_str() != Some(turn)
+                || kinds.len() != item["content"].as_array()?.len()
                 || kinds.is_empty()
                 || !kinds.iter().all(|kind| kind == "user.text")
             {
@@ -326,6 +327,16 @@ mod tests {
             Some("same bytes".into())
         );
         assert_eq!(plain_user_text(Host::Codex, &user, "other"), None);
+        user["payload"]["content"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"type":"input_text","text":"unclassified"}));
+        assert_eq!(plain_user_text(Host::Codex, &user, "current"), None);
+        user["payload"]["content"].as_array_mut().unwrap().pop();
+        user["payload"]["internal_chat_message_metadata_passthrough"]["content_item_kinds"] =
+            json!(["user.text", "user.text"]);
+        assert_eq!(plain_user_text(Host::Codex, &user, "current"), None);
+
         user["payload"]["internal_chat_message_metadata_passthrough"]["content_item_kinds"] =
             json!(["environments.environment_context"]);
         assert_eq!(plain_user_text(Host::Codex, &user, "current"), None);

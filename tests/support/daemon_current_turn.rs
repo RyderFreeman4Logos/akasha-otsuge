@@ -159,6 +159,18 @@ fn current_turn_reads_four_native_captures_without_creating_a_job() {
             spans[0]["content_sha256"],
             "30d43e1b1f0e21dc2d7ff17e728c0300a01c2839a104dec98ded85155ce6bb79"
         );
+        let span = &spans[0];
+        let bytes = daemon.cli(&[
+            "show",
+            span["event_id"].as_str().unwrap(),
+            "--revision",
+            &span["revision"].to_string(),
+            "--range",
+            &span["start"].to_string(),
+            &span["end"].to_string(),
+        ]);
+        assert_eq!(bytes["data"]["output"], TEXT);
+        assert_eq!(bytes["data"]["truncated"], false);
         assert_eq!(native(&daemon, host, event.clone())["data"], *turn);
         requests.push((host, event));
     }
