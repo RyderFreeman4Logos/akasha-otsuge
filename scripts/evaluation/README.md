@@ -9,6 +9,31 @@ python3 -B scripts/evaluation/build_reference.py \
     --output "$OBSERVERS" --target-dir "$CARGO_TARGET_DIR"
 ```
 
+## Replay one release candidate
+
+Select the full SHA of the release candidate once. The builder reads its library and observers from that commit. The commands below reuse the same product SHA, Codex installation and private receipt directory. Set `PRIVATE_SCRATCH` to an existing directory with room for one disposable store. `OBSERVERS` must be a new directory. Each model arm has its own immutable receipt. A resumed campaign checks those receipts and stops on an unresolved in-progress turn. It never resubmits that turn.
+
+```sh
+python3 -B scripts/evaluation/build_reference.py --product-commit "$RC" \
+    --output "$OBSERVERS" --target-dir "$CARGO_TARGET_DIR"
+python3 -B scripts/evaluation/reference_suite.py --product-commit "$RC" --full-native \
+    --observer "$OBSERVERS/reference-import" --build "$OBSERVERS/reference-import.json" \
+    --scratch "$PRIVATE_SCRATCH" --output "$PRIVATE_SCRATCH/native-60.json"
+python3 -B scripts/evaluation/reference_campaign.py preflight --product-commit "$RC" \
+    --observers "$OBSERVERS" --codex "$PINNED_CODEX" --scratch "$PRIVATE_SCRATCH" --receipts "$PRIVATE_RECEIPTS"
+python3 -B scripts/evaluation/reference_campaign.py model --product-commit "$RC" \
+    --observers "$OBSERVERS" --codex "$PINNED_CODEX" --scratch "$PRIVATE_SCRATCH" --receipts "$PRIVATE_RECEIPTS" \
+    --auth "$PRIVATE_AUTH" --catalog "$CODEX_CATALOG" --expected-catalog-sha256 "$CATALOG_SHA256"
+python3 -B scripts/evaluation/reference_results.py "$PRIVATE_RECEIPTS" --all-tasks \
+    --product-commit "$RC" --output "$PRIVATE_SCRATCH/candidate-60.json"
+```
+
+The serial preflight tries the current importer on each nonempty registered input before account access. A refusal reports the observed revisions. The model phase runs only when both arms of the task passed preflight. Each phase returns a nonzero status if any task remains blocked. The report includes all 60 tasks, missing arms, private receipt hashes and available typed runner diagnostics. Blind semantic scoring still needs the actual main answers and independent human judgments. For an exact replay of the historical model catalog, use `a6f2a7e96c8931e4f2de7930f0e1baec99d06e4db4fb94da4b1252e43203342d`. Record any deliberately selected new catalog as a separate comparison.
+
+Across the [27 historical pairs](../../docs/benchmarks/results/mvp027/terminal-pairs-r2.json.gz), 22 Consult results reported an extra `INVALID_ARGUMENT`. I01-none and I03-none also reported `SOURCE_UNAVAILABLE`. H01 added `INDEX_NOT_READY` and `DELEGATION_UNAVAILABLE`. A03 and H02 failed with `PROTOCOL_INVALID`. Those receipts contain no stage or operation that identifies the precise failing request. The [controlled diagnostic comparison](../../docs/benchmarks/results/mvp027/typed-diagnostics-r1.json) reproduces distinct causes for the same historical signature.
+
+In the [original native imports](../../docs/benchmarks/results/mvp027/offline-transitions-r1.json.gz), 33 tasks contained a refused human-confirmed revision. In each case the source contains the claim, a space and the condition as one authenticated statement. Direct statement adoption preserves the entire statement with empty structured conditions. Assigning the two clauses to separate fields changes the approved representation. The registered structured revision requires a proposal and an authenticated approval of its exact contents. V02 revision 2 additionally lacks an original for its own condition and depends on the refused first revision. Record these as separate prerequisites. Keep source scope, caller lineage and live grant checks for every attempted read. [Domain authority rules](../../docs/domain.md)
+
 Select a task by its frozen ID. The driver defaults to H01. Run each preflight in its own output path. This example uses A01's registered delegated technical conclusion.
 
 ```sh

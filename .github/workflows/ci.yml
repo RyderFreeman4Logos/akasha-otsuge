@@ -37,6 +37,27 @@ jobs:
           key: ubuntu-22.04-${{ runner.arch }}-cargo-v1-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock', 'Cargo.toml') }}
       - name: Check
         run: bash scripts/check.sh
+      - name: Check candidate reference observers without a model
+        shell: bash
+        run: |
+          set -euo pipefail
+          scratch=$(mktemp -d "$RUNNER_TEMP/reference-check.XXXXXXXX")
+          python3 -B scripts/evaluation/build_reference.py --product-commit "$GITHUB_SHA" \
+            --output "$scratch/observers" --target-dir "$GITHUB_WORKSPACE/target"
+          python3 -B scripts/evaluation/reference_suite.py --product-commit "$GITHUB_SHA" \
+            --observer "$scratch/observers/reference-import" --build "$scratch/observers/reference-import.json" \
+            --scratch "$scratch" --full-native --task H01 --task A01 --task T01 --task V02 --output "$scratch/controls.json"
+          python3 - "$scratch/controls.json" <<'PYCODE'
+          import json, os, sys
+          from pathlib import Path
+          report = json.loads(Path(sys.argv[1]).read_bytes())
+          assert report["reference"]["native_product_commit"] == os.environ["GITHUB_SHA"]
+          rows = {r["id"]: r["native"] for r in report["rows"]}
+          assert rows["H01"]["memories"] == []
+          assert [m["authority"] for m in rows["A01"]["memories"]] == ["delegated_approved"]
+          assert [m.get("error") for m in rows["T01"]["memories"]] == ["AUTHORITY_DENIED"]
+          assert [m.get("error") for m in rows["V02"]["memories"]] == ["AUTHORITY_DENIED", "PREDECESSOR_NOT_IMPORTED"]
+          PYCODE
       - name: Package native Linux archive
         if: github.event_name == 'workflow_dispatch'
         id: candidate

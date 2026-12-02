@@ -2,8 +2,19 @@
 
 import json
 import unittest
+import tempfile
+from pathlib import Path
 
-from reference_results import direct_reads, structural, terminal_fields
+from reference_results import (
+    direct_reads,
+    structural,
+    terminal_fields,
+    public_diagnostics,
+    unfinished,
+)
+from build_reference import verify_observer, BASE
+from reference_campaign import PREFLIGHT, status
+from reference_suite import plan
 from reference_suite import read_reference
 
 
@@ -12,6 +23,93 @@ class PublicResults(unittest.TestCase):
     def setUpClass(cls):
         _, tasks = read_reference()
         cls.task = next(t for t in tasks if t["id"] == "A01")
+
+    def test_resume_never_reopens_an_unresolved_or_cross_product_attempt(self):
+        with tempfile.TemporaryDirectory() as d:
+            target = Path(d) / "preflight.json"
+            row = {
+                "task_id": "A01",
+                "strategy": "direct",
+                "requested_product_commit": BASE,
+                "attempt_kind": "offline_preflight",
+                "status": "IN_PROGRESS",
+            }
+            target.write_text(json.dumps(row))
+            with self.assertRaisesRegex(ValueError, "unresolved"):
+                status(target, self.task, "direct", BASE, "preflight")
+            row.update(
+                status=PREFLIGHT["direct"],
+                git_source=BASE,
+                registered_input_sha256=plan(self.task)["subject_sha256"],
+                model_turn_accepted=False,
+                model_turn_submitted=False,
+            )
+            target.write_text(json.dumps(row))
+            self.assertEqual(
+                status(target, self.task, "direct", BASE, "preflight"),
+                PREFLIGHT["direct"],
+            )
+            row["git_source"] = "f" * 40
+            target.write_text(json.dumps(row))
+            with self.assertRaisesRegex(ValueError, "different product"):
+                status(target, self.task, "direct", BASE, "preflight")
+
+    def test_typed_diagnostics_preserve_reason_without_freeform_fields(self):
+        item = {
+            "stage": "context_dispatch",
+            "tool": "context.read",
+            "reason": "max_bytes_zero",
+            "code": "INVALID_ARGUMENT",
+            "count": 3,
+        }
+        observed = public_diagnostics(
+            {
+                "omitted": 0,
+                "entries": [{**item, "message": "secret"}, {**item, "tool": "secret"}],
+            }
+        )
+        self.assertEqual(observed["entries"][0], item)
+        self.assertEqual(observed["entries"][1]["tool"], "other")
+        self.assertNotIn("secret", json.dumps(observed))
+        with self.assertRaises(ValueError):
+            public_diagnostics({"omitted": -1, "entries": []})
+
+    def test_incomplete_receipts_keep_the_denominator_and_reject_cross_product_reuse(
+        self,
+    ):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "consult.json"
+            self.assertEqual(
+                unfinished(self.task, "consult", path, BASE),
+                {"driver_status": "MISSING_RECEIPT"},
+            )
+            raw = {
+                "task_id": "A01",
+                "strategy": "consult",
+                "attempt_kind": "model_arm",
+                "requested_product_commit": BASE,
+                "status": "REGISTERED_INPUT_UNAVAILABLE",
+                "model_turn_accepted": False,
+                "native_import": {
+                    "compiled_library_commit": BASE,
+                    "exit_code": 0,
+                    "refused_revisions": [{"error": "AUTHORITY_DENIED"}],
+                },
+            }
+            path.write_text(json.dumps(raw))
+            pending = unfinished(self.task, "consult", path, BASE)
+            self.assertEqual(
+                pending["refused_revision_counts"], {"AUTHORITY_DENIED": 1}
+            )
+            with self.assertRaisesRegex(ValueError, "mixed-product"):
+                unfinished(self.task, "consult", path, "f" * 40)
+            with self.assertRaisesRegex(ValueError, "provenance"):
+                verify_observer(
+                    {"base": BASE, "compiled_library_commit": BASE},
+                    "f" * 40,
+                    path,
+                    "reference_import.rs",
+                )
 
     def test_private_gap_and_answers_stay_out(self):
         pub = {

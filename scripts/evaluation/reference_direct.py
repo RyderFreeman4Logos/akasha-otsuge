@@ -19,6 +19,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(ROOT / "scripts"))
 import reference_consult
+from build_reference import BASE, add_product_argument, observer_digest, verify_observer
 import reference_episode
 from check_reference import (
     ERRATA_MANIFEST_SHA256,
@@ -26,7 +27,6 @@ from check_reference import (
     read_reference,
 )
 
-BASE = "a177d6e23568b627ec9eef593d88289bc8634041"
 # Preserve the policy from BASE when the live host tools change, including in source archives.
 FROZEN_CODEX_POLICY = "scripts/evaluation/fixtures/a177d6e-codex-runner-policy.rs.txt"
 FROZEN_INPUTS = {
@@ -126,6 +126,10 @@ def sandbox(args, private, profile):
         tool_mode="direct",
     )
     dump(private / "catalog.json", {"models": [model]})
+    catalog_sha = sha(private / "catalog.json")
+    expected = getattr(args, "expected_catalog_sha256", None)
+    if expected is not None and catalog_sha != expected:
+        raise ValueError(f"sanitized model catalog SHA-256 differs: {catalog_sha}")
     policy = (ROOT / FROZEN_CODEX_POLICY).read_text()
     disabled = re.findall(
         r'"([^"]+)"',
@@ -217,7 +221,7 @@ def sandbox(args, private, profile):
         cmd + ["--", "/host/codex", "app-server", "--stdio"],
         version,
         sha(codex_home / "config.toml"),
-        sha(private / "catalog.json"),
+        catalog_sha,
     )
 
 
@@ -269,22 +273,19 @@ async def run(args, private, result):
     task_input = main_input(case)
     tool = reference_consult.tool(case["hint"]) if consult else TOOL
     build = json.loads(args.observer_build.read_bytes())
-    assert build["base"] == build["compiled_library_commit"] == BASE and build[
-        "binary_sha256"
-    ] == sha(args.observer)
+    product = getattr(args, "product_commit", BASE)
+    verify_observer(
+        build,
+        product,
+        args.observer,
+        "reference_service.rs" if consult else "reference_read.rs",
+    )
     if consult:
-        assert build["source_sha256"] == sha(
-            ROOT / "scripts/evaluation/reference_service.rs"
-        )
-        assert build["main_sha256"] == sha(
-            ROOT / "scripts/evaluation/reference_service_main.rs"
+        assert build["main_sha256"] == observer_digest(
+            product, "reference_service_main.rs"
         )
         state_cmd, result["runner_policy"] = reference_consult.service_command(
             args, private, case, profile, sandbox, sha
-        )
-    else:
-        assert build["source_sha256"] == sha(
-            ROOT / "scripts/evaluation/reference_read.rs"
         )
     result.update(
         reference_manifest_sha256=FROZEN_MANIFEST_SHA256,
@@ -294,7 +295,7 @@ async def run(args, private, result):
         profile_sha256=manifest["files"]["profile.json"],
         codex_version=version,
         codex_sha256=sha(args.codex),
-        git_source=BASE,
+        git_source=product,
         authority_build=build["binary_sha256"],
         episode_input_sha256=sha(area / "episode.json"),
         task=case["current_task"],
@@ -641,6 +642,11 @@ def main():
     )
     parser.add_argument("--preflight", action="store_true")
     parser.add_argument("--setup-only", action="store_true")
+    parser.add_argument(
+        "--expected-catalog-sha256",
+        help="require the same sanitized catalog before starting the model",
+    )
+    add_product_argument(parser)
     args = parser.parse_args()
     if args.preflight and args.setup_only:
         parser.error("--preflight and --setup-only are mutually exclusive")
@@ -662,6 +668,7 @@ def main():
         "utc": datetime.datetime.now(datetime.UTC).isoformat(),
         "strategy": args.strategy,
         "task_id": args.task,
+        "requested_product_commit": args.product_commit,
         "attempt_kind": attempt_kind,
         "model_turn_submitted": False,
         "model_turn_accepted": False,
@@ -681,6 +688,7 @@ def main():
         json.dump(
             {
                 "status": "IN_PROGRESS",
+                "requested_product_commit": args.product_commit,
                 "task_id": args.task,
                 "utc": result["utc"],
                 "strategy": args.strategy,

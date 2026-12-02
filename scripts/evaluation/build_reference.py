@@ -1,9 +1,10 @@
-"""Build selected reference observers from the frozen tree using an existing Cargo target directory."""
+"""Build selected reference observers from an immutable product commit using an existing Cargo target directory."""
 
 import argparse
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -18,6 +19,67 @@ OBSERVERS = {
     "reference-import": "reference_import.rs",
     "reference-service": "reference_service_main.rs",
 }
+
+
+# The historical observers postdate the product they measured.
+HISTORICAL_OBSERVERS = "7acaf14ae1383bcad682e8580b3885ae23f9ef14"
+
+
+def product_commit(value):
+    if value == BASE:
+        return value
+    if not re.fullmatch(r"[0-9a-f]{40}", value):
+        raise argparse.ArgumentTypeError("use a full lowercase Git commit SHA")
+    actual = subprocess.run(
+        ["git", "rev-parse", "--verify", value + "^{commit}"],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if actual.returncode or actual.stdout.strip() != value:
+        raise argparse.ArgumentTypeError("product commit is not available locally")
+    return value
+
+
+def add_product_argument(parser):
+    parser.add_argument(
+        "--product-commit",
+        type=product_commit,
+        default=BASE,
+        help="full immutable commit to evaluate (default: historical frozen product)",
+    )
+
+
+def observer_source(product, source):
+    commit = HISTORICAL_OBSERVERS if product == BASE else product
+    return subprocess.check_output(
+        ["git", "show", f"{commit}:scripts/evaluation/{source}"], cwd=ROOT
+    )
+
+
+# These public archived digests also permit historical receipt checks in a source tarball.
+HISTORICAL_SOURCES = {
+    "reference_import.rs": "a317832cbe0e11928f94c2bda8a95be161587aad90a0fbf265bc4dfa6357f143",
+    "reference_read.rs": "84baec3af3f7104822cec6b321de7b6ff2075ee3c146ca3e62876605fae18e64",
+    "reference_service.rs": "9e53216da31c4fbef0114be539897837ffd7ff90253cbe67376bf8b60849eb81",
+    "reference_service_main.rs": "d40fcb1c27c6c030b91c0105a9c077962fbca924f1e5ab028382d90875304caa",
+}
+
+
+def observer_digest(product, source):
+    if product == BASE:
+        return HISTORICAL_SOURCES[source]
+    return hashlib.sha256(observer_source(product, source)).hexdigest()
+
+
+def verify_observer(build, product, binary, source):
+    if not (
+        build["base"] == build["compiled_library_commit"] == product
+        and build["binary_sha256"] == sha(binary)
+        and build["source_sha256"] == observer_digest(product, source)
+    ):
+        raise ValueError("native observer provenance mismatch")
 
 
 def sha(path):
@@ -44,6 +106,8 @@ def main():
         action="append",
         help="build only these observers",
     )
+    add_product_argument(p)
+    p.add_argument("--release", action="store_true", help="use the release Cargo cache")
     args = p.parse_args()
     inputs = {
         k: v
@@ -62,7 +126,7 @@ def main():
             "archive",
             "--output",
             str(archive),
-            BASE,
+            args.product_commit,
             "src",
             "plugins",
             "examples",
@@ -79,8 +143,8 @@ def main():
     if "reference-service" in inputs:
         fixtures = tree / "src/daemon/jobs"
         fixtures.mkdir(exist_ok=True)
-        shutil.copyfile(
-            HERE / "reference_service.rs", fixtures / "reference_fixture.rs"
+        (fixtures / "reference_fixture.rs").write_bytes(
+            observer_source(args.product_commit, "reference_service.rs")
         )
         with (tree / "src/daemon/jobs.rs").open("a") as f:
             f.write("\npub mod reference_fixture;\n")
@@ -89,7 +153,9 @@ def main():
     binaries = tree / "src/bin"
     binaries.mkdir(exist_ok=True)
     for name, source in inputs.items():
-        shutil.copyfile(HERE / source, binaries / (name + ".rs"))
+        (binaries / (name + ".rs")).write_bytes(
+            observer_source(args.product_commit, source)
+        )
     meta = json.loads(
         subprocess.check_output(
             [
@@ -115,24 +181,28 @@ def main():
         return
     target = args.target_dir.resolve()
     command = ["cargo", "build", "--locked", "--offline", "--target-dir", str(target)]
+    if args.release:
+        command.append("--release")
     for name in inputs:
         command.extend(["--bin", name])
     subprocess.run(command, cwd=tree, check=True)
     for name, source in inputs.items():
         dest = output / name
-        shutil.copy2(target / "debug" / name, dest)
+        shutil.copy2(target / ("release" if args.release else "debug") / name, dest)
         receipt = {
-            "base": BASE,
-            "compiled_library_commit": BASE,
+            "base": args.product_commit,
+            "compiled_library_commit": args.product_commit,
             "binary_sha256": sha(dest),
             "source_sha256": sha(
-                HERE
-                / ("reference_service.rs" if name == "reference-service" else source)
+                tree / "src/daemon/jobs/reference_fixture.rs"
+                if name == "reference-service"
+                else binaries / (name + ".rs")
             ),
-            "main_sha256": sha(HERE / source),
+            "main_sha256": sha(binaries / (name + ".rs")),
             "daemon_rs_sha256": sha(tree / "src/daemon.rs"),
             "jobs_rs_sha256": sha(tree / "src/daemon/jobs.rs"),
-            "build": "Cargo --locked --offline",
+            "build": "Cargo --locked --offline"
+            + (" --release" if args.release else ""),
         }
         (output / (name + ".json")).write_text(json.dumps(receipt, indent=2) + "\n")
     shutil.rmtree(tree)

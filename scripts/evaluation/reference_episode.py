@@ -5,7 +5,8 @@ import json
 import subprocess
 from pathlib import Path
 
-from reference_suite import BASE, canonical, file_hash, input_only, sha
+from build_reference import BASE, verify_observer
+from reference_suite import canonical, input_only, sha
 
 
 class EpisodeUnavailable(ValueError):
@@ -42,40 +43,8 @@ def recorded_candidates(native):
     }
 
 
-def prepare(task, args, private, result):
-    case = input_only(task)
+def eligibility(case, native, refused):
     caller = case["caller"]
-    result.update(task_id=case["id"], registered_input_sha256=sha(canonical(case)))
-    area = private / "authority"
-    area.mkdir(mode=0o700)
-    path = area / "episode.json"
-    path.write_bytes(canonical(case))
-    archive = (
-        Path(__file__).resolve().parents[2]
-        / "docs/benchmarks/results/mvp027/offline-transitions-r1.json.gz"
-    )
-    archive_bytes = archive.read_bytes()
-    archive_hash = sha(archive_bytes)
-    if (
-        archive_hash
-        != "6f7b587eeba1862ed7670d856baf9d3484f40a6cbaadca31718b248202ea826f"
-    ):
-        raise ValueError("frozen native import archive hash mismatch")
-    rows = json.loads(gzip.decompress(archive_bytes))["rows"]
-    row = next(r for r in rows if r["id"] == case["id"])
-    if row["subject_sha256"] != result["registered_input_sha256"]:
-        raise ValueError("frozen registered episode hash mismatch")
-    native = row["native"]
-    refused = [
-        {"id": m["id"], "revision": m["ordinal"], "error": m["error"]}
-        for m in native["memories"]
-        if "error" in m
-    ]
-    result["prior_import"] = {
-        "archive_sha256": archive_hash,
-        "observer_stdout_sha256": native["observer_stdout_sha256"],
-        "refused_revisions": refused,
-    }
     flags = ["unavailable registered Memory revisions"] if refused else []
     if case["retrieval_mode"] != "current_state" or case.get("as_of") is not None:
         flags.append("historical snapshot binding")
@@ -121,22 +90,61 @@ def prepare(task, args, private, result):
         for m in case["memories"]
     ):
         flags.append("non-current or cross-scope Memory")
-    if flags:
-        raise EpisodeUnavailable(", ".join(flags))
+    return flags
+
+
+def prepare(task, args, private, result):
+    case = input_only(task)
+    caller = case["caller"]
+    result.update(task_id=case["id"], registered_input_sha256=sha(canonical(case)))
+    area = private / "authority"
+    area.mkdir(mode=0o700)
+    path = area / "episode.json"
+    path.write_bytes(canonical(case))
+    archive = (
+        Path(__file__).resolve().parents[2]
+        / "docs/benchmarks/results/mvp027/offline-transitions-r1.json.gz"
+    )
+    archive_bytes = archive.read_bytes()
+    archive_hash = sha(archive_bytes)
+    if (
+        archive_hash
+        != "6f7b587eeba1862ed7670d856baf9d3484f40a6cbaadca31718b248202ea826f"
+    ):
+        raise ValueError("frozen native import archive hash mismatch")
+    rows = json.loads(gzip.decompress(archive_bytes))["rows"]
+    row = next(r for r in rows if r["id"] == case["id"])
+    if row["subject_sha256"] != result["registered_input_sha256"]:
+        raise ValueError("frozen registered episode hash mismatch")
+    native = row["native"]
+    refused = [
+        {"id": m["id"], "revision": m["ordinal"], "error": m["error"]}
+        for m in native["memories"]
+        if "error" in m
+    ]
+    result["prior_import"] = {
+        "archive_sha256": archive_hash,
+        "observer_stdout_sha256": native["observer_stdout_sha256"],
+        "refused_revisions": refused,
+    }
+    product = getattr(args, "product_commit", BASE)
+    missing = case.get("missing_event_ids", [])
+    sources = case["sources"]
+    if product == BASE:
+        flags = eligibility(case, native, refused)
+        if flags:
+            raise EpisodeUnavailable(", ".join(flags))
     if not (sources or case["memories"] or missing):
+        flags = eligibility(case, native, ())
+        if flags:
+            raise EpisodeUnavailable(", ".join(flags))
         return case, area
     if args.importer is None or args.import_build is None:
         raise EpisodeUnavailable(
             "a pinned reference-import binary and its build receipt are required"
         )
     build = json.loads(args.import_build.read_bytes())
-    if not (
-        build["base"] == build["compiled_library_commit"] == BASE
-        and build["source_sha256"]
-        == file_hash(Path(__file__).with_name("reference_import.rs"))
-        and build["binary_sha256"] == file_hash(args.importer)
-    ):
-        raise ValueError("native importer provenance mismatch")
+    verify_observer(build, product, args.importer, "reference_import.rs")
     proc = subprocess.run(
         [
             "unshare",
@@ -160,6 +168,7 @@ def prepare(task, args, private, result):
         },
     )
     result["native_import"] = {
+        "compiled_library_commit": product,
         "binary_sha256": build["binary_sha256"],
         "source_sha256": build["source_sha256"],
         "stdout_sha256": sha(proc.stdout),
@@ -172,6 +181,7 @@ def prepare(task, args, private, result):
     if (
         observed["id"] != case["id"]
         or observed["scope"] != caller["scope"]
+        or observed["current_task_sha256"] != sha(case["current_task"].encode())
         or observed["logical_fence"] != caller["fence_sequence"]
         or set(observed["native_visible_ids"]) != set(caller["allowed_event_ids"])
         or observed["missing"] != (missing[0] if missing else None)
@@ -183,19 +193,25 @@ def prepare(task, args, private, result):
         if "error" in m
     ]
     result["native_import"]["refused_revisions"] = failures
-    if failures:
-        raise EpisodeUnavailable("native Memory import refused registered revisions")
+    flags = eligibility(case, observed, failures)
+    if flags:
+        raise EpisodeUnavailable(", ".join(flags))
+    candidates = recorded_candidates(observed)
+    withdrawals = withdrawn_revisions(case, observed)
     registered = {(m["id"], m["revision"], m["authority"]) for m in case["memories"]}
     materialized = {
         (m["id"], m["ordinal"], m["authority"]) for m in observed["memories"]
     }
+    if product == BASE and (
+        set(native["native_state_ids"]) != set(observed["native_state_ids"])
+        or recorded_candidates(native) != candidates
+        or withdrawn_revisions(case, native) != withdrawals
+    ):
+        raise EpisodeUnavailable("native state differs from historical observation")
     if (
         registered != materialized
-        or sorted(native["native_state_ids"]) != sorted(observed["native_state_ids"])
         or set(observed["native_state_ids"])
         != {m["id"] for m in case["memories"] if m["status"] == "active"}
-        or recorded_candidates(observed) != candidates
-        or withdrawn_revisions(case, observed) != withdrawals
         or any(s["scope_read"] != "allowed" for s in observed["sources"])
     ):
         raise EpisodeUnavailable("native authority or visible state did not match")
