@@ -250,6 +250,9 @@ pub enum CallerDecision {
     #[serde(rename = "grillme")]
     Grill {
         project: Option<String>,
+        // Existing bound calls were hashed without a query field.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        query: Option<String>,
     },
     Correct {
         memory_id: String,
@@ -271,18 +274,13 @@ impl CallerDecision {
         }
         Ok(())
     }
-    pub(crate) fn authorize_write(
-        &self,
-        invocation: &str,
-        key: &str,
-        question: Option<&str>,
-    ) -> Result<()> {
+    pub(crate) fn authorize_write(&self, invocation: &str, key: &str) -> Result<()> {
         if !invocation.starts_with("current-turn/") {
             return Err(ErrorCode::BindingUnavailable.into());
         }
         if invocation.starts_with("current-turn/decision/") {
             self.verify_action(invocation)?;
-            if question.is_some() || key != Self::key(invocation) {
+            if key != Self::key(invocation) {
                 return Err(ErrorCode::BindingConflict.into());
             }
         }
@@ -682,6 +680,14 @@ impl RunSpec {
 mod decision_tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn grillme_without_a_question_preserves_the_historical_binding_bytes() {
+        let original = br#"{"action":"grillme","project":"alpha"}"#;
+        let action: CallerDecision = serde_json::from_slice(original).unwrap();
+        assert_eq!(serde_json::to_vec(&action).unwrap(), original);
+    }
+
     #[test]
     fn a_native_action_binds_its_exact_target_revision_claim_and_scope() {
         let args = json!({"action":"correct","memory_id":"choice","revision":4,"claim":"Use TSV"});

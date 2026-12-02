@@ -89,6 +89,9 @@ pub(super) async fn finish(
         response["error"] = error.clone();
     } else if matches!(state, "failed" | "cancelled") {
         response["error"] = json!({"code":job["error"].as_str().unwrap_or("JOB_FAILED")});
+        if checked && response["error"]["code"] == "INDEX_NOT_READY" {
+            response["error"]["message"] = json!(ipc::INDEX_NOT_READY_HELP);
+        }
     }
     Ok(response)
 }

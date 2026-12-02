@@ -8,6 +8,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
 
 pub const VERSION: u32 = 1;
+pub const INDEX_NOT_READY_HELP: &str = "The index is unavailable. To retrieve existing choices, run index sync with a fresh idempotency key, wait for its job, then retry the search with a new key. To make a new decision, use grillme with an optional query for the question.";
 pub const MAX_MESSAGE: usize = 2 * 1024 * 1024;
 pub const TRANSPORT_TIMEOUT: Duration = Duration::from_secs(10);
 

@@ -70,7 +70,7 @@ impl Service {
             revision: expected_revision,
             claim: claim.clone(),
         }
-        .authorize_write(&invocation_id, &id, None)?;
+        .authorize_write(&invocation_id, &id)?;
         let service = self.clone();
         self.operation(async move {
             let saved = {

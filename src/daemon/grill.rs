@@ -16,8 +16,9 @@ impl Service {
     ) -> Result<Value> {
         crate::adapter::CallerDecision::Grill {
             project: project.clone(),
+            query: question.clone(),
         }
-        .authorize_write(invocation_id, &id, question.as_deref())?;
+        .authorize_write(invocation_id, &id)?;
         let (scope, turn) = self.current_turn_project(invocation_id, project).await?;
         let sources: Vec<SourceSpan> = serde_json::from_value(turn["sources"].clone())?;
         let question = question.unwrap_or(

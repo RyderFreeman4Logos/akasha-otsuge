@@ -53,7 +53,7 @@ async function ensureRegistration($, state, seen = new Set()) {
 
 export function register(on) {
   on('session.start', async ($, e, next) => {
-    await $.tool.register({name:'decision', description:'Recall an existing project decision using action recall with project and query. Start a new unattended decision with grillme and optional project. Apply a user correction with correct, memory_id, revision and claim.',
+    await $.tool.register({name:'decision', description:'Recall an existing project decision using action recall with project and query. Use grillme for a new unattended decision, with optional project and query (the design question). Apply a user correction with correct, memory_id, revision and claim.',
       inputSchema:{type:'object',required:['action'],properties:{action:{enum:['recall','grillme','correct']},project:{type:'string'},query:{type:'string'},memory_id:{type:'string'},revision:{type:'integer',minimum:1},claim:{type:'string'}},additionalProperties:false},isDeferred:false});
     await $.tool.register({name:'current_turn', description:'Read the original user text and verified source spans for this native turn.', inputSchema:{type:'object',properties:{},additionalProperties:false},isDeferred:false});
     await $.tool.register({name:'consult',

@@ -32,11 +32,14 @@ impl Service {
                         json!(["akasha-otsuge", "job", "show", key, "--check-selected"]);
                 } else {
                     result["error"] = json!(job["error"].as_str().unwrap_or("JOB_FAILED"));
+                    if result["error"] == "INDEX_NOT_READY" {
+                        result["message"] = json!(ipc::INDEX_NOT_READY_HELP);
+                    }
                 }
                 Ok(result)
             }
-            crate::adapter::CallerDecision::Grill { project } => {
-                self.start_bound_grill(invocation, project, None, key).await
+            crate::adapter::CallerDecision::Grill { project, query } => {
+                self.start_bound_grill(invocation, project, query, key).await
             }
             crate::adapter::CallerDecision::Correct {
                 memory_id,

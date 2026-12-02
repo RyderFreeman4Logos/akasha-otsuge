@@ -78,6 +78,8 @@ and its expected revision.
 {"action":"correct","memory_id":"report-format","revision":7,"claim":"Use TSV for operations."}
 ```
 
+For `grillme`, the current user turn supplies the sources and the default question. Pass `query` to ask a specific design question about those sources.
+
 To recover an existing choice for an implementation task, use the same native tool.
 
 ```json

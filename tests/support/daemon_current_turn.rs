@@ -560,31 +560,101 @@ fn native_decisions_check_recorded_arguments_and_return_a_fresh_revision() {
 }
 
 #[test]
-fn native_grillme_uses_the_captured_request_as_its_question() {
+fn native_grillme_binds_its_question_and_keeps_the_original_source() {
+    const ORIGINAL: &str = "Use TSV for the spreadsheet.\nKeep JSON for clients.";
+    for query in [None, Some("How should we format the report?")] {
+        let mut daemon = Daemon::new();
+        let binary = daemon.root.join("codex");
+        executable::write(
+            &binary,
+            include_str!("../fixtures/codex/0.164.0/runner_host.py"),
+        );
+        std::fs::write(daemon.root.join("scenario"), "grill").unwrap();
+        daemon.configure(&format!("[access]\nread_roots=[{root:?}]\n[executors.design]\nkind='codex'\nbinary={binary:?}\nnative_home={root:?}\n[grill]\ninterviewer='design'\nexpert='design'\nreviewer='design'\nmax_runner_starts=1\n",root=daemon.root));
+        daemon.start();
+        let mut action = json!({"action":"grillme","project":"alpha"});
+        if let Some(question) = query {
+            action["query"] = json!(question);
+        }
+        let event = native_decision(&daemon, "pi", &action);
+        let response = native(&daemon, "pi", event.clone());
+        let id = response["data"]["job_id"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{response}"));
+        assert_eq!(native(&daemon, "pi", event)["data"]["job_id"], id);
+        let job = daemon.cli(&["job", "show", id]);
+        let plan = &job["data"]["grill_plan"];
+        assert_eq!(plan["question"], query.unwrap_or(ORIGINAL));
+        let sources = plan["sources"].as_array().unwrap();
+        assert_eq!(sources.len(), 1);
+        let source = &sources[0];
+        assert_eq!(source["start"], 0);
+        assert_eq!(source["end"], ORIGINAL.len());
+        let bytes = daemon.cli(&[
+            "show",
+            source["event_id"].as_str().unwrap(),
+            "--revision",
+            &source["revision"].to_string(),
+            "--range",
+            "0",
+            &source["end"].to_string(),
+        ]);
+        assert_eq!(bytes["data"]["output"], ORIGINAL);
+        let invocation = response["data"]["invocation_id"].as_str().unwrap();
+        assert_eq!(
+            command_error(
+                &daemon,
+                &[
+                    "grill",
+                    "start",
+                    invocation,
+                    "--project",
+                    "alpha",
+                    "--question",
+                    "A different question",
+                    "--idempotency-key",
+                    id
+                ]
+            ),
+            "BINDING_CONFLICT"
+        );
+    }
+}
+
+#[test]
+fn recall_on_a_fresh_index_explains_how_to_retry() {
     let mut daemon = Daemon::new();
-    let binary = daemon.root.join("codex");
-    executable::write(
-        &binary,
-        include_str!("../fixtures/codex/0.164.0/runner_host.py"),
-    );
-    std::fs::write(daemon.root.join("scenario"), "grill").unwrap();
-    daemon.configure(&format!("[access]\nread_roots=[{root:?}]\n[executors.design]\nkind='codex'\nbinary={binary:?}\nnative_home={root:?}\n[grill]\ninterviewer='design'\nexpert='design'\nreviewer='design'\nmax_runner_starts=1\n",root=daemon.root));
+    daemon.configure(&format!("[access]\nread_roots=[{:?}]\n", daemon.root));
     daemon.start();
-    let event = native_decision(
-        &daemon,
-        "pi",
-        &json!({"action":"grillme","project":"alpha"}),
-    );
-    let response = native(&daemon, "pi", event.clone());
-    let id = response["data"]["job_id"]
-        .as_str()
-        .unwrap_or_else(|| panic!("{response}"));
-    assert_eq!(native(&daemon, "pi", event)["data"]["job_id"], id);
-    let job = daemon.cli(&["job", "show", id]);
+    let action = json!({"action":"recall","project":"alpha","query":"format"});
+    let event = native_decision(&daemon, "pi", &action);
+    let mut read = native(&daemon, "pi", event.clone());
+    if read["data"]["resume_command"].is_array() {
+        extraction_tests::finished(&daemon, read["data"]["job_id"].as_str().unwrap());
+        read = native(&daemon, "pi", event);
+    }
+    assert_eq!(read["data"]["error"], "INDEX_NOT_READY", "{read}");
     assert_eq!(
-        job["data"]["grill_plan"]["question"],
-        "Use TSV for the spreadsheet.\nKeep JSON for clients."
+        read["data"]["message"],
+        akasha_otsuge::ipc::INDEX_NOT_READY_HELP
     );
+    let output = daemon
+        .command()
+        .args([
+            "decision",
+            "recall",
+            "format",
+            "--project",
+            "alpha",
+            "--idempotency-key",
+            "new-search",
+        ])
+        .output()
+        .unwrap();
+    let failed: Value = serde_json::from_slice(&output.stderr).unwrap();
+    assert!(!output.status.success());
+    assert_eq!(failed["error"]["code"], "INDEX_NOT_READY");
+    assert_eq!(failed["error"]["message"], read["data"]["message"]);
 }
 
 fn command_error(daemon: &Daemon, args: &[&str]) -> String {
