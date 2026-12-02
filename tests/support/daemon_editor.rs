@@ -47,43 +47,43 @@ fn editor_guide_shows_the_job_returned_on_submission() {
         serde_json::to_vec(&input).unwrap(),
     )
     .unwrap();
-    let guide = include_str!("../../docs/editor.md");
-    let section = guide
-        .split_once("## Ask a configured Runner to investigate")
-        .unwrap()
-        .1;
-    let example = section
-        .split_once("```sh\n")
-        .unwrap()
-        .1
-        .split_once("\n```")
-        .unwrap()
-        .0;
+    let mut examples = include_str!("../../docs/editor.md")
+        .split("```sh\n")
+        .skip(1)
+        .filter_map(|section| section.split_once("\n```").map(|(script, _)| script))
+        .filter(|script| script.contains("akasha-otsuge editor run feedback.json "));
+    let example = examples.next().expect("missing editor submission example");
+    assert!(
+        examples.next().is_none(),
+        "ambiguous editor submission example"
+    );
     executable::write(
         &daemon.root.join("akasha-otsuge"),
-        "#!/bin/sh\nexec \"$GUIDE_APP\" --config \"$GUIDE_CONFIG\" \"$@\"\n",
+        "#!/bin/sh\nexec \"$GUIDE_APP\" --config \"$GUIDE_CONFIG\" --socket \"$GUIDE_SOCKET\" \"$@\"\n",
     );
     let mut path = vec![daemon.root.clone()];
     path.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap()));
     let output = Command::new("sh")
         .args(["-eu", "-c", example])
+        .env_clear()
+        .env("HOME", &daemon.root)
         .env("PATH", std::env::join_paths(path).unwrap())
         .env("GUIDE_APP", BIN)
         .env("GUIDE_CONFIG", daemon.root.join("config.toml"))
+        .env("GUIDE_SOCKET", daemon.socket())
         .current_dir(&daemon.root)
         .output()
         .unwrap();
     assert!(
         output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stdout)
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
     );
     let shown: Value = serde_json::from_slice(&output.stdout).unwrap();
     let id = shown["data"]["id"].as_str().unwrap();
-    assert_eq!(
-        shown["data"]["consult_plan"]["invocation_id"],
-        input["invocation_id"]
-    );
+    assert_ne!(id, "investigate-42");
+    assert_eq!(shown["data"]["consult_plan"]["editor"], input);
     assert_eq!(finished(&daemon, id)["state"], "succeeded");
 }
 
