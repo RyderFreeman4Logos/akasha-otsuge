@@ -26,22 +26,32 @@ fn ledger(
     generation: &str,
     through: u64,
     vector: bool,
-    bulk: bool,
+    expected_bulk: Option<bool>,
 ) -> Result<Value> {
     let mut checked_memories = 0;
     let mut indexed = 0;
     let mut ranges = 0;
+    let mut singles = 0;
     let mut outcomes = Vec::new().into_iter();
     for seq in 1..=through {
         let single = state(store, format!("search/completion/{generation}/{seq:020}"))?;
+        let range = state(
+            store,
+            format!("search/completion-range/{generation}/{seq:020}"),
+        )?;
+        let bulk = single.is_none();
+        if let Some(expected) = expected_bulk {
+            assert_eq!(bulk, expected, "unexpected ledger format at sequence {seq}");
+        }
+        if outcomes.len() != 0 {
+            assert!(
+                range.is_none() && bulk,
+                "overlapping completion at sequence {seq}"
+            );
+        }
         let entries = if bulk {
-            assert!(single.is_none(), "bulk produced a per-sequence completion");
             if outcomes.len() == 0 {
-                let range = state(
-                    store,
-                    format!("search/completion-range/{generation}/{seq:020}"),
-                )?
-                .ok_or("missing bulk range")?;
+                let range = range.ok_or("missing bulk range")?;
                 let rows = range["outcomes_by_outbox_memory_order"]
                     .as_array()
                     .ok_or("range outcomes missing")?;
@@ -56,6 +66,11 @@ fn ledger(
             }
             outcomes.next().ok_or("empty range")?
         } else {
+            assert!(
+                range.is_none(),
+                "duplicate single and range at sequence {seq}"
+            );
+            singles += 1;
             let row = single.ok_or("missing incremental completion")?;
             assert_eq!(row["generation"], generation);
             assert_eq!(row["seq"], seq);
@@ -115,7 +130,7 @@ fn ledger(
     }
     assert_eq!(outcomes.len(), 0);
     Ok(
-        json!({"sequences": through, "memories": checked_memories, "indexed": indexed, "range_records": ranges}),
+        json!({"sequences": through, "memories": checked_memories, "indexed": indexed, "range_records": ranges,"individual_completions":singles}),
     )
 }
 
@@ -161,7 +176,13 @@ async fn appends(path: &Path) -> Result<Value> {
     Ok(observed.into())
 }
 
-async fn run(path: &Path, bulk: bool) -> Result<Value> {
+async fn run(path: &Path, mode: &str) -> Result<Value> {
+    let expected_bulk = match mode {
+        "bulk" => Some(true),
+        "incremental" => Some(false),
+        "mixed" => None,
+        _ => return Err("unknown ledger mode".into()),
+    };
     if !path.join("authority/kv").is_dir() {
         return Err("authority store missing".into());
     }
@@ -204,7 +225,13 @@ async fn run(path: &Path, bulk: bool) -> Result<Value> {
             true,
         ),
     ] {
-        let mut report = ledger(&store, generation, vector.watermark, is_vector, bulk)?;
+        let mut report = ledger(
+            &store,
+            generation,
+            vector.watermark,
+            is_vector,
+            expected_bulk,
+        )?;
         let table = db.open_table(name).execute().await?;
         assert_eq!(table.count_rows(None).await?, count);
         assert_eq!(report["indexed"], count);
@@ -247,24 +274,22 @@ async fn run(path: &Path, bulk: bool) -> Result<Value> {
         reports.push(report);
     }
     store.close().await?;
-    Ok(json!({"mode":if bulk{"bulk"}else{"incremental"},"tables":reports}))
+    Ok(json!({"mode":mode,"tables":reports}))
 }
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     let [data, mode] = args.as_slice() else {
-        return Err("usage: corpus_index_audit DATA bulk|incremental|appends".into());
+        return Err("usage: corpus_index_audit DATA bulk|incremental|mixed|appends".into());
     };
     if mode == "appends" {
         println!("{}", appends(Path::new(data)).await?);
         return Ok(());
     }
-    let bulk = match mode.to_str() {
-        Some("bulk") => true,
-        Some("incremental") => false,
-        _ => return Err("unknown ledger mode".into()),
-    };
-    println!("{}", run(Path::new(data), bulk).await?);
+    println!(
+        "{}",
+        run(Path::new(data), mode.to_str().ok_or("unknown ledger mode")?).await?
+    );
     Ok(())
 }

@@ -20,7 +20,9 @@ each arm. It requests file-cache eviction for those copied seed files before
 starting each daemon. Each arm runs `index sync` and checks the entire multiset of provider
 input hashes and float32 vector hashes against the source. The closed store must
 reopen with the same index status and pass eight hybrid searches, one per scope,
-at the expected revision. The completed pair is saved in `paired.json`.
+at the expected revision. The cold reopen starts a new daemon. The kernel can
+retain index pages between shutdown and these searches. The completed pair
+is saved in `paired.json`.
 
 Index time includes job admission and completion polling. Process write bytes
 come from Linux `/proc/<daemon-pid>/io` over that interval. The denominator is
@@ -121,3 +123,51 @@ The next sample saw 6,142 trained vectors and 256 unindexed tail vectors at
 75.63 seconds. Its final closed IVF reported 8,191 indexed vectors and zero
 tail rows. Later lexical and vector append transactions were present after both
 watermarks had published. [Reverse-order trial receipt](8192-r4.json)
+
+## 65,536-source independent-extents trial
+
+The memory-sized IVF candidate ran before the baseline on the same pinned
+65,536-source prefix, covering 22,762,781 UTF-8 bytes and 65,531 vectors.
+Both provider pair multisets matched the source, and all eight reopened
+scope and revision witnesses passed in both arms.
+
+| Measurement | Baseline | Candidate |
+|---|---:|---:|
+| Index seconds | 3,071.29 | 819.28 |
+| Rows per second | 21.34 | 79.99 |
+| Embedding requests | 29,056 | 7,465 |
+| Daemon write bytes | 3,837,865,984 | 1,893,212,160 |
+| Write bytes per logical byte | 9.02 | 4.45 |
+| First closed store, bytes | 1,141,141,504 | 1,088,471,040 |
+| Native index, bytes | 863,330,304 | 866,193,408 |
+| Peak daemon RSS, bytes | 354,660,352 | 379,199,488 |
+| Memory high events | 4,816 | 3,924 |
+| OOM kills / build poll timeouts | 0 / 0 | 0 / 0 |
+
+Throughput increased 3.75-fold and the daemon wrote 50.7% fewer bytes. The whole
+closed store shrank by 52,670,464 bytes while its native index grew by 2,863,104
+bytes. The WAL measured after the separate offline audit occupied 167,936
+baseline bytes and 172,032 candidate bytes. Peak daemon RSS increased by 6.9%.
+
+The first observed candidate IVF covered 6,142 vectors. Later samples covered
+12,286, 18,429, 24,573 and subsequent checkpoints. At closure, every native
+index reported zero unindexed rows. Each candidate generation used 65 ranges
+over 131,078 sequences. The baseline used one completion per sequence and
+generation. [Paired 65,536-source receipt](65536-r4.json)
+
+## Recovering the interrupted 65,536-source store
+
+The fragment-group recovery build reopened a fresh copy of the earlier failed
+store under the same model identity, with 65,530 vectors published and no
+active IVF. It replayed the single remaining embedding and checked its input and
+returned float32 vector against the pinned last source row. The job reached its
+new target of 131,995 sequences in 5.15 seconds. Live native coverage advanced
+from zero through 15,871 and 48,124 to all 65,531 vectors. Sampled peak daemon
+RSS was 365,629,440 bytes. Cgroup peak was 538,112,000 bytes with 1,491 high
+events, zero OOM kills and zero timed-out polls.
+
+An independent process reopen passed the eight scoped hybrid revision witnesses.
+The closed audit checked both generations against each covered authority
+sequence. It found 65 ranges and 917 individual completions for lexical, and
+64 ranges and 923 individual completions for vector. All six native indexes
+reported zero uncovered rows. [Recovery receipt](65536-r5-recovery.json)

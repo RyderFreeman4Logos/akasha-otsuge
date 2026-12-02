@@ -1,0 +1,148 @@
+{
+  "auditor_sha256": "d42eb2240166b22bbc774a06f8eed95e6729f663f34b813c2e26aa27ba4e162f",
+  "baseline_trial": "65536-r1-interrupted",
+  "candidate_commit": "d072a4a",
+  "candidate_sha256": "5b0296fa758ae34437902ae92b30c08b16c7cd874ab6db199606e5504a4f816c",
+  "cgroup_peak": 538112000,
+  "closed_authority_and_native_indexes": {
+    "mode": "mixed",
+    "tables": [
+      {
+        "coverage": {
+          "body_idx": {
+            "indexed_rows": 65536,
+            "unindexed_rows": 0
+          },
+          "key_idx": {
+            "indexed_rows": 65536,
+            "unindexed_rows": 0
+          },
+          "scope_idx": {
+            "indexed_rows": 65536,
+            "unindexed_rows": 0
+          }
+        },
+        "generation": "lexical-icu-v1",
+        "indexed": 65536,
+        "individual_completions": 917,
+        "memories": 65536,
+        "native_index": "FTS",
+        "native_version": 270,
+        "range_records": 65,
+        "sequences": 131995
+      },
+      {
+        "coverage": {
+          "key_idx": {
+            "indexed_rows": 65531,
+            "unindexed_rows": 0
+          },
+          "scope_idx": {
+            "indexed_rows": 65531,
+            "unindexed_rows": 0
+          },
+          "vector_idx": {
+            "indexed_rows": 65531,
+            "unindexed_rows": 0
+          }
+        },
+        "generation": "90f5ebd27407f080d8a516f2a95eb10126a27949797862cd6740575490a07fc0",
+        "indexed": 65531,
+        "individual_completions": 923,
+        "memories": 65536,
+        "native_index": "IVF_FLAT",
+        "native_version": 281,
+        "range_records": 64,
+        "sequences": 131995
+      }
+    ]
+  },
+  "daemon_peak_rss": 365629440,
+  "embedding_requests": 1,
+  "generation": "90f5ebd27407f080d8a516f2a95eb10126a27949797862cd6740575490a07fc0",
+  "input_pair_sha256": "10a4bb03c212f501f7b7714d15c51b9fa04c1698e4541dca77101da94ddec6a3",
+  "job_poll_timeouts": 0,
+  "last_cgroup_events": {
+    "high": "1491",
+    "low": "0",
+    "max": "0",
+    "oom": "0",
+    "oom_group_kill": "0",
+    "oom_kill": "0"
+  },
+  "native_coverage_samples_sha256": "fd4dca534f74e6fb292082f352e42974db129691f08b76343500da108fc458c9",
+  "native_ivf_coverage": [
+    [
+      0.028722872026264668,
+      65531,
+      0,
+      65531
+    ],
+    [
+      1.0481398049741983,
+      65531,
+      15871,
+      49660
+    ],
+    [
+      2.0726199904456735,
+      65531,
+      48124,
+      17407
+    ],
+    [
+      3.0887331971898675,
+      65531,
+      65531,
+      0
+    ]
+  ],
+  "original_lexical_rows": 65536,
+  "original_vector_rows": 65530,
+  "raw_receipt_sha256": "247d6f6c78697a065f77a0edf23cf918f8a56c6e7aa0008a4b63fafdc6ec5a93",
+  "recovery_seconds": 5.147765862755477,
+  "reopened_scope_witnesses": [
+    {
+      "id": "corpus/c630b209953b543d18c7e949b9a1393bb679f1f6bda2effe33a70cb02fa9e68b/0",
+      "partition": "p0",
+      "revision": 25
+    },
+    {
+      "id": "corpus/38a7a78f7607aef0d9b1bda44236beac00552b52e9aaa7d970ace96246dcfaf5/0",
+      "partition": "p1",
+      "revision": 15
+    },
+    {
+      "id": "corpus/bdb21f0bcd4f419d56bc4da11e4c713f6000c17230176e8399d39fdc0056aeb5/0",
+      "partition": "p2",
+      "revision": 23
+    },
+    {
+      "id": "corpus/5371417ee325fda6ba0845a58c5bee0d88800b17b30b4da0bba59fa6a93f40de/0",
+      "partition": "p3",
+      "revision": 3
+    },
+    {
+      "id": "corpus/7297cef3a6cadf4583edafed3df69276e0aba0a15b566abea186b00885d03486/0",
+      "partition": "p4",
+      "revision": 17
+    },
+    {
+      "id": "corpus/5e9fd0ca6892032814273ef9cc8a4165a240e2fd8f85a80b77f4ba99a0272b94/0",
+      "partition": "p5",
+      "revision": 21
+    },
+    {
+      "id": "corpus/8ce36a62b5684232b6bb9605c61cafa0c054d54ed49e8ed86085e3008ba73896/0",
+      "partition": "p6",
+      "revision": 7
+    },
+    {
+      "id": "corpus/c9238fbb456d1feb1bf986ed57d07c91b1b852d2cbf3870901ef9c5f5b0cd6fe/0",
+      "partition": "p7",
+      "revision": 5
+    }
+  ],
+  "samples_sha256": "c44c253a758479eb8a33d2b044f52f5574def2ca86a3ddd18262dc7bb21cbe34",
+  "target": 131995
+}
