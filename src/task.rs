@@ -254,14 +254,14 @@ impl TaskManager {
 									// nothing that moves tables down: a merge within the bottom
 									// level can be picked again for as long as that level is over
 									// its target, and is left to the next wakeup.
-									if !merged {
-										break;
-									}
-									// The single-thread runtime also owns memtable flushes and shutdown.
+									// Let the owner runtime flush and handle shutdown.
 									tokio::task::yield_now().await;
 									if stop_flag.load(Ordering::SeqCst) {
 										signal.end();
 										break 'task;
+									}
+									if !merged {
+										break;
 									}
 									retry_wait = COMPACTION_RETRY_MIN;
 								}
@@ -454,6 +454,7 @@ mod tests {
 		/// The merges the strategy would still pick: a call of `compact` that succeeds runs one
 		/// of them, and reports that it merged tables while there was one when it picked
 		level_backlog: AtomicUsize,
+		wake_during_compaction: std::sync::Mutex<Option<Arc<super::TaskSignal>>>,
 		error_handler: Arc<BackgroundErrorHandler>,
 	}
 
@@ -482,6 +483,7 @@ mod tests {
 				level_failures: AtomicUsize::new(0),
 				level_failure_is_fatal: AtomicBool::new(false),
 				level_backlog: AtomicUsize::new(0),
+				wake_during_compaction: Default::default(),
 				error_handler: Arc::new(BackgroundErrorHandler::new()),
 			}
 		}
@@ -556,6 +558,9 @@ mod tests {
 			}
 
 			self.level_attempts.fetch_add(1, Ordering::SeqCst);
+			if let Some(signal) = self.wake_during_compaction.lock().unwrap().take() {
+				signal.wake();
+			}
 			if let Some(error) = self.next_level_error() {
 				return Err(error);
 			}
@@ -740,6 +745,20 @@ mod tests {
 		}
 		tasks.stop().await;
 		assert!(core.level_backlog.load(Ordering::SeqCst) > 0);
+	}
+
+	#[test(tokio::test(flavor = "current_thread"))]
+	async fn stop_can_run_before_a_retained_level_wakeup() {
+		let core = Arc::new(MockCoreInner::with_delays(0, 0));
+		let tasks =
+			TaskManager::new(core.clone(), Arc::new(Options::default()), test_write_stall());
+		*core.wake_during_compaction.lock().unwrap() = Some(tasks.level.clone());
+		tasks.wake_up_level();
+		while core.level_attempts.load(Ordering::SeqCst) == 0 {
+			tokio::task::yield_now().await;
+		}
+		tasks.stop().await;
+		assert_eq!(core.level_attempts.load(Ordering::SeqCst), 1);
 	}
 
 	/// One wakeup runs every merge the strategy finds, not only the first: the merge that would
