@@ -81,7 +81,7 @@ and its expected revision.
 The tool returns the Grill job or the correction receipt. A correction waits briefly for the updated decision to be indexed. A succeeded sync is ready for recall. If `sync_pending` is true, run the returned `resume_command` argument list to wait for the same revision and sync job. A failed sync includes `sync_error`. Read the candidates
 with `akasha-otsuge grill answers JOB_ID`. In a later task, use
 `akasha-otsuge decision recall QUERY --project PROJECT --idempotency-key ID`
-to retrieve current decisions.
+to retrieve current decisions. Apply an active choice when its scope and conditions fit the task. A later correction can supersede the initial Grill recommendation. When original evidence matters, the recall result gives exact source IDs, revisions and byte ranges.
 
 In Codex, run `akasha-otsuge current-turn`, then pass its invocation ID to
 `akasha-otsuge grill start` or `akasha-otsuge decision correct` in the

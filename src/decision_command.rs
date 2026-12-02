@@ -107,7 +107,9 @@ fn checked_result(result: &Value) -> Result<Value> {
             let revision = memory["revision"]["commit_seq"].as_u64().ok_or(Error("PROTOCOL_INVALID"))?;
             let id = memory["revision"]["key"]["id"].as_str().ok_or(Error("PROTOCOL_INVALID"))?;
             Ok(json!({"memory_id":id,"revision":revision,"kind":draft["kind"],"claim":draft["claim"],
-                "authority":record["authority"],"conditions":draft["conditions"],"assumptions":draft["assumptions"],
+                "authority":record["authority"],"lifecycle":record["lifecycle"],"origin":record["provenance"]["origin"],
+                "previous_revision":memory["previous"],"source_spans":draft["source_spans"],
+                "conditions":draft["conditions"],"assumptions":draft["assumptions"],
                 "scope":draft["scope"],"valid_from_ms":draft["valid_from_ms"],"valid_until_ms":draft["valid_until_ms"]}))
         }).collect()
     };

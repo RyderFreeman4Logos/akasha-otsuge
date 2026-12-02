@@ -56,7 +56,7 @@ The daemon appends the original correction as evidence, checks the expected revi
 akasha-otsuge decision recall 'spreadsheet export format' --project cache-reports --idempotency-key lookup-43
 ```
 
-The command waits for search and checks that each selected revision is still applicable under the current grant before returning its claim, scope, conditions and assumptions. Use a fresh key to include newly indexed decisions. If a selected revision has changed, the command returns `STALE_RECALL`. Read the current revision before editing code and verify each affected consumer. Historical receipts remain available through `receipt replay`. See [search coverage](retrieval.md#query-and-authority).
+The command waits for search and checks that each selected revision is still applicable under the current grant before returning its claim, scope, conditions and assumptions. Use a fresh key to include newly indexed decisions. If a selected revision has changed, the command returns `STALE_RECALL`. Use the current claim where its scope and conditions apply, then verify each affected consumer. A revision with `origin: memory_edit` may retain assumptions from the earlier discussion. Use its `source_spans` to read exact evidence when an assumption conflicts with the current claim. Run `akasha-otsuge show EVENT_ID --revision REVISION --range START END` using the four values in that span. Historical receipts remain available through `receipt replay`. See [search coverage](retrieval.md#query-and-authority).
 
 ## Ask a configured Runner to investigate
 

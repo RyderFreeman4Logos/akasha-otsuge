@@ -264,6 +264,15 @@ fn bound_correction_is_idempotent_and_scoped_and_recall_reads_the_synced_revisio
     assert_eq!(selected["revision"], corrected["revision"]);
     assert_eq!(selected["conditions"], json!(["Linux"]));
     assert_eq!(selected["claim"], args[7]);
+    assert_eq!(selected["origin"], "memory_edit");
+    assert_eq!(selected["lifecycle"], "active");
+    assert_eq!(
+        selected["previous_revision"],
+        before.parse::<u64>().unwrap()
+    );
+    for span in captured["data"]["sources"].as_array().unwrap() {
+        assert!(selected["source_spans"].as_array().unwrap().contains(span));
+    }
     // Seed two historical sync outcomes and replay the original committed correction.
     use akasha_otsuge::storage::{Change, CommitRequest, RecordKey, RecordKind, Storage};
     use sha2::{Digest, Sha256};
