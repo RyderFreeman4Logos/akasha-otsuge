@@ -171,3 +171,12 @@ The closed audit checked both generations against each covered authority
 sequence. It found 65 ranges and 917 individual completions for lexical, and
 64 ranges and 923 individual completions for vector. All six native indexes
 reported zero uncovered rows. [Recovery receipt](65536-r5-recovery.json)
+
+The same recovery build also indexed a fresh 8,192-source store in 98.01 seconds
+(83.59 rows/s, 937 embedding requests, 262,852,608 write bytes, and 4.94
+writes per logical byte). Peak RSS was 334,479,360 bytes, with zero high events,
+OOM kills or timed-out polls. The frozen controller validated the source,
+closed seed, baseline binary, seeder, auditor and the previously completed
+reverse-order baseline receipt before reuse. All eight reopened witnesses and
+both complete ledger and native coverage checks passed.
+[Final-build recheck with reused baseline](8192-r5-reused-baseline.json)
