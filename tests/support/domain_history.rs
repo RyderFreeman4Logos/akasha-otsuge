@@ -1067,6 +1067,14 @@ async fn receipt_replays_exact_bytes_after_replacement_index_switch_and_reopen()
         (a, a)
     );
     assert_eq!(first.data.record.storage_format, 2);
+    let manifest: toml::Value = toml::from_str(include_str!("../../Cargo.toml")).unwrap();
+    let revision = manifest["dependencies"]["surrealkv"]["rev"]
+        .as_str()
+        .unwrap();
+    assert_eq!(
+        first.data.record.storage_engine,
+        format!("surrealkv-1.0.0@{revision}")
+    );
     assert_eq!(first.retrieval_mode, RetrievalMode::ReceiptReplay);
     let mut conflicting = draft.clone();
     conflicting.output.push('!');
