@@ -5,6 +5,31 @@ use crate::domain::{
 use crate::grill::{Choice, Role};
 
 impl Service {
+    pub(in crate::daemon) async fn grill_answers(&self, id: &str) -> Result<Value> {
+        let _guard = self.admission.lock().await;
+        let (revision, job) = self.job(id)?;
+        self.require_local_job(id)?;
+        self.authorize_job(&job)?;
+        let plan = job.grill_plan.as_ref().ok_or(Error("INVALID_REQUEST"))?;
+        let mut result = json!({"job_id":id,"state":job.state,"error":job.error});
+        if job.state == "succeeded" {
+            let discussion = self.grill_checkpoint(&job, revision)?;
+            result["questions"] = json!(discussion.questions);
+            result["sources"] = json!(plan.sources);
+            for role in [Role::Expert, Role::Reviewer] {
+                if let Some(step) = discussion.latest(role) {
+                    let key = if role == Role::Expert {
+                        "expert"
+                    } else {
+                        "reviewer"
+                    };
+                    result[key] = json!(step.report.answers);
+                }
+            }
+        }
+        Ok(result)
+    }
+
     pub(in crate::daemon) async fn choose_grill(
         self: &Arc<Self>,
         choice: Choice,

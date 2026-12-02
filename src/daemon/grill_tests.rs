@@ -165,6 +165,11 @@ fn grill_saved_response_and_partial_candidates_survive_sigkill_without_new_start
             assert!(service.claim("crash", 0).await.unwrap());
             service.clone().execute_job("crash".into()).await.unwrap();
             let recovered = service.job("crash").unwrap().1;
+            let answers = service.grill_answers("crash").await.unwrap();
+            assert_eq!(answers["expert"][0]["claim"], "Use keyword search offline.");
+            assert_eq!(answers["sources"][0]["event_id"], "evidence");
+            assert_eq!(answers["questions"][0]["id"], "q");
+            assert!(answers.get("reviewer").is_none());
             assert_eq!(recovered.state, "succeeded", "{:?}", recovered.error);
             assert_eq!(recovered.started_at_ms, original.started_at_ms);
             assert_eq!(

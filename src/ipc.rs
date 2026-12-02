@@ -166,6 +166,22 @@ pub enum Command {
         plan: crate::extraction::Plan,
         idempotency_key: String,
     },
+    GrillStart {
+        invocation_id: String,
+        project: Option<String>,
+        question: Option<String>,
+        idempotency_key: String,
+    },
+    GrillAnswers {
+        job_id: String,
+    },
+    DecisionCorrect {
+        invocation_id: String,
+        memory_id: String,
+        expected_revision: u64,
+        claim: String,
+        idempotency_key: String,
+    },
     GrillRun {
         plan: crate::grill::Plan,
         idempotency_key: String,

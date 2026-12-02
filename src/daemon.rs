@@ -230,6 +230,32 @@ impl Service {
                 idempotency_key,
             } => self.review_preview(&decision, &idempotency_key).await,
             Command::ReviewApply { .. } => Err(Error("REVIEW_OPERATOR_REQUIRED")),
+            Command::GrillStart {
+                invocation_id,
+                project,
+                question,
+                idempotency_key,
+            } => {
+                self.start_bound_grill(&invocation_id, project, question, idempotency_key)
+                    .await
+            }
+            Command::GrillAnswers { job_id } => self.grill_answers(&job_id).await,
+            Command::DecisionCorrect {
+                invocation_id,
+                memory_id,
+                expected_revision,
+                claim,
+                idempotency_key,
+            } => {
+                self.correct_decision(
+                    invocation_id,
+                    memory_id,
+                    expected_revision,
+                    claim,
+                    idempotency_key,
+                )
+                .await
+            }
             Command::GrillRun {
                 plan,
                 idempotency_key,

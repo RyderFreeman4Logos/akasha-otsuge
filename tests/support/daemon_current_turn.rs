@@ -26,11 +26,8 @@ fn write_rows(path: &std::path::Path, rows: &[Value]) {
 }
 
 const TEXT: &str = "先读这段。\n第二行\n  café  ";
-fn content(kind: &str) -> Value {
-    json!([{"type":kind,"text":"先读这段。\n第二行"},{"type":kind,"text":"  café  "}])
-}
-
-fn current_event(daemon: &Daemon, host: &str) -> Value {
+fn current_event(daemon: &Daemon, host: &str, parts: [&str; 2]) -> Value {
+    let content = |kind: &str| json!([{"type":kind,"text":parts[0]},{"type":kind,"text":parts[1]}]);
     let home = &daemon.root;
     let binary = home.join(host);
     let path = home.join(format!("{host}.jsonl"));
@@ -144,7 +141,7 @@ fn current_turn_reads_four_native_captures_without_creating_a_job() {
     let jobs = daemon.cli(&["job", "list"])["data"].clone();
     let mut requests = Vec::new();
     for host in ["pi", "codex", "claude", "hermes"] {
-        let event = current_event(&daemon, host);
+        let event = current_event(&daemon, host, ["先读这段。\n第二行", "  café  "]);
         let response = native(&daemon, host, event.clone());
         let turn = &response["data"];
         assert_eq!(turn["text"], TEXT, "{host}: {response}");
@@ -174,4 +171,79 @@ fn current_turn_reads_four_native_captures_without_creating_a_job() {
             "{host}"
         );
     }
+}
+
+#[test]
+fn bound_correction_is_idempotent_and_scoped_and_recall_reads_the_synced_revision() {
+    use akasha_otsuge::{config::ReviewMode, domain::MemoryKind};
+    let mut daemon = Daemon::new();
+    let before = super::review_tests::seed_memory(
+        &daemon,
+        ReviewMode::Automatic,
+        "format",
+        MemoryKind::Decision,
+        super::extraction_tests::scope(),
+        "Use JSON for the spreadsheet.",
+    );
+    daemon.configure(&format!(
+        "[access]\nread_roots=[{:?}]\n[review]\nmode='automatic'\n",
+        daemon.root
+    ));
+    daemon.start();
+    let event = current_event(
+        &daemon,
+        "pi",
+        ["Use TSV for the spreadsheet.", "Keep JSON for clients."],
+    );
+    let captured = native(&daemon, "pi", event);
+    let id = captured["data"]["invocation_id"].as_str().unwrap();
+    let before = before.to_string();
+    let args = [
+        "decision",
+        "correct",
+        id,
+        "format",
+        "--revision",
+        &before,
+        "--claim",
+        "Use TSV for the spreadsheet and JSON for clients.",
+        "--idempotency-key",
+        "correct-format",
+    ];
+    let corrected = daemon.cli(&args)["data"].clone();
+    assert_eq!(corrected["sync_state"], "succeeded");
+    assert_eq!(corrected["authority"], "delegated_approved");
+    assert_eq!(daemon.cli(&args)["data"], corrected);
+    let mut conflict = args;
+    conflict[9] = "different-key";
+    let failed = daemon.command().args(conflict).output().unwrap();
+    assert!(!failed.status.success());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&failed.stderr).unwrap()["error"]["code"],
+        "REVISION_CONFLICT"
+    );
+    let recall = daemon.cli(&[
+        "decision",
+        "recall",
+        "spreadsheet",
+        "--project",
+        "alpha",
+        "--idempotency-key",
+        "read-format",
+    ]);
+    let result = &recall["data"]["result"];
+    let selected = ["items", "rules"]
+        .into_iter()
+        .flat_map(|name| result[name].as_array().unwrap())
+        .find(|item| item["memory_id"] == "format")
+        .unwrap();
+    assert_eq!(selected["revision"], corrected["revision"]);
+    assert_eq!(selected["conditions"], json!(["Linux"]));
+    assert_eq!(selected["claim"], args[7]);
+    daemon.cli(&["access", "revoke"]);
+    let denied = daemon.command().args(args).output().unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&denied.stderr).unwrap()["error"]["code"],
+        "READ_DENIED"
+    );
 }
