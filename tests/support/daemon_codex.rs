@@ -950,6 +950,7 @@ fn consult_recognizes_full_context_read_across_pages_and_keeps_holes() {
 fn consult_conclusions_validate_evidence_no_hit_conditions_and_conflicts() {
     for scenario in [
         "conclusion_found",
+        "conclusion_applicability",
         "conclusion_no_hit",
         "conclusion_forged",
         "conclusion_conflict",
@@ -968,14 +969,17 @@ fn consult_conclusions_validate_evidence_no_hit_conditions_and_conflicts() {
             assert!(Instant::now() < end);
             std::thread::sleep(Duration::from_millis(10));
         };
-        if matches!(scenario, "conclusion_found" | "conclusion_context_gap") {
+        if matches!(
+            scenario,
+            "conclusion_applicability" | "conclusion_context_gap"
+        ) {
             assert_eq!(
                 result["answer"],
                 "The evidence records the decision. Its implementation has not been verified."
             );
         }
         match scenario {
-            "conclusion_found" => {
+            "conclusion_found" | "conclusion_applicability" => {
                 assert_eq!(result["status"], "found", "{result}");
                 assert_eq!(result["gaps"], json!([]));
                 assert_eq!(result["evidence"].as_array().unwrap().len(), 1);
