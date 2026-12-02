@@ -1,5 +1,5 @@
 use std::collections::VecDeque;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, TryLockError};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -380,12 +380,28 @@ impl<R: Send + Sync + 'static> ConfigManager<R> {
             .state
             .lock()
             .map_err(|_| ConfigError::invalid("reload", "configuration manager unavailable"))?;
+        Ok(self.status_with(&state))
+    }
+
+    /// IPC reads must not block a runtime worker while a configuration commit is persisting.
+    pub(crate) fn try_status(&self) -> Result<Option<Value>, ConfigError> {
+        match self.state.try_lock() {
+            Ok(state) => Ok(Some(self.status_with(&state))),
+            Err(TryLockError::WouldBlock) => Ok(None),
+            Err(TryLockError::Poisoned(_)) => Err(ConfigError::invalid(
+                "reload",
+                "configuration manager unavailable",
+            )),
+        }
+    }
+
+    fn status_with(&self, state: &State) -> Value {
         let active = self.pin();
-        Ok(json!({
+        json!({
             "active_generation": active.generation,
             "effective": active.resolved.diagnostic(),
             "pending": state.pending.as_ref().map(|(g, c)| json!({ "generation": g, "desired": c.diagnostic() })),
             "revision_log": state.history,
-        }))
+        })
     }
 }

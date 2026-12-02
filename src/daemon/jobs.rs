@@ -120,6 +120,70 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn config_reads_during_admission_and_durable_reload() {
+        let (fixture, service, _) = fixture("config-readback", "").await;
+        let socket = fixture.0.join("run/socket");
+        let (listener, _owner) = listen(&socket).unwrap();
+        let call = async |command| {
+            let request = Request {
+                protocol_version: ipc::VERSION,
+                request_id: "config-read".into(),
+                deadline_ms: None,
+                command,
+            };
+            let handle = async {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                service.connection(&mut stream).await.unwrap();
+            };
+            tokio::time::timeout(Duration::from_secs(2), async {
+                tokio::join!(handle, ipc::call(&socket, &request))
+                    .1
+                    .unwrap()
+            })
+            .await
+            .expect("config read stalled")
+        };
+
+        let original = call(Command::ConfigStatus).await["data"].clone();
+        assert_eq!(original["active_generation"], 1);
+        {
+            let _maintenance = service.admission.lock().await;
+            assert_eq!(call(Command::ConfigStatus).await["data"], original);
+            assert_eq!(
+                call(Command::ConfigShow).await["data"],
+                original["effective"]
+            );
+        }
+
+        let (entered, committing) = tokio::sync::oneshot::channel();
+        let (release, hold) = std::sync::mpsc::channel();
+        let worker = service.clone();
+        let reload = tokio::task::spawn_blocking(move || {
+            worker.config.reload_committing(
+                "[runtime]\nmemory_budget_mib=512",
+                None,
+                |_| Ok(()),
+                |_| {
+                    entered.send(()).unwrap();
+                    hold.recv_timeout(Duration::from_secs(5)).unwrap();
+                    Err(())
+                },
+            )
+        });
+        committing.await.unwrap();
+        let busy = call(Command::ConfigStatus).await;
+        assert_eq!(busy["error"]["code"], "RESOURCE_BUSY");
+        assert_eq!(busy["error"]["retry_when"], "capacity_available");
+        assert_eq!(
+            call(Command::ConfigShow).await["data"],
+            original["effective"]
+        );
+        release.send(()).unwrap();
+        assert_eq!(reload.await.unwrap().unwrap_err().field, "commit");
+        assert_eq!(call(Command::ConfigStatus).await["data"], original);
+    }
+
+    #[tokio::test]
     async fn budget_transition_keeps_busy_replies_during_native_open() {
         let (fixture, service, _) =
             fixture("reopen-native-hold", "[runtime]\nmemory_budget_mib=2048\n").await;

@@ -284,8 +284,8 @@ impl Service {
                 self.stop.notify_one();
                 Ok(json!({"state":"draining"}))
             }
-            Command::ConfigStatus => self.config_status().await,
-            Command::ConfigShow => Ok(self.config_status().await?["effective"].clone()),
+            Command::ConfigStatus => self.config.try_status()?.ok_or(Error("RESOURCE_BUSY")),
+            Command::ConfigShow => Ok(self.config.pin().resolved().diagnostic()),
             Command::Claude { event } => self.claude(event).await,
             Command::ConfigValidate => self.validate(),
             Command::ConfigReload => self.reload().await,
