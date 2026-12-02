@@ -8,8 +8,94 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
 
 pub const VERSION: u32 = 1;
+pub const INDEX_NOT_READY_HELP: &str = "The index is unavailable. To retrieve existing choices, run index sync with a fresh idempotency key, wait for its job, then retry the search with a new key. To make a new decision, use grillme with an optional query for the question.";
 pub const MAX_MESSAGE: usize = 2 * 1024 * 1024;
 pub const TRANSPORT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Follow an authorized job read with bounded backoff. Preserve the last state on timeout.
+pub async fn wait_job<F: Future<Output = Result<Value>> + Send>(
+    timeout: Duration,
+    mut read: impl FnMut() -> F + Send,
+) -> Result<Value> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    let mut delay = Duration::from_millis(100);
+    loop {
+        let mut response = read().await?;
+        if response.get("error").is_some() {
+            return Ok(response);
+        }
+        match response["data"]["state"].as_str() {
+            Some("succeeded" | "failed" | "cancelled") => return Ok(response),
+            Some("queued" | "running") => (),
+            _ => return Err(Error("PROTOCOL_INVALID")),
+        }
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            response["error"] = json!({"code":"WAIT_TIMEOUT"});
+            return Ok(response);
+        }
+        tokio::time::sleep_until(deadline.min(now + delay)).await;
+        delay = (delay * 2).min(Duration::from_secs(2));
+    }
+}
+
+/// Project a grant-checked search onto the fields used by decision clients.
+pub fn checked_decision_result(result: &Value) -> Result<Value> {
+    if result["retrieval_mode"] != "checked_selection" || !result["checked_at_seq"].is_u64() {
+        return Err(Error("PROTOCOL_INVALID"));
+    }
+    let raw = result["output"].as_str().ok_or(Error("PROTOCOL_INVALID"))?;
+    let output: Value = serde_json::from_str(raw).map_err(|_| Error("PROTOCOL_INVALID"))?;
+    let selections = |name: &str| -> Result<Vec<Value>> {
+        let rows = output[name].as_array().ok_or(Error("PROTOCOL_INVALID"))?;
+        rows.iter().map(|item| {
+            let memory = &item["memory"];
+            let revision = &memory["revision"];
+            let record = &memory["record"];
+            let draft = &record["draft"];
+            let id = revision["key"]["id"].as_str().ok_or(Error("PROTOCOL_INVALID"))?;
+            let seq = revision["commit_seq"].as_u64().ok_or(Error("PROTOCOL_INVALID"))?;
+            Ok(json!({
+                "memory_id": id, "revision": seq, "kind": draft["kind"], "claim": draft["claim"],
+                "authority": record["authority"], "lifecycle": record["lifecycle"],
+                "origin": record["provenance"]["origin"], "previous_revision": memory["previous"],
+                "source_spans": draft["source_spans"], "conditions": draft["conditions"],
+                "assumptions": draft["assumptions"], "scope": draft["scope"],
+                "valid_from_ms": draft["valid_from_ms"], "valid_until_ms": draft["valid_until_ms"]
+            }))
+        }).collect()
+    };
+    Ok(json!({
+        "receipt_id": result["receipt_id"], "checked_at_seq": result["checked_at_seq"],
+        "search_read_seq": result["search_read_seq"], "status": output["status"],
+        "coverage": output["coverage"], "items": selections("items")?, "rules": selections("rules")?
+    }))
+}
+
+/// A failed follow-up read cannot undo a committed correction.
+pub fn update_correction_sync(receipt: &mut Value, read: Result<Value>) {
+    let response = match read {
+        Ok(response) => response,
+        Err(error) => {
+            receipt["sync_error"] = json!(error.0);
+            return;
+        }
+    };
+    let state = response["data"]["state"].as_str();
+    if let Some(state) = state {
+        receipt["sync_state"] = json!(state);
+    }
+    if let Some(code) = response["error"]["code"].as_str() {
+        receipt["sync_error"] = json!(code);
+        if code == "WAIT_TIMEOUT" {
+            receipt["sync_pending"] = json!(true);
+        }
+    } else if matches!(state, Some("failed" | "cancelled")) {
+        receipt["sync_error"] = json!(response["data"]["error"].as_str().unwrap_or("JOB_FAILED"));
+    } else if state.is_none() {
+        receipt["sync_error"] = json!("PROTOCOL_INVALID");
+    }
+}
 
 #[derive(Clone, Copy, Debug)]
 pub struct Error(pub &'static str);
@@ -164,6 +250,22 @@ pub enum Command {
     },
     ExtractionRun {
         plan: crate::extraction::Plan,
+        idempotency_key: String,
+    },
+    GrillStart {
+        invocation_id: String,
+        project: Option<String>,
+        question: Option<String>,
+        idempotency_key: String,
+    },
+    GrillAnswers {
+        job_id: String,
+    },
+    DecisionCorrect {
+        invocation_id: String,
+        memory_id: String,
+        expected_revision: u64,
+        claim: String,
         idempotency_key: String,
     },
     GrillRun {

@@ -4,6 +4,7 @@ use std::process::ExitCode;
 
 use akasha_otsuge::config::{self, Paths};
 use akasha_otsuge::ipc::{self, Command, Error, Request, Result};
+mod decision_command;
 mod outcome_command;
 
 const HELP: &str = "akasha-otsuge — local, traceable cross-agent memory
@@ -34,9 +35,13 @@ Commands:
   model run PLAN_JSON --idempotency-key ID
   extract run PLAN_JSON --idempotency-key ID
   grill run PLAN_JSON --idempotency-key ID
+  grill start INVOCATION_ID [--project PROJECT] [--question TEXT] --idempotency-key ID
+  grill answers JOB_ID
   grill choose JOB_ID QUESTION_ID expert|reviewer --reason TEXT --idempotency-key ID
   grill resume JOB_ID --idempotency-key ID
   index sync --idempotency-key ID
+  decision correct INVOCATION_ID MEMORY_ID --revision NUMBER --claim TEXT --idempotency-key ID
+  decision recall QUERY (--project PROJECT | --scope JSON_FILE) --idempotency-key ID
   index rebuild --idempotency-key ID
   index status [--build-epoch]
   search QUERY --scope JSON_FILE --idempotency-key ID
@@ -448,6 +453,56 @@ async fn execute(args: Vec<std::ffi::OsString>) -> Result<u8> {
             },
             idempotency_key: (*id).into(),
         }),
+        ["grill", "start", invocation, args @ ..] => {
+            let flags = options(args, &["--project", "--question", "--idempotency-key"])?;
+            Some(Command::GrillStart {
+                invocation_id: (*invocation).into(),
+                project: flags.get("--project").map(|s| (*s).into()),
+                question: flags.get("--question").map(|s| (*s).into()),
+                idempotency_key: (*flags
+                    .get("--idempotency-key")
+                    .ok_or(Error("INVALID_ARGUMENT"))?)
+                .into(),
+            })
+        }
+        ["grill", "answers", id] => Some(Command::GrillAnswers {
+            job_id: (*id).into(),
+        }),
+        ["decision", "correct", invocation, memory, args @ ..] => {
+            let flags = options(args, &["--revision", "--claim", "--idempotency-key"])?;
+            Some(Command::DecisionCorrect {
+                invocation_id: (*invocation).into(),
+                memory_id: (*memory).into(),
+                expected_revision: number(
+                    flags.get("--revision").ok_or(Error("INVALID_ARGUMENT"))?,
+                )?,
+                claim: (*flags.get("--claim").ok_or(Error("INVALID_ARGUMENT"))?).into(),
+                idempotency_key: (*flags
+                    .get("--idempotency-key")
+                    .ok_or(Error("INVALID_ARGUMENT"))?)
+                .into(),
+            })
+        }
+        [
+            "decision",
+            "recall",
+            query,
+            "--project",
+            project,
+            "--idempotency-key",
+            id,
+        ] => Some(Command::RetrievalRun {
+            plan: akasha_otsuge::retrieval::Request::Search {
+                query: (*query).into(),
+                scope: akasha_otsuge::domain::Scope {
+                    user: format!("uid:{}", rustix::process::geteuid().as_raw()),
+                    project: Some((*project).into()),
+                    branch_or_version: None,
+                    session: None,
+                },
+            },
+            idempotency_key: (*id).into(),
+        }),
         ["grill", "resume", previous, "--idempotency-key", id] => Some(Command::GrillResume {
             job_id: (*previous).into(),
             idempotency_key: (*id).into(),
@@ -498,15 +553,24 @@ async fn execute(args: Vec<std::ffi::OsString>) -> Result<u8> {
             plan: akasha_otsuge::retrieval::Request::Rebuild,
             idempotency_key: (*id).into(),
         }),
-        ["search", query, "--scope", scope, "--idempotency-key", id] => {
-            let input = config::read_file(std::path::Path::new(scope))?;
-            if input.len() > 4096 {
-                return Err(Error("MESSAGE_TOO_LARGE"));
+        ["search", query, "--scope", file, "--idempotency-key", id]
+        | [
+            "decision",
+            "recall",
+            query,
+            "--scope",
+            file,
+            "--idempotency-key",
+            id,
+        ] => {
+            let scope: akasha_otsuge::domain::Scope = json_file_limit(file, 4096)?;
+            if command[0] == "decision" && scope.project.is_none() {
+                return Err(Error("INVALID_ARGUMENT"));
             }
             Some(Command::RetrievalRun {
                 plan: akasha_otsuge::retrieval::Request::Search {
                     query: (*query).into(),
-                    scope: serde_json::from_str(&input)?,
+                    scope,
                 },
                 idempotency_key: (*id).into(),
             })
@@ -870,6 +934,13 @@ async fn execute(args: Vec<std::ffi::OsString>) -> Result<u8> {
         } else {
             ipc::call(&socket, &request).await?
         };
+        let response = decision_command::finish(
+            &socket,
+            command.as_slice(),
+            response,
+            resolved.timeouts().workflow,
+        )
+        .await?;
         let code = response.get("error").and_then(|e| e["code"].as_str());
         if replay && code.is_none() {
             return Ok(0);

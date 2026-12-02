@@ -86,12 +86,17 @@ pub(crate) fn read_current_turn(store: &Storage, invocation: &Invocation) -> Sto
                     json!({"invocation_id":invocation.id(),"text":text,"sources":event.normalized}),
                 );
             }
-            let tool_name = if invocation.id().starts_with("current-turn/") {
+            let tool_name = if invocation.id().starts_with("current-turn/decision/") {
+                "akasha_decision"
+            } else if invocation.id().starts_with("current-turn/") {
                 "akasha_current_turn"
             } else {
                 "akasha_consult"
             };
             let tip = (depth == 0).then_some((call, tool_name));
+            if depth == 0 && tool_name == "akasha_decision" {
+                verify_recorded_action(host, &raw, call, invocation.id())?;
+            }
             if !continuation(host, &raw, meta.visibility, turn, tip) {
                 return Err(unavailable());
             }
@@ -154,6 +159,53 @@ fn plain_user_text(host: Host, raw: &Value, turn: &str) -> Option<String> {
         .map(|b| (b["type"] == kind).then(|| b["text"].as_str()).flatten())
         .collect::<Option<Vec<_>>>()
         .map(|texts| texts.join("\n"))
+}
+
+fn verify_recorded_action(
+    host: Host,
+    raw: &Value,
+    call: &str,
+    invocation: &str,
+) -> StorageResult<()> {
+    let unavailable = || StorageError::new("BINDING_UNAVAILABLE");
+    let blocks = match host {
+        Host::Hermes => &raw["tool_calls"],
+        Host::Pi | Host::ClaudeCode => &raw["message"]["content"],
+        Host::Codex => return Err(unavailable()),
+    };
+    let mut matches = blocks
+        .as_array()
+        .ok_or_else(unavailable)?
+        .iter()
+        .filter(|block| block["id"].as_str() == Some(call));
+    let block = matches.next().ok_or_else(unavailable)?;
+    if matches.next().is_some() {
+        return Err(StorageError::new("CALLER_AMBIGUOUS"));
+    }
+    let action: super::CallerDecision = match host {
+        Host::Pi if block["type"] == "toolCall" && block["name"] == "akasha_decision" => {
+            serde_json::from_value(block["arguments"].clone())
+        }
+        Host::ClaudeCode
+            if block["type"] == "tool_use" && block["name"] == "mcp__akasha-otsuge__decision" =>
+        {
+            serde_json::from_value(block["input"].clone())
+        }
+        Host::Hermes
+            if block["type"] == "function" && block["function"]["name"] == "akasha_decision" =>
+        {
+            serde_json::from_str(
+                block["function"]["arguments"]
+                    .as_str()
+                    .ok_or_else(unavailable)?,
+            )
+        }
+        _ => return Err(unavailable()),
+    }
+    .map_err(|_| unavailable())?;
+    action
+        .verify_action(invocation)
+        .map_err(|_| StorageError::new("BINDING_CONFLICT"))
 }
 
 fn continuation(
@@ -221,6 +273,8 @@ fn continuation(
                             Host::ClaudeCode => {
                                 name == if expected == "akasha_consult" {
                                     "mcp__akasha-otsuge__consult"
+                                } else if expected == "akasha_decision" {
+                                    "mcp__akasha-otsuge__decision"
                                 } else {
                                     "mcp__akasha-otsuge__current_turn"
                                 }
@@ -235,6 +289,43 @@ fn continuation(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn historical_decision_ids_reject_changed_arguments_in_each_native_format() {
+        use crate::adapter::CallerDecision;
+        let original =
+            json!({"action":"correct","memory_id":"format","revision":2,"claim":"Use TSV"});
+        let action: CallerDecision = serde_json::from_value(original.clone()).unwrap();
+        let operation = action.operation().unwrap();
+        let mut edited = original.clone();
+        edited["claim"] = json!("Use CSV");
+        for (host, native_host) in [
+            (Host::Pi, "pi"),
+            (Host::Hermes, "hermes"),
+            (Host::ClaudeCode, "claude"),
+        ] {
+            let invocation = operation.invocation_id(format!("{native_host}/historical-call"));
+            let message = |args: &Value| match host {
+                Host::Pi => {
+                    json!({"message":{"content":[{"type":"toolCall","id":"call","name":"akasha_decision","arguments":args}]}})
+                }
+                Host::Hermes => {
+                    json!({"tool_calls":[{"type":"function","id":"call","function":{"name":"akasha_decision","arguments":args.to_string()}}]})
+                }
+                Host::ClaudeCode => {
+                    json!({"message":{"content":[{"type":"tool_use","id":"call","name":"mcp__akasha-otsuge__decision","input":args}]}})
+                }
+                Host::Codex => unreachable!(),
+            };
+            verify_recorded_action(host, &message(&original), "call", &invocation).unwrap();
+            assert_eq!(
+                verify_recorded_action(host, &message(&edited), "call", &invocation)
+                    .unwrap_err()
+                    .code,
+                "BINDING_CONFLICT"
+            );
+        }
+    }
 
     #[test]
     fn pi_user_originals_require_plain_text_and_contiguous_tool_calls() {

@@ -138,7 +138,7 @@ impl CallerAdapter for PiCaller {
                 source: r.source.clone(),
                 event_id: format!("entry:{}", c.turn_id),
             };
-            let native_paths = if operation == CallerOperation::CurrentTurn {
+            let native_paths = if operation != CallerOperation::Consult {
                 vec![r.transcript.clone(), r.agent_dir.clone()]
             } else {
                 vec![]

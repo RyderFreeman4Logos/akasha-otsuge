@@ -53,6 +53,8 @@ async function ensureRegistration($, state, seen = new Set()) {
 
 export function register(on) {
   on('session.start', async ($, e, next) => {
+    await $.tool.register({name:'decision', description:'Recall an existing project decision using action recall with project and query. Use grillme for a new unattended decision, with optional project and query (the design question). Apply a user correction with correct, memory_id, revision and claim.',
+      inputSchema:{type:'object',required:['action'],properties:{action:{enum:['recall','grillme','correct']},project:{type:'string'},query:{type:'string'},memory_id:{type:'string'},revision:{type:'integer',minimum:1},claim:{type:'string'}},additionalProperties:false},isDeferred:false});
     await $.tool.register({name:'current_turn', description:'Read the original user text and verified source spans for this native turn.', inputSchema:{type:'object',properties:{},additionalProperties:false},isDeferred:false});
     await $.tool.register({name:'consult',
       description:'Consult saved user context. A pending result contains a durable job_id; retrieve it with akasha-otsuge consult show JOB_ID or cancel with akasha-otsuge job cancel JOB_ID.',
@@ -92,7 +94,7 @@ export function register(on) {
   });
   on('classic.SubagentStop', async ($, e, next) => {await sync($, children.get(e.agent_id)); return next(e);});
   on('classic.SessionEnd', async ($, e, next) => {await sync($, root); return next(e);});
-  for (const op of ['current_turn','consult']) on('tool.call', {tool: 'mcp__akasha-otsuge__' + op}, async ($, e, next) => {
+  for (const op of ['decision','current_turn','consult']) on('tool.call', {tool: 'mcp__akasha-otsuge__' + op}, async ($, e, next) => {
     if (e.hint != null && (typeof e.hint !== 'string' || [...e.hint].length > 512)) return {deny:'INVALID_ARGUMENT'};
     // Freeze the event fence before any await can allow another turn to advance it.
     const selected = e.agentId ? children.get(e.agentId) : root;
@@ -105,9 +107,10 @@ export function register(on) {
     if (cwd !== caller.cwd) return {deny: 'BINDING_UNAVAILABLE'};
     await ensureRegistration($, caller);
     if (root !== generation) return {deny: 'BINDING_UNAVAILABLE'};
-    const result = await send($, {op, ...(op === 'consult' ? {args:{hint:e.hint ?? null}} : {}), call:{
+    const action=op === 'decision' ? Object.fromEntries(['action','project','query','memory_id','revision','claim'].filter(key=>Object.hasOwn(e,key)).map(key=>[key,e[key]])) : undefined;
+    const result = await send($, {op, ...(action ? {action} : {}), ...(op === 'consult' ? {args:{hint:e.hint ?? null}} : {}), call:{
       registration:caller.registration, session_id:caller.session, agent_id:caller.agent || null,
       turn_id:caller.turn, tool_call_id:e.tool_use_id, cursor:caller.cursor, tip:caller.tip}});
-    return {result:JSON.stringify(op === 'current_turn' ? {schema_version:1,data:result} : result)};
+    return {result:JSON.stringify(op === 'consult' ? result : {schema_version:1,data:result})};
   }).catch(() => ({deny: 'BINDING_UNAVAILABLE'}));
 }

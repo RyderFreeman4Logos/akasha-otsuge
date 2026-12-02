@@ -25,6 +25,12 @@ pub enum NativeEvent {
         home: PathBuf,
         call: HermesCall,
     },
+    Decision {
+        binary: PathBuf,
+        home: PathBuf,
+        call: HermesCall,
+        action: crate::adapter::CallerDecision,
+    },
     Consult {
         binary: PathBuf,
         home: PathBuf,

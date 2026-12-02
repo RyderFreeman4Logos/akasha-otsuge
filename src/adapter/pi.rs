@@ -30,6 +30,11 @@ pub enum NativeEvent {
         registration: String,
         call: PiCall,
     },
+    Decision {
+        registration: String,
+        call: PiCall,
+        action: crate::adapter::CallerDecision,
+    },
     Consult {
         registration: String,
         call: PiCall,

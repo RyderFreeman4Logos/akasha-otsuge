@@ -26,11 +26,8 @@ fn write_rows(path: &std::path::Path, rows: &[Value]) {
 }
 
 const TEXT: &str = "先读这段。\n第二行\n  café  ";
-fn content(kind: &str) -> Value {
-    json!([{"type":kind,"text":"先读这段。\n第二行"},{"type":kind,"text":"  café  "}])
-}
-
-fn current_event(daemon: &Daemon, host: &str) -> Value {
+fn current_event(daemon: &Daemon, host: &str, parts: [&str; 2]) -> Value {
+    let content = |kind: &str| json!([{"type":kind,"text":parts[0]},{"type":kind,"text":parts[1]}]);
     let home = &daemon.root;
     let binary = home.join(host);
     let path = home.join(format!("{host}.jsonl"));
@@ -144,7 +141,7 @@ fn current_turn_reads_four_native_captures_without_creating_a_job() {
     let jobs = daemon.cli(&["job", "list"])["data"].clone();
     let mut requests = Vec::new();
     for host in ["pi", "codex", "claude", "hermes"] {
-        let event = current_event(&daemon, host);
+        let event = current_event(&daemon, host, ["先读这段。\n第二行", "  café  "]);
         let response = native(&daemon, host, event.clone());
         let turn = &response["data"];
         assert_eq!(turn["text"], TEXT, "{host}: {response}");
@@ -189,12 +186,553 @@ fn current_turn_reads_four_native_captures_without_creating_a_job() {
 }
 
 #[test]
+fn bound_correction_is_idempotent_and_scoped_and_recall_reads_the_synced_revision() {
+    use akasha_otsuge::{config::ReviewMode, domain::MemoryKind};
+    let mut daemon = Daemon::new();
+    let before = super::review_tests::seed_memory(
+        &daemon,
+        ReviewMode::Automatic,
+        "format",
+        MemoryKind::Decision,
+        super::extraction_tests::scope(),
+        "Use JSON for the spreadsheet.",
+    );
+    let settings = format!(
+        "[access]\nread_roots=[{:?}]\n[review]\nmode='automatic'\n",
+        daemon.root
+    );
+    daemon.configure(&settings);
+    daemon.start();
+    let event = current_event(
+        &daemon,
+        "pi",
+        ["Use TSV for the spreadsheet.", "Keep JSON for clients."],
+    );
+    let captured = native(&daemon, "pi", event);
+    let id = captured["data"]["invocation_id"].as_str().unwrap();
+    let before = before.to_string();
+    let args = [
+        "decision",
+        "correct",
+        id,
+        "format",
+        "--revision",
+        &before,
+        "--claim",
+        "Use TSV for the spreadsheet and JSON for clients.",
+        "--idempotency-key",
+        "correct-format",
+    ];
+    daemon.configure(&format!("{settings}[runtime]\npaused=true\n"));
+    daemon.cli(&["config", "reload"]);
+    let paused = daemon.command().args(args).output().unwrap();
+    assert!(!paused.status.success());
+    let partial: Value = serde_json::from_slice(&paused.stderr).unwrap();
+    assert_eq!(partial["error"]["code"], "RESOURCE_BUSY");
+    assert_eq!(partial["data"]["sync_state"], "not_queued");
+    assert!(partial["data"]["revision"].is_u64());
+    daemon.configure(&settings);
+    daemon.cli(&["config", "reload"]);
+    let corrected = daemon.cli(&args)["data"].clone();
+    assert_eq!(corrected["revision"], partial["data"]["revision"]);
+    assert_eq!(corrected["sync_state"], "succeeded");
+    assert_eq!(corrected["authority"], "delegated_approved");
+    assert_eq!(daemon.cli(&args)["data"], corrected);
+    let mut conflict = args;
+    conflict[9] = "different-key";
+    let failed = daemon.command().args(conflict).output().unwrap();
+    assert!(!failed.status.success());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&failed.stderr).unwrap()["error"]["code"],
+        "REVISION_CONFLICT"
+    );
+    let recall = daemon.cli(&[
+        "decision",
+        "recall",
+        "spreadsheet",
+        "--project",
+        "alpha",
+        "--idempotency-key",
+        "read-format",
+    ]);
+    let result = &recall["data"]["result"];
+    let selected = ["items", "rules"]
+        .into_iter()
+        .flat_map(|name| result[name].as_array().unwrap())
+        .find(|item| item["memory_id"] == "format")
+        .unwrap();
+    assert_eq!(selected["revision"], corrected["revision"]);
+    assert_eq!(selected["conditions"], json!(["Linux"]));
+    assert_eq!(selected["claim"], args[7]);
+    assert_eq!(selected["origin"], "memory_edit");
+    assert_eq!(selected["lifecycle"], "active");
+    let scope_path = daemon.root.join("scope.json");
+    let mut scope = extraction_tests::scope();
+    let scoped_read = [
+        "decision",
+        "recall",
+        "spreadsheet",
+        "--scope",
+        scope_path.to_str().unwrap(),
+        "--idempotency-key",
+        "file-format",
+    ];
+    std::fs::write(&scope_path, serde_json::to_vec(&scope).unwrap()).unwrap();
+    let file_read = daemon.cli(&scoped_read);
+    let checked = &file_read["data"]["result"];
+    assert!(checked["checked_at_seq"].is_u64());
+    assert!(
+        ["items", "rules"]
+            .into_iter()
+            .flat_map(|k| checked[k].as_array().unwrap())
+            .any(|item| item["memory_id"] == "format" && item["revision"] == corrected["revision"])
+    );
+    scope.branch_or_version = Some("release".into());
+    scope.session = Some("s1".into());
+    std::fs::write(&scope_path, serde_json::to_vec(&scope).unwrap()).unwrap();
+    let mut narrow = scoped_read;
+    narrow[6] = "narrow-format";
+    daemon.cli(&narrow);
+    assert_eq!(
+        daemon.cli(&["job", "show", "narrow-format"])["data"]["retrieval_plan"]["scope"],
+        json!(scope)
+    );
+    scope.project = None;
+    std::fs::write(&scope_path, serde_json::to_vec(&scope).unwrap()).unwrap();
+    assert_eq!(command_error(&daemon, &narrow), "INVALID_ARGUMENT");
+    assert_eq!(
+        selected["previous_revision"],
+        before.parse::<u64>().unwrap()
+    );
+    for span in captured["data"]["sources"].as_array().unwrap() {
+        assert!(selected["source_spans"].as_array().unwrap().contains(span));
+    }
+    // Seed two historical sync outcomes and replay the original committed correction.
+    use akasha_otsuge::storage::{Change, CommitRequest, RecordKey, RecordKind, Storage};
+    use sha2::{Digest, Sha256};
+    let hash = |id: &str| akasha_otsuge::capture::encode_hex(&Sha256::digest(id.as_bytes()));
+    let sync = corrected["sync_job_id"].as_str().unwrap();
+    let retry = format!("decision-sync/retry/{}", hash(sync));
+    daemon.cli(&["daemon", "stop"]);
+    daemon.wait();
+    extraction_tests::runtime().block_on(async {
+        let store = Storage::open(&extraction_tests::storage_config(&daemon))
+            .await
+            .unwrap();
+        let job_key = |id: &str| RecordKey {
+            kind: RecordKind::Job,
+            id: format!("daemon-job/{}", hash(id)),
+        };
+        let first = store.current(&job_key(sync)).unwrap().unwrap();
+        let mut job: Value = serde_json::from_str(&first.content).unwrap();
+        job["retrieval_target_seq"] = json!(0);
+        let stale = Change {
+            key: first.key,
+            expected_revision: Some(first.commit_seq),
+            content: job.to_string(),
+        };
+        job["id"] = json!(retry);
+        job["state"] = json!("failed");
+        job["error"] = json!("INDEX_UNAVAILABLE");
+        job["result"] = Value::Null;
+        store
+            .commit(&CommitRequest {
+                request_id: "seed-terminal-syncs".into(),
+                config_generation: 1,
+                policy_revision: None,
+                changes: vec![
+                    stale,
+                    Change {
+                        key: job_key(&retry),
+                        expected_revision: None,
+                        content: job.to_string(),
+                    },
+                ],
+            })
+            .await
+            .unwrap();
+        store.close().await.unwrap();
+    });
+    daemon.start();
+    let exhausted = daemon.command().args(args).output().unwrap();
+    assert!(!exhausted.status.success());
+    let exhausted: Value = serde_json::from_slice(&exhausted.stderr).unwrap();
+    assert_eq!(exhausted["error"]["code"], "INDEX_UNAVAILABLE");
+    assert_eq!(exhausted["data"]["sync_recovery"], "new_index_sync");
+    assert_eq!(exhausted["data"]["sync_job_id"], retry);
+    assert_eq!(exhausted["data"]["revision"], corrected["revision"]);
+    daemon.cli(&["access", "revoke"]);
+    let denied = daemon.command().args(args).output().unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&denied.stderr).unwrap()["error"]["code"],
+        "READ_DENIED"
+    );
+}
+
+fn native_decision(daemon: &Daemon, host: &str, action: &Value) -> Value {
+    let mut event = current_event(
+        daemon,
+        host,
+        ["Use TSV for the spreadsheet.", "Keep JSON for clients."],
+    );
+    let path = daemon.root.join(format!("{host}.jsonl"));
+    let text = std::fs::read_to_string(&path).unwrap();
+    if host == "hermes" {
+        let mut export: Value = serde_json::from_str(&text).unwrap();
+        let function = export["messages"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .filter_map(|m| m.get_mut("tool_calls")?.as_array_mut())
+            .flatten()
+            .find(|call| call["id"] == "call_alpha")
+            .unwrap();
+        function["function"]["name"] = json!("akasha_decision");
+        function["function"]["arguments"] = json!(action.to_string());
+        std::fs::write(&path, export.to_string()).unwrap();
+    } else {
+        let mut rows = lines(&text);
+        let block = rows
+            .iter_mut()
+            .filter_map(|r| r.get_mut("message")?.get_mut("content")?.as_array_mut())
+            .flatten()
+            .find(|block| {
+                matches!(
+                    block["name"].as_str(),
+                    Some("akasha_current_turn" | "mcp__akasha-otsuge__current_turn")
+                )
+            })
+            .unwrap();
+        if host == "pi" {
+            block["name"] = json!("akasha_decision");
+            block["arguments"] = action.clone();
+        } else {
+            block["name"] = json!("mcp__akasha-otsuge__decision");
+            block["input"] = action.clone();
+        }
+        write_rows(&path, &rows);
+    }
+    event["op"] = json!("decision");
+    event["action"] = action.clone();
+    event
+}
+
+#[test]
+fn native_decision_recall_returns_the_checked_project_choice_without_starting_a_grill() {
+    use akasha_otsuge::{config::ReviewMode, domain::MemoryKind};
+    for host in ["pi", "hermes", "claude"] {
+        let mut daemon = Daemon::new();
+        let revision = super::review_tests::seed_memory(
+            &daemon,
+            ReviewMode::Automatic,
+            "format",
+            MemoryKind::Decision,
+            extraction_tests::scope(),
+            "Use TSV for operations.",
+        );
+        daemon.configure(&format!("[access]\nread_roots=[{:?}]\n", daemon.root));
+        daemon.start();
+        daemon.cli(&["index", "sync", "--idempotency-key", "seed-sync"]);
+        assert_eq!(
+            extraction_tests::finished(&daemon, "seed-sync")["state"],
+            "succeeded"
+        );
+        let action = json!({"action":"recall","project":"alpha","query":"operations"});
+        let event = native_decision(&daemon, host, &action);
+        let mut changed = event.clone();
+        changed["action"]["project"] = json!("other");
+        assert_eq!(
+            native(&daemon, host, changed)["error"]["code"],
+            "BINDING_CONFLICT"
+        );
+        let mut read = native(&daemon, host, event.clone());
+        if let Some(command) = read["data"]["resume_command"].as_array() {
+            let id = read["data"]["job_id"].as_str().unwrap();
+            assert_eq!(
+                command,
+                json!(["akasha-otsuge", "job", "show", id, "--check-selected"])
+                    .as_array()
+                    .unwrap()
+            );
+            assert_eq!(
+                extraction_tests::finished(&daemon, id)["state"],
+                "succeeded"
+            );
+            read = native(&daemon, host, event.clone());
+        }
+        assert_eq!(read["data"]["state"], "succeeded", "{host}: {read}");
+        let result = &read["data"]["result"];
+        assert!(result["checked_at_seq"].is_u64());
+        let selected = ["items", "rules"]
+            .into_iter()
+            .flat_map(|k| result[k].as_array().unwrap())
+            .find(|r| r["memory_id"] == "format")
+            .unwrap();
+        assert_eq!(selected["revision"], revision);
+        assert_eq!(selected["claim"], "Use TSV for operations.");
+        let jobs = daemon.cli(&["job", "list"]);
+        assert!(
+            jobs["data"]["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|j| j["grill_plan"].is_null() && j["consult_plan"].is_null())
+        );
+        daemon.cli(&["access", "revoke"]);
+        assert_eq!(native(&daemon, host, event)["error"]["code"], "READ_DENIED");
+    }
+}
+
+#[test]
+fn native_decisions_check_recorded_arguments_and_return_a_fresh_revision() {
+    use akasha_otsuge::{config::ReviewMode, domain::MemoryKind};
+    for host in ["pi", "hermes", "claude"] {
+        let mut daemon = Daemon::new();
+        let before = super::review_tests::seed_memory(
+            &daemon,
+            ReviewMode::Automatic,
+            "format",
+            MemoryKind::Decision,
+            super::extraction_tests::scope(),
+            "Use JSON for the spreadsheet.",
+        );
+        daemon.configure(&format!(
+            "[access]\nread_roots=[{:?}]\n[review]\nmode='automatic'\n",
+            daemon.root
+        ));
+        daemon.start();
+        let action = json!({"action":"correct","memory_id":"format","revision":before,"claim":"Use TSV for the spreadsheet and JSON for clients."});
+        let event = native_decision(&daemon, host, &action);
+        let mut other = event.clone();
+        other["action"]["claim"] = json!("Use YAML instead.");
+        let denied = native(&daemon, host, other);
+        assert_eq!(
+            denied["error"]["code"], "BINDING_CONFLICT",
+            "{host}: {denied}"
+        );
+        assert_eq!(
+            daemon.cli(&["memory", "export", "format"])["data"]["revision"]["commit_seq"],
+            before
+        );
+        let accepted = native(&daemon, host, event.clone());
+        let mut receipt = accepted["data"].clone();
+        let old_id = accepted["data"]["invocation_id"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{host}: {accepted}"));
+        let original_key = accepted["data"]["patch_id"].as_str().unwrap();
+        let expected_rev = before.to_string();
+        let args = [
+            "decision",
+            "correct",
+            old_id,
+            "format",
+            "--revision",
+            &expected_rev,
+            "--claim",
+            action["claim"].as_str().unwrap(),
+            "--idempotency-key",
+            original_key,
+        ];
+        assert_eq!(daemon.cli(&args)["data"]["revision"], receipt["revision"]);
+        let mut other_key = args;
+        other_key[9] = "different-key";
+        assert_eq!(command_error(&daemon, &other_key), "BINDING_CONFLICT");
+        let mut changed_claim = args;
+        changed_claim[7] = "Silently change a second decision.";
+        assert_eq!(command_error(&daemon, &changed_claim), "BINDING_CONFLICT");
+        assert_eq!(
+            command_error(
+                &daemon,
+                &["grill", "start", old_id, "--idempotency-key", original_key]
+            ),
+            "BINDING_CONFLICT"
+        );
+
+        assert_eq!(
+            receipt["authority"], "delegated_approved",
+            "{host}: {accepted}"
+        );
+        if receipt["sync_pending"] == true {
+            let args = receipt["resume_command"].as_array().unwrap()[1..]
+                .iter()
+                .map(|word| word.as_str().unwrap())
+                .collect::<Vec<_>>();
+            receipt = daemon.cli(&args)["data"].clone();
+        }
+        assert_eq!(receipt["sync_state"], "succeeded", "{host}: {receipt}");
+        let fresh = daemon.cli(&[
+            "decision",
+            "recall",
+            "spreadsheet",
+            "--project",
+            "alpha",
+            "--idempotency-key",
+            "fresh-format",
+        ]);
+        let result = &fresh["data"]["result"];
+        let selected = ["items", "rules"]
+            .into_iter()
+            .flat_map(|kind| result[kind].as_array().unwrap())
+            .find(|r| r["memory_id"] == "format")
+            .unwrap();
+        assert_eq!(selected["revision"], receipt["revision"]);
+        assert_eq!(selected["claim"], action["claim"]);
+        assert_eq!(
+            native(&daemon, host, event.clone())["data"]["revision"],
+            receipt["revision"]
+        );
+        let different_root = daemon.root.join("other");
+        std::fs::create_dir(&different_root).unwrap();
+        daemon.configure(&format!(
+            "[access]\nread_roots=[{different_root:?}]\n[review]\nmode='automatic'\n"
+        ));
+        daemon.cli(&["config", "reload"]);
+        assert_eq!(command_error(&daemon, &args), "READ_DENIED");
+        daemon.cli(&["access", "revoke"]);
+        assert_eq!(native(&daemon, host, event)["error"]["code"], "READ_DENIED");
+    }
+}
+
+#[test]
+fn native_grillme_binds_its_question_and_keeps_the_original_source() {
+    const ORIGINAL: &str = "Use TSV for the spreadsheet.\nKeep JSON for clients.";
+    for query in [None, Some("How should we format the report?")] {
+        let mut daemon = Daemon::new();
+        let binary = daemon.root.join("codex");
+        executable::write(
+            &binary,
+            include_str!("../fixtures/codex/0.164.0/runner_host.py"),
+        );
+        std::fs::write(daemon.root.join("scenario"), "grill").unwrap();
+        daemon.configure(&format!("[access]\nread_roots=[{root:?}]\n[executors.design]\nkind='codex'\nbinary={binary:?}\nnative_home={root:?}\n[grill]\ninterviewer='design'\nexpert='design'\nreviewer='design'\nmax_runner_starts=1\n",root=daemon.root));
+        daemon.start();
+        let mut action = json!({"action":"grillme","project":"alpha"});
+        if let Some(question) = query {
+            action["query"] = json!(question);
+        }
+        let event = native_decision(&daemon, "pi", &action);
+        let response = native(&daemon, "pi", event.clone());
+        let id = response["data"]["job_id"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{response}"));
+        assert_eq!(native(&daemon, "pi", event)["data"]["job_id"], id);
+        let job = daemon.cli(&["job", "show", id]);
+        let plan = &job["data"]["grill_plan"];
+        assert_eq!(plan["question"], query.unwrap_or(ORIGINAL));
+        let sources = plan["sources"].as_array().unwrap();
+        assert_eq!(sources.len(), 1);
+        let source = &sources[0];
+        assert_eq!(source["start"], 0);
+        assert_eq!(source["end"], ORIGINAL.len());
+        let bytes = daemon.cli(&[
+            "show",
+            source["event_id"].as_str().unwrap(),
+            "--revision",
+            &source["revision"].to_string(),
+            "--range",
+            "0",
+            &source["end"].to_string(),
+        ]);
+        assert_eq!(bytes["data"]["output"], ORIGINAL);
+        let invocation = response["data"]["invocation_id"].as_str().unwrap();
+        assert_eq!(
+            command_error(
+                &daemon,
+                &[
+                    "grill",
+                    "start",
+                    invocation,
+                    "--project",
+                    "alpha",
+                    "--question",
+                    "A different question",
+                    "--idempotency-key",
+                    id
+                ]
+            ),
+            "BINDING_CONFLICT"
+        );
+    }
+}
+
+#[test]
+fn recall_on_a_fresh_index_explains_how_to_retry() {
+    let mut daemon = Daemon::new();
+    daemon.configure(&format!("[access]\nread_roots=[{:?}]\n", daemon.root));
+    daemon.start();
+    let action = json!({"action":"recall","project":"alpha","query":"format"});
+    let event = native_decision(&daemon, "pi", &action);
+    let mut read = native(&daemon, "pi", event.clone());
+    if read["data"]["resume_command"].is_array() {
+        extraction_tests::finished(&daemon, read["data"]["job_id"].as_str().unwrap());
+        read = native(&daemon, "pi", event);
+    }
+    assert_eq!(read["data"]["error"], "INDEX_NOT_READY", "{read}");
+    assert_eq!(
+        read["data"]["message"],
+        akasha_otsuge::ipc::INDEX_NOT_READY_HELP
+    );
+    let output = daemon
+        .command()
+        .args([
+            "decision",
+            "recall",
+            "format",
+            "--project",
+            "alpha",
+            "--idempotency-key",
+            "new-search",
+        ])
+        .output()
+        .unwrap();
+    let failed: Value = serde_json::from_slice(&output.stderr).unwrap();
+    assert!(!output.status.success());
+    assert_eq!(failed["error"]["code"], "INDEX_NOT_READY");
+    assert_eq!(failed["error"]["message"], read["data"]["message"]);
+}
+
+fn command_error(daemon: &Daemon, args: &[&str]) -> String {
+    let result = daemon.command().args(args).output().unwrap();
+    assert!(!result.status.success(), "{args:?}");
+    serde_json::from_slice::<Value>(&result.stderr).unwrap()["error"]["code"]
+        .as_str()
+        .unwrap()
+        .into()
+}
+
+#[test]
+fn a_persisted_consult_binding_cannot_authorize_a_current_turn_action() {
+    let mut daemon = Daemon::new();
+    daemon.configure(&format!("[access]\nread_roots=[{:?}]\n", daemon.root));
+    daemon.start();
+    let mut event = current_event(&daemon, "pi", ["Original", "source"]);
+    let path = daemon.root.join("pi.jsonl");
+    let native_rows = std::fs::read_to_string(&path)
+        .unwrap()
+        .replace("akasha_current_turn", "akasha_consult");
+    std::fs::write(path, native_rows).unwrap();
+    event["op"] = json!("bind");
+    let result = native(&daemon, "pi", event);
+    let id = result["data"]["invocation_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{result}"));
+    assert!(id.starts_with("pi/"));
+    assert_eq!(
+        command_error(
+            &daemon,
+            &["grill", "start", id, "--idempotency-key", "legacy-action"]
+        ),
+        "BINDING_UNAVAILABLE"
+    );
+}
+
+#[test]
 fn consult_job_original_keeps_the_four_registered_native_anchors() {
     for host in ["pi", "codex", "claude", "hermes"] {
         let mut daemon = Daemon::new();
         daemon.configure(&format!("[access]\nread_roots=[{:?}]\n", daemon.root));
         daemon.start();
-        let mut event = current_event(&daemon, host);
+        let mut event = current_event(&daemon, host, ["先读这段。\n第二行", "  café  "]);
         let path = daemon.root.join(format!("{host}.jsonl"));
         let native_call = std::fs::read_to_string(&path)
             .unwrap()
