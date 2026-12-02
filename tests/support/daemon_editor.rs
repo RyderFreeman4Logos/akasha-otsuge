@@ -32,6 +32,62 @@ fn finished(daemon: &Daemon, id: &str) -> Value {
 }
 
 #[test]
+fn editor_guide_shows_the_job_returned_on_submission() {
+    let (daemon, _, bound) =
+        super::codex_tests::consult_fixture_with("editor_environment", |root| {
+            editor_config(root, "automatic")
+        });
+    let input = feedback(
+        &daemon,
+        &bound,
+        akasha_otsuge::ipc::now_ms().unwrap() + 60_000,
+    );
+    std::fs::write(
+        daemon.root.join("feedback.json"),
+        serde_json::to_vec(&input).unwrap(),
+    )
+    .unwrap();
+    let guide = include_str!("../../docs/editor.md");
+    let section = guide
+        .split_once("## Ask a configured Runner to investigate")
+        .unwrap()
+        .1;
+    let example = section
+        .split_once("```sh\n")
+        .unwrap()
+        .1
+        .split_once("\n```")
+        .unwrap()
+        .0;
+    executable::write(
+        &daemon.root.join("akasha-otsuge"),
+        "#!/bin/sh\nexec \"$GUIDE_APP\" --config \"$GUIDE_CONFIG\" \"$@\"\n",
+    );
+    let mut path = vec![daemon.root.clone()];
+    path.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap()));
+    let output = Command::new("sh")
+        .args(["-eu", "-c", example])
+        .env("PATH", std::env::join_paths(path).unwrap())
+        .env("GUIDE_APP", BIN)
+        .env("GUIDE_CONFIG", daemon.root.join("config.toml"))
+        .current_dir(&daemon.root)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    let shown: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let id = shown["data"]["id"].as_str().unwrap();
+    assert_eq!(
+        shown["data"]["consult_plan"]["invocation_id"],
+        input["invocation_id"]
+    );
+    assert_eq!(finished(&daemon, id)["state"], "succeeded");
+}
+
+#[test]
 fn editor_refuses_unread_unlisted_scope_and_forged_changes_and_keeps_nonmemory_failures() {
     for (case, error) in [
         ("editor_unread", "INSUFFICIENT_EVIDENCE"),

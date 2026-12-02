@@ -35,14 +35,18 @@ class PackageGuideTests(unittest.TestCase):
                          actual + padding)
         self.assertEqual(release.package_markdown(body, "docs/install.md", members, paths, base, "abc123"), body)
 
-    def test_claude_guide_publishes_the_native_compatibility_receipt(self):
-        guide = "docs/adapters.md"
-        text = (release.ROOT / guide).read_text()
+    def test_guides_publish_repository_receipts_at_the_package_revision(self):
         files = {path: "blob" for path in release.output("git", "ls-files").splitlines()}
         base = "https://github.com/RyderFreeman4Logos/akasha-otsuge"
-        packed = release.package_markdown(text, guide, {guide}, files, base, "qualified-revision")
-        target = "tests/fixtures/claude/2.1.322/README.md"
-        self.assertIn(f"<{base}/blob/qualified-revision/{target}>", packed)
+        receipts = {
+            "docs/adapters.md": "tests/fixtures/claude/2.1.322/README.md",
+            "docs/storage.md": "docs/benchmarks/results/mvp024-storage-pressure/completion-write-threshold.json",
+        }
+        for guide, target in receipts.items():
+            with self.subTest(guide=guide):
+                text = (release.ROOT / guide).read_text()
+                packed = release.package_markdown(text, guide, {guide}, files, base, "qualified-revision")
+                self.assertIn(f"<{base}/blob/qualified-revision/{target}>", packed)
 
     def test_missing_repository_file(self):
         text = "Guide\n\n" + release.SOURCE_LINKS + "\n[source-example]: <../missing.txt>\n"
