@@ -1,0 +1,369 @@
+{
+  "admission": {
+    "binaries": {
+      "auditor": "5d8344ce424ed47c827ae9bf563aff2cbd2ffbec7d9f5c2b638f7d5f930865ee",
+      "baseline": "2c9449408cad58b8c5deed5e0f134f186ec2caa772b0313a1f93a607dc4b2dfe",
+      "candidate": "2758d3c429acc1c4d3eab9ddc2acb3a6df4907fab80a37d559649ce9b654a453",
+      "seeder": "2f721520786b2b6a29b9c7989ef63bae8f4f4340224d2a2eff2e09ef869dd952"
+    },
+    "first": "candidate",
+    "rows": 8192,
+    "scripts": {
+      "bulk_prefix.py": "3d24a763f6028868fefb9ececf2a4efaf5e0eb11805787313dc8e2e5cda4d617",
+      "precomputed.py": "494e3afe8ea66f8084751c6231ba80aa4128f31ba899cc2aecc46519d0987cc2",
+      "prepare_corpus.py": "0218ccfe3db90314683fccf7d914290d5c2a890ba330d8933f4aed5d0d3f8e56"
+    },
+    "started_unix_s": 1796197484.6322675
+  },
+  "baseline_commit": "c46cb56d15d989b0636af3dea4c0aca0ce753b7d",
+  "candidate_commit": "18459a2",
+  "controller_commit": "daa7745",
+  "inputs": {
+    "dimensions": 1536,
+    "model": "retained-dbpedia-1536",
+    "repository": "Qdrant/dbpedia-entities-openai3-text-embedding-3-large-1536-1M",
+    "revision": "4a9731217921bc476a0f03544f11f22ae4903fa5",
+    "rows": 8192,
+    "sources": [
+      {
+        "layout": "dbpedia",
+        "path": "vectors-00000.parquet",
+        "sha256": "27519d7104c8ac6d0f51ac18e8ac23b29d67cbab8465bc3302b458ca3dcbbb78",
+        "size": 367354366
+      }
+    ]
+  },
+  "metrics": {
+    "baseline": {
+      "before_allocated_bytes": 33419264,
+      "build_poll_timeouts": 0,
+      "build_seconds": 368.50932074151933,
+      "closed_allocated_bytes": 150089728,
+      "closed_index_bytes": 108675072,
+      "closed_ledger_and_native_indexes": {
+        "mode": "incremental",
+        "tables": [
+          {
+            "coverage": {
+              "body_idx": {
+                "indexed_rows": 8192,
+                "unindexed_rows": 0
+              },
+              "key_idx": {
+                "indexed_rows": 8192,
+                "unindexed_rows": 0
+              },
+              "scope_idx": {
+                "indexed_rows": 8192,
+                "unindexed_rows": 0
+              }
+            },
+            "generation": "lexical-icu-v1",
+            "indexed": 8192,
+            "memories": 8192,
+            "native_index": "FTS",
+            "native_version": 566,
+            "range_records": 0,
+            "sequences": 16390
+          },
+          {
+            "coverage": {
+              "key_idx": {
+                "indexed_rows": 8191,
+                "unindexed_rows": 0
+              },
+              "scope_idx": {
+                "indexed_rows": 8191,
+                "unindexed_rows": 0
+              },
+              "vector_idx": {
+                "indexed_rows": 8191,
+                "unindexed_rows": 0
+              }
+            },
+            "generation": "c153d35845cdaecd5e4755a94733f8c81d0477bb65d16046f1882eb559bab38a",
+            "indexed": 8191,
+            "memories": 8192,
+            "native_index": "IVF_FLAT",
+            "native_version": 567,
+            "range_records": 0,
+            "sequences": 16390
+          }
+        ]
+      },
+      "daemon_max_rss_bytes": 265326592,
+      "embedding_requests": 3621,
+      "first_observed_ivf": {
+        "indexed_rows": 15,
+        "physical_rows": 95,
+        "seconds": 5.055616761557758,
+        "tail_rows": 80
+      },
+      "ivf_coverage_samples_sha256": "85303286ad7bcb82cfccf1b942dd7a924d224b34403c64ac19ccf45531915fc0",
+      "later_native_transactions": {
+        "lexical": {
+          "appends": [],
+          "observed_version": 18
+        },
+        "vector": {
+          "appends": [],
+          "observed_version": 17
+        }
+      },
+      "live_after_allocated_bytes": 150089728,
+      "logical_text_and_float32_bytes": 53158841,
+      "native_versions_after_first_published_prefix": {
+        "lexical": 11,
+        "vector": 10
+      },
+      "observed_native_ivf_coverage_changes": [
+        {
+          "indexed_rows": 15,
+          "physical_rows": 95,
+          "seconds": 5.055616761557758,
+          "tail_rows": 80
+        },
+        {
+          "indexed_rows": 7678,
+          "physical_rows": 7726,
+          "seconds": 347.36323651019484,
+          "tail_rows": 48
+        }
+      ],
+      "observed_pair_stream_sha256": "1a07cd9d7c4ed6cbca08b1b87dc9ed6989699825171a8486779d403ce5f8052b",
+      "pair_multiset_sha256": "a5e2c5b55a5ba0af3752cb03e17fc6d0ac8d66b39939528ed3a421953b5c74d0",
+      "peak_memory_events": {
+        "high": "0",
+        "low": "0",
+        "max": "0",
+        "oom": "0",
+        "oom_group_kill": "0",
+        "oom_kill": "0"
+      },
+      "process_write_bytes": 404758528,
+      "reopened_scope_witnesses": [
+        {
+          "id": "corpus/0d2f7283f6f37e4a7d71486b5069e0f2703b52d6407a398c4ada6031a8941f53/0",
+          "partition": "p0",
+          "revision": 25
+        },
+        {
+          "id": "corpus/51864c51c06b56496d245b2d9bce2ac5cb36fb0c2cb215134bb8412b86af3702/0",
+          "partition": "p1",
+          "revision": 15
+        },
+        {
+          "id": "corpus/d082e7af25f5a72d40bb30d819d887725ba775a6b7858600e66aa5b6ec9ca0ec/0",
+          "partition": "p2",
+          "revision": 23
+        },
+        {
+          "id": "corpus/42786ae335932a90503debab4eb6a75df2441526b3bbba76dc50d5b42f2fc18c/0",
+          "partition": "p3",
+          "revision": 3
+        },
+        {
+          "id": "corpus/9107786b86168215284a80621bff66d825b630aee2438805cce9f53b8595ad34/0",
+          "partition": "p4",
+          "revision": 17
+        },
+        {
+          "id": "corpus/ca8bbfd2606ad6972955424968cb2779f897fd8ac649797aa8588930c6ce8130/0",
+          "partition": "p5",
+          "revision": 21
+        },
+        {
+          "id": "corpus/7f1d01f4121fe06e56aa354f7c95095b5a0414492e2c356087e03f5d83d110a5/0",
+          "partition": "p6",
+          "revision": 7
+        },
+        {
+          "id": "corpus/518a5b4f9f73c4bb3e422d9fef788432cc256351b1f385dc1990a91ebb498765/0",
+          "partition": "p7",
+          "revision": 5
+        }
+      ],
+      "rows": 8192,
+      "rows_per_s": 22.230102575196604,
+      "sample_count": 367,
+      "samples_sha256": "9b80c17b0ed23431d8d1ae078888ced2151333a8c135f1307e58027cd8e7db5f",
+      "vectors": 8191,
+      "wal_bytes_after_closed_audit": 151552,
+      "write_bytes_per_logical_byte": 7.614133799493484
+    },
+    "candidate": {
+      "before_allocated_bytes": 33419264,
+      "build_poll_timeouts": 0,
+      "build_seconds": 96.79060391057283,
+      "closed_allocated_bytes": 142176256,
+      "closed_index_bytes": 108613632,
+      "closed_ledger_and_native_indexes": {
+        "mode": "bulk",
+        "tables": [
+          {
+            "coverage": {
+              "body_idx": {
+                "indexed_rows": 8192,
+                "unindexed_rows": 0
+              },
+              "key_idx": {
+                "indexed_rows": 8192,
+                "unindexed_rows": 0
+              },
+              "scope_idx": {
+                "indexed_rows": 8192,
+                "unindexed_rows": 0
+              }
+            },
+            "generation": "lexical-icu-v1",
+            "indexed": 8192,
+            "memories": 8192,
+            "native_index": "FTS",
+            "native_version": 40,
+            "range_records": 9,
+            "sequences": 16390
+          },
+          {
+            "coverage": {
+              "key_idx": {
+                "indexed_rows": 8191,
+                "unindexed_rows": 0
+              },
+              "scope_idx": {
+                "indexed_rows": 8191,
+                "unindexed_rows": 0
+              },
+              "vector_idx": {
+                "indexed_rows": 8191,
+                "unindexed_rows": 0
+              }
+            },
+            "generation": "c153d35845cdaecd5e4755a94733f8c81d0477bb65d16046f1882eb559bab38a",
+            "indexed": 8191,
+            "memories": 8192,
+            "native_index": "IVF_FLAT",
+            "native_version": 40,
+            "range_records": 9,
+            "sequences": 16390
+          }
+        ]
+      },
+      "daemon_max_rss_bytes": 332472320,
+      "embedding_requests": 937,
+      "first_observed_ivf": {
+        "indexed_rows": 6142,
+        "physical_rows": 6398,
+        "seconds": 75.62993024941534,
+        "tail_rows": 256
+      },
+      "ivf_coverage_samples_sha256": "66f1fbfca7eb985bb8611fe5287b3bd7a81041e0e9c175269bc78609a77b0115",
+      "later_native_transactions": {
+        "lexical": {
+          "appends": [
+            13,
+            14,
+            15,
+            16
+          ],
+          "observed_version": 16
+        },
+        "vector": {
+          "appends": [
+            7,
+            8,
+            9
+          ],
+          "observed_version": 9
+        }
+      },
+      "live_after_allocated_bytes": 142176256,
+      "logical_text_and_float32_bytes": 53158841,
+      "native_versions_after_first_published_prefix": {
+        "lexical": 12,
+        "vector": 6
+      },
+      "observed_native_ivf_coverage_changes": [
+        {
+          "indexed_rows": 0,
+          "physical_rows": 1279,
+          "seconds": 15.196580121293664,
+          "tail_rows": 1279
+        },
+        {
+          "indexed_rows": 6142,
+          "physical_rows": 6398,
+          "seconds": 75.62993024941534,
+          "tail_rows": 256
+        }
+      ],
+      "observed_pair_stream_sha256": "03c294b7be4497f967dcb8638db6f9183771929b3ea2370e87227de3a8bfd2e7",
+      "pair_multiset_sha256": "a5e2c5b55a5ba0af3752cb03e17fc6d0ac8d66b39939528ed3a421953b5c74d0",
+      "peak_memory_events": {
+        "high": "0",
+        "low": "0",
+        "max": "0",
+        "oom": "0",
+        "oom_group_kill": "0",
+        "oom_kill": "0"
+      },
+      "process_write_bytes": 264065024,
+      "reopened_scope_witnesses": [
+        {
+          "id": "corpus/0d2f7283f6f37e4a7d71486b5069e0f2703b52d6407a398c4ada6031a8941f53/0",
+          "partition": "p0",
+          "revision": 25
+        },
+        {
+          "id": "corpus/51864c51c06b56496d245b2d9bce2ac5cb36fb0c2cb215134bb8412b86af3702/0",
+          "partition": "p1",
+          "revision": 15
+        },
+        {
+          "id": "corpus/d082e7af25f5a72d40bb30d819d887725ba775a6b7858600e66aa5b6ec9ca0ec/0",
+          "partition": "p2",
+          "revision": 23
+        },
+        {
+          "id": "corpus/42786ae335932a90503debab4eb6a75df2441526b3bbba76dc50d5b42f2fc18c/0",
+          "partition": "p3",
+          "revision": 3
+        },
+        {
+          "id": "corpus/9107786b86168215284a80621bff66d825b630aee2438805cce9f53b8595ad34/0",
+          "partition": "p4",
+          "revision": 17
+        },
+        {
+          "id": "corpus/ca8bbfd2606ad6972955424968cb2779f897fd8ac649797aa8588930c6ce8130/0",
+          "partition": "p5",
+          "revision": 21
+        },
+        {
+          "id": "corpus/7f1d01f4121fe06e56aa354f7c95095b5a0414492e2c356087e03f5d83d110a5/0",
+          "partition": "p6",
+          "revision": 7
+        },
+        {
+          "id": "corpus/518a5b4f9f73c4bb3e422d9fef788432cc256351b1f385dc1990a91ebb498765/0",
+          "partition": "p7",
+          "revision": 5
+        }
+      ],
+      "rows": 8192,
+      "rows_per_s": 84.63631457004635,
+      "sample_count": 97,
+      "samples_sha256": "cee67dfa91c66ec531cf659b361f010dc830cb28a6507f5b07482e46b321baef",
+      "vectors": 8191,
+      "wal_bytes_after_closed_audit": 151552,
+      "write_bytes_per_logical_byte": 4.967471431515973
+    }
+  },
+  "paired_receipt_sha256": "233d69e3ae62a59711cc00338600e4ce08fa92d2ad685f5a0cd7bb7651354206",
+  "seed": {
+    "acknowledgements_sha256": "ba433b27da6e052b45ef66dcae80a97922ed46607b9d5f5a836bf5f0de822007",
+    "allocated_bytes": 33411072,
+    "indexed_text_bytes": 2833337,
+    "rows": 8192,
+    "vectors": 8191
+  }
+}

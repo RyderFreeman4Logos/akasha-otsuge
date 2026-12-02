@@ -91,3 +91,33 @@ work. Its IPC polls repeatedly timed out over a 15-minute diagnostic window.
 Cgroup memory peaked at 580,825,088 bytes, with 84,669 high events and zero OOM
 kills. The diagnostics preceded the change to bounded IVF training and append
 checkpoints. [Partial trial and recovery probe](65536-r1-interrupted.json)
+
+## 8,192-source reverse-order trial
+
+The memory-sized IVF candidate ran first. Each arm used a new independently
+allocated copy of the closed seed and requested file-cache eviction for that
+copy before starting the daemon. The source and pair multiset were the same as
+the initial trial. Both daemons passed all eight cold-reopened witnesses and the
+complete authority and six-index coverage audit.
+
+| Measurement | Baseline | Candidate |
+|---|---:|---:|
+| Index seconds | 368.51 | 96.79 |
+| Rows per second | 22.23 | 84.64 |
+| Embedding requests | 3,621 | 937 |
+| Daemon write bytes | 404,758,528 | 264,065,024 |
+| Write bytes per logical byte | 7.61 | 4.97 |
+| First closed store, bytes | 150,089,728 | 142,176,256 |
+| Native index, bytes | 108,675,072 | 108,613,632 |
+| Peak daemon RSS, bytes | 265,326,592 | 332,472,320 |
+| Memory high events / OOM kills / build poll timeouts | 0 / 0 / 0 | 0 / 0 / 0 |
+
+The candidate delivered 3.81 times the throughput with 34.8% fewer write bytes
+and 25.3% higher peak RSS. The first closed native indexes differed by 61,440
+bytes. The WAL occupied 151,552 bytes in each store after the offline audit.
+
+Before training, a live candidate sample saw 5,119 vectors and no IVF coverage.
+The next sample saw 6,142 trained vectors and 256 unindexed tail vectors at
+75.63 seconds. Its final closed IVF reported 8,191 indexed vectors and zero
+tail rows. Later lexical and vector append transactions were present after both
+watermarks had published. [Reverse-order trial receipt](8192-r4.json)
