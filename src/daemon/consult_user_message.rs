@@ -19,8 +19,44 @@ impl Service {
                 revision,
                 claim,
             } => {
-                self.correct_decision(invocation.to_owned(), memory_id, revision, claim, key)
-                    .await
+                let mut receipt = self
+                    .correct_decision(
+                        invocation.to_owned(),
+                        memory_id.clone(),
+                        revision,
+                        claim.clone(),
+                        key.clone(),
+                    )
+                    .await?;
+                let sync = receipt["sync_job_id"]
+                    .as_str()
+                    .ok_or(Error("JOB_CORRUPT"))?
+                    .to_owned();
+                let read = ipc::wait_job(Duration::from_secs(2), async || {
+                    Ok(json!({"data":self.show_job(&sync,false).await?}))
+                })
+                .await?;
+                receipt["sync_state"] = read["data"]["state"].clone();
+                if read["error"]["code"] == "WAIT_TIMEOUT" {
+                    receipt["sync_pending"] = json!(true);
+                    receipt["resume_command"] = json!([
+                        "akasha-otsuge",
+                        "decision",
+                        "correct",
+                        invocation,
+                        memory_id,
+                        "--revision",
+                        revision.to_string(),
+                        "--claim",
+                        claim,
+                        "--idempotency-key",
+                        key
+                    ]);
+                } else if matches!(read["data"]["state"].as_str(), Some("failed" | "cancelled")) {
+                    receipt["sync_error"] =
+                        json!(read["data"]["error"].as_str().unwrap_or("JOB_FAILED"));
+                }
+                Ok(receipt)
             }
         }
     }

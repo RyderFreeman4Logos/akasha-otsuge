@@ -72,7 +72,7 @@ and its expected revision.
 {"action":"correct","memory_id":"report-format","revision":7,"claim":"Use TSV for operations."}
 ```
 
-The tool returns the Grill job or the correction receipt. Read the candidates
+The tool returns the Grill job or the correction receipt. A correction waits briefly for the updated decision to be indexed. A succeeded sync is ready for recall. If `sync_pending` is true, run the returned `resume_command` argument list to wait for the same revision and sync job. A failed sync includes `sync_error`. Read the candidates
 with `akasha-otsuge grill answers JOB_ID`. In a later task, use
 `akasha-otsuge decision recall QUERY --project PROJECT --idempotency-key ID`
 to retrieve current decisions.

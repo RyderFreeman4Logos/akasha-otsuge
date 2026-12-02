@@ -11,6 +11,33 @@ pub const VERSION: u32 = 1;
 pub const MAX_MESSAGE: usize = 2 * 1024 * 1024;
 pub const TRANSPORT_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Follow an authorized job read with bounded backoff. Preserve the last state on timeout.
+pub async fn wait_job(
+    timeout: Duration,
+    mut read: impl AsyncFnMut() -> Result<Value>,
+) -> Result<Value> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    let mut delay = Duration::from_millis(100);
+    loop {
+        let mut response = read().await?;
+        if response.get("error").is_some() {
+            return Ok(response);
+        }
+        match response["data"]["state"].as_str() {
+            Some("succeeded" | "failed" | "cancelled") => return Ok(response),
+            Some("queued" | "running") => (),
+            _ => return Err(Error("PROTOCOL_INVALID")),
+        }
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            response["error"] = json!({"code":"WAIT_TIMEOUT"});
+            return Ok(response);
+        }
+        tokio::time::sleep_until(deadline.min(now + delay)).await;
+        delay = (delay * 2).min(Duration::from_secs(2));
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct Error(pub &'static str);
 pub type Result<T> = std::result::Result<T, Error>;

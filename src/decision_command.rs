@@ -1,7 +1,6 @@
 use super::*;
 use serde_json::{Value, json};
 use std::time::Duration;
-use tokio::time::Instant;
 
 pub(super) async fn finish(
     socket: &std::path::Path,
@@ -25,11 +24,9 @@ pub(super) async fn finish(
     if checked {
         response["data"] = json!({"job_id":id});
     }
-    let deadline = Instant::now() + timeout;
-    let mut delay = Duration::from_millis(100);
-    loop {
+    let read = ipc::wait_job(timeout, async || {
         let now = ipc::now_ms()?;
-        let read = ipc::call(
+        ipc::call(
             socket,
             &Request {
                 protocol_version: ipc::VERSION,
@@ -45,39 +42,34 @@ pub(super) async fn finish(
                 },
             },
         )
-        .await?;
-        if let Some(error) = read.get("error") {
-            response["error"] = error.clone();
-            return Ok(response);
-        }
-        let job = &read["data"];
-        let state = job["state"].as_str().ok_or(Error("PROTOCOL_INVALID"))?;
-        if grill {
-            response = read.clone();
-        } else if checked {
-            response["data"] = json!({"job_id":id,"state":state});
-            if state == "succeeded" {
-                response["data"]["result"] = checked_result(&job["result"])?;
-            }
-        } else {
-            response["data"]["sync_state"] = json!(state);
-        }
-        match state {
-            "succeeded" => return Ok(response),
-            "failed" | "cancelled" => {
-                response["error"] = json!({"code": job["error"].as_str().unwrap_or("JOB_FAILED")});
-                return Ok(response);
-            }
-            "queued" | "running" => (),
-            _ => return Err(Error("PROTOCOL_INVALID")),
-        }
-        if Instant::now() >= deadline {
-            response["error"] = json!({"code":"WAIT_TIMEOUT"});
-            return Ok(response);
-        }
-        tokio::time::sleep_until(deadline.min(Instant::now() + delay)).await;
-        delay = (delay * 2).min(Duration::from_secs(2));
+        .await
+    })
+    .await?;
+    if read["data"]["state"].is_null() {
+        response["error"] = read
+            .get("error")
+            .cloned()
+            .ok_or(Error("PROTOCOL_INVALID"))?;
+        return Ok(response);
     }
+    let job = &read["data"];
+    let state = job["state"].as_str().ok_or(Error("PROTOCOL_INVALID"))?;
+    if grill {
+        response = read.clone();
+    } else if checked {
+        response["data"] = json!({"job_id":id,"state":state});
+        if state == "succeeded" {
+            response["data"]["result"] = checked_result(&job["result"])?;
+        }
+    } else {
+        response["data"]["sync_state"] = json!(state);
+    }
+    if let Some(error) = read.get("error") {
+        response["error"] = error.clone();
+    } else if matches!(state, "failed" | "cancelled") {
+        response["error"] = json!({"code":job["error"].as_str().unwrap_or("JOB_FAILED")});
+    }
+    Ok(response)
 }
 
 fn checked_result(result: &Value) -> Result<Value> {

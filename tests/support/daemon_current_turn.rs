@@ -247,3 +247,141 @@ fn bound_correction_is_idempotent_and_scoped_and_recall_reads_the_synced_revisio
         "READ_DENIED"
     );
 }
+
+fn native_decision(daemon: &Daemon, host: &str, action: &Value) -> Value {
+    let mut event = current_event(
+        daemon,
+        host,
+        ["Use TSV for the spreadsheet.", "Keep JSON for clients."],
+    );
+    let path = daemon.root.join(format!("{host}.jsonl"));
+    let text = std::fs::read_to_string(&path).unwrap();
+    if host == "hermes" {
+        let mut export: Value = serde_json::from_str(&text).unwrap();
+        let function = export["messages"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .filter_map(|m| m.get_mut("tool_calls")?.as_array_mut())
+            .flatten()
+            .find(|call| call["id"] == "call_alpha")
+            .unwrap();
+        function["function"]["name"] = json!("akasha_decision");
+        function["function"]["arguments"] = json!(action.to_string());
+        std::fs::write(&path, export.to_string()).unwrap();
+    } else {
+        let mut rows = lines(&text);
+        let block = rows
+            .iter_mut()
+            .filter_map(|r| r.get_mut("message")?.get_mut("content")?.as_array_mut())
+            .flatten()
+            .find(|block| {
+                matches!(
+                    block["name"].as_str(),
+                    Some("akasha_current_turn" | "mcp__akasha-otsuge__current_turn")
+                )
+            })
+            .unwrap();
+        if host == "pi" {
+            block["name"] = json!("akasha_decision");
+            block["arguments"] = action.clone();
+        } else {
+            block["name"] = json!("mcp__akasha-otsuge__decision");
+            block["input"] = action.clone();
+        }
+        write_rows(&path, &rows);
+    }
+    event["op"] = json!("decision");
+    event["action"] = action.clone();
+    event
+}
+
+#[test]
+fn native_decisions_check_recorded_arguments_and_return_a_fresh_revision() {
+    use akasha_otsuge::{config::ReviewMode, domain::MemoryKind};
+    for host in ["pi", "hermes", "claude"] {
+        let mut daemon = Daemon::new();
+        let before = super::review_tests::seed_memory(
+            &daemon,
+            ReviewMode::Automatic,
+            "format",
+            MemoryKind::Decision,
+            super::extraction_tests::scope(),
+            "Use JSON for the spreadsheet.",
+        );
+        daemon.configure(&format!(
+            "[access]\nread_roots=[{:?}]\n[review]\nmode='automatic'\n",
+            daemon.root
+        ));
+        daemon.start();
+        let action = json!({"action":"correct","memory_id":"format","revision":before,"claim":"Use TSV for the spreadsheet and JSON for clients."});
+        let event = native_decision(&daemon, host, &action);
+        let mut other = event.clone();
+        other["action"]["claim"] = json!("Use YAML instead.");
+        let denied = native(&daemon, host, other);
+        assert!(denied["error"]["code"].is_string(), "{host}: {denied}");
+        assert_eq!(
+            daemon.cli(&["memory", "export", "format"])["data"]["revision"]["commit_seq"],
+            before
+        );
+        let accepted = native(&daemon, host, event.clone());
+        let mut receipt = accepted["data"].clone();
+        assert_eq!(
+            receipt["authority"], "delegated_approved",
+            "{host}: {accepted}"
+        );
+        if receipt["sync_pending"] == true {
+            let args = receipt["resume_command"].as_array().unwrap()[1..]
+                .iter()
+                .map(|word| word.as_str().unwrap())
+                .collect::<Vec<_>>();
+            receipt = daemon.cli(&args)["data"].clone();
+        }
+        assert_eq!(receipt["sync_state"], "succeeded", "{host}: {receipt}");
+        let fresh = daemon.cli(&[
+            "decision",
+            "recall",
+            "spreadsheet",
+            "--project",
+            "alpha",
+            "--idempotency-key",
+            "fresh-format",
+        ]);
+        let result = &fresh["data"]["result"];
+        let selected = ["items", "rules"]
+            .into_iter()
+            .flat_map(|kind| result[kind].as_array().unwrap())
+            .find(|r| r["memory_id"] == "format")
+            .unwrap();
+        assert_eq!(selected["revision"], receipt["revision"]);
+        assert_eq!(selected["claim"], action["claim"]);
+        assert_eq!(
+            native(&daemon, host, event.clone())["data"]["revision"],
+            receipt["revision"]
+        );
+        daemon.cli(&["access", "revoke"]);
+        assert_eq!(native(&daemon, host, event)["error"]["code"], "READ_DENIED");
+    }
+}
+
+#[test]
+fn native_grillme_uses_the_captured_request_as_its_question() {
+    let mut daemon = Daemon::new();
+    daemon.configure(&format!("[access]\nread_roots=[{:?}]\n", daemon.root));
+    daemon.start();
+    let event = native_decision(
+        &daemon,
+        "pi",
+        &json!({"action":"grillme","project":"alpha"}),
+    );
+    let response = native(&daemon, "pi", event.clone());
+    let id = response["data"]["job_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{response}"));
+    assert_eq!(native(&daemon, "pi", event)["data"]["job_id"], id);
+    let job = daemon.cli(&["job", "show", id]);
+    assert_eq!(
+        job["data"]["grill_plan"]["question"],
+        "Use TSV for the spreadsheet.\nKeep JSON for clients."
+    );
+}
