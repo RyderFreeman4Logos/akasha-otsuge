@@ -9,6 +9,7 @@ import sys
 from pathlib import Path
 
 from build_reference import BASE, observer_digest, product_commit, verify_observer
+from reference_direct import ROOT, digest, model_catalog
 from reference_suite import file_hash, plan, read_reference
 
 PREFLIGHT = {
@@ -21,7 +22,7 @@ OBSERVERS = {
 }
 
 
-def status(path, task, arm, product, phase):
+def status(path, task, arm, product, phase, inputs):
     row = json.loads(path.read_bytes())
     expected = (
         task["id"],
@@ -41,6 +42,24 @@ def status(path, task, arm, product, phase):
         raise ValueError(f"registered input mismatch: {path}")
     if row["status"] in PREFLIGHT.values() and row.get("git_source") != product:
         raise ValueError(f"preflight used a different product: {path}")
+    started = row["status"] in PREFLIGHT.values() or row.get("model_turn_submitted")
+    for field, expected_hash in (
+        ("authority_build", inputs["observers"][OBSERVERS[arm][0]]),
+        ("codex_sha256", inputs["codex"]),
+    ):
+        if (started or field in row) and row.get(field) != expected_hash:
+            raise ValueError(f"receipt binary mismatch: {path}")
+    native = row.get("native_import")
+    needs_import = bool(
+        task["sources"] or task["memories"] or task.get("missing_event_ids")
+    )
+    if native is not None or (started and needs_import):
+        if (
+            not native
+            or native.get("binary_sha256") != inputs["observers"]["reference-import"]
+            or native.get("compiled_library_commit") != product
+        ):
+            raise ValueError(f"receipt importer mismatch: {path}")
     if phase == "preflight" and (
         row["model_turn_accepted"] or row["model_turn_submitted"]
     ):
@@ -93,6 +112,14 @@ def main():
     preflight = args.receipts / "preflight"
     preflight.mkdir(mode=0o700, exist_ok=True)
     _, tasks = read_reference()
+    if args.phase == "model":
+        profile = json.loads(
+            (ROOT / "docs/evaluation/reference-v1/profile.json").read_bytes()
+        )
+        if digest(model_catalog(profile, args.catalog)) != args.expected_catalog_sha256:
+            parser.error(
+                "model catalog differs from the requested digest before the campaign"
+            )
     inputs = {
         "product": args.product_commit,
         "codex": file_hash(args.codex),
@@ -124,6 +151,7 @@ def main():
                         arm,
                         args.product_commit,
                         "preflight",
+                        inputs,
                     )
                     == PREFLIGHT[arm]
                     for arm in OBSERVERS
@@ -178,7 +206,9 @@ def main():
                             ]
                         )
                     subprocess.run(cmd, check=False)
-                current = status(dest, task, arm, args.product_commit, args.phase)
+                current = status(
+                    dest, task, arm, args.product_commit, args.phase, inputs
+                )
                 print(task_id, arm, current, flush=True)
                 expected = (
                     PREFLIGHT[arm]

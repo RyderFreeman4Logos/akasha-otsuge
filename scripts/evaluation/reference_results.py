@@ -489,7 +489,11 @@ def unfinished(task, name, path, product):
             out[key] = row[key]
     native = row.get("native_import")
     if native:
-        require(native["compiled_library_commit"] == product, "mixed-product importer")
+        source = native.get(
+            "compiled_library_commit",
+            row.get("git_source") if product == BASE else None,
+        )
+        require(source == product, "mixed-product importer")
         out["import_exit_code"] = native["exit_code"]
         out["refused_revision_counts"] = dict(
             Counter(

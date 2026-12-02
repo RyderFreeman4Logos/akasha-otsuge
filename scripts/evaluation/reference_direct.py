@@ -93,26 +93,15 @@ def clean_error(message):
     return text[:1400]
 
 
-def sandbox(args, private, profile):
-    home = private / "home"
-    codex_home = home / ".codex"
-    codex_home.mkdir(mode=0o700, parents=True)
-    (private / "work").mkdir(mode=0o700)
-    if args.preflight:
+def model_catalog(profile, catalog):
+    if catalog is None:
         # Preflight probes the pinned executable and the native data path without an account or network.
         model = {
             "slug": profile["model"],
             "supported_reasoning_levels": [{"effort": "high"}],
         }
     else:
-        auth_stat = args.auth.lstat()
-        if (
-            not stat.S_ISREG(auth_stat.st_mode)
-            or auth_stat.st_uid != os.getuid()
-            or auth_stat.st_mode & 0o077
-        ):
-            raise ValueError("host auth path must be a private user-owned regular file")
-        models = json.loads(args.catalog.read_bytes())["models"]
+        models = json.loads(catalog.read_bytes())["models"]
         (model,) = (m for m in models if m["slug"] == profile["model"])
         assert profile["reasoning_effort"] in {
             e["effort"] for e in model["supported_reasoning_levels"]
@@ -125,8 +114,28 @@ def sandbox(args, private, profile):
         node_repl_disabled=True,
         tool_mode="direct",
     )
-    dump(private / "catalog.json", {"models": [model]})
-    catalog_sha = sha(private / "catalog.json")
+    return (
+        json.dumps({"models": [model]}, indent=2, ensure_ascii=False) + "\n"
+    ).encode()
+
+
+def sandbox(args, private, profile):
+    home = private / "home"
+    codex_home = home / ".codex"
+    codex_home.mkdir(mode=0o700, parents=True)
+    (private / "work").mkdir(mode=0o700)
+    if not args.preflight:
+        auth_stat = args.auth.lstat()
+        if (
+            not stat.S_ISREG(auth_stat.st_mode)
+            or auth_stat.st_uid != os.getuid()
+            or auth_stat.st_mode & 0o077
+        ):
+            raise ValueError("host auth path must be a private user-owned regular file")
+    catalog_data = model_catalog(profile, None if args.preflight else args.catalog)
+    with (private / "catalog.json").open("xb") as stream:
+        stream.write(catalog_data)
+    catalog_sha = digest(catalog_data)
     expected = getattr(args, "expected_catalog_sha256", None)
     if expected is not None and catalog_sha != expected:
         raise ValueError(f"sanitized model catalog SHA-256 differs: {catalog_sha}")

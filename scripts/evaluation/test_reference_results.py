@@ -37,7 +37,8 @@ class PublicResults(unittest.TestCase):
                 "task_id": "A01",
                 "strategy": "direct",
                 "attempt_kind": "model_arm",
-                "requested_product_commit": BASE,
+                "git_source": BASE,
+                "native_import": {"binary_sha256": "archived", "exit_code": 0},
                 "status": "NATIVE_DIRECT_TERMINAL_INTERRUPTED",
                 "terminal": {"status": "interrupted"},
                 "reported_token_usage": None,
@@ -98,6 +99,13 @@ class PublicResults(unittest.TestCase):
     def test_resume_never_reopens_an_unresolved_or_cross_product_attempt(self):
         with tempfile.TemporaryDirectory() as d:
             target = Path(d) / "preflight.json"
+            pins = {
+                "observers": {
+                    "reference-read": "observer",
+                    "reference-import": "import",
+                },
+                "codex": "host",
+            }
             row = {
                 "task_id": "A01",
                 "strategy": "direct",
@@ -107,23 +115,42 @@ class PublicResults(unittest.TestCase):
             }
             target.write_text(json.dumps(row))
             with self.assertRaisesRegex(ValueError, "unresolved"):
-                status(target, self.task, "direct", BASE, "preflight")
+                status(target, self.task, "direct", BASE, "preflight", pins)
             row.update(
                 status=PREFLIGHT["direct"],
                 git_source=BASE,
+                authority_build="observer",
+                codex_sha256="host",
+                native_import={
+                    "binary_sha256": "import",
+                    "compiled_library_commit": BASE,
+                },
                 registered_input_sha256=plan(self.task)["subject_sha256"],
                 model_turn_accepted=False,
                 model_turn_submitted=False,
             )
             target.write_text(json.dumps(row))
             self.assertEqual(
-                status(target, self.task, "direct", BASE, "preflight"),
+                status(target, self.task, "direct", BASE, "preflight", pins),
                 PREFLIGHT["direct"],
             )
+            for changed in (
+                {**pins, "codex": "different"},
+                {
+                    **pins,
+                    "observers": {**pins["observers"], "reference-read": "different"},
+                },
+                {
+                    **pins,
+                    "observers": {**pins["observers"], "reference-import": "different"},
+                },
+            ):
+                with self.assertRaisesRegex(ValueError, "mismatch"):
+                    status(target, self.task, "direct", BASE, "preflight", changed)
             row["git_source"] = "f" * 40
             target.write_text(json.dumps(row))
             with self.assertRaisesRegex(ValueError, "different product"):
-                status(target, self.task, "direct", BASE, "preflight")
+                status(target, self.task, "direct", BASE, "preflight", pins)
 
     def test_typed_diagnostics_preserve_reason_without_freeform_fields(self):
         item = {
