@@ -140,10 +140,18 @@ impl CallerAdapter for ClaudeCaller {
                 source: registered.source.clone(),
                 event_id: call.tip.clone(),
             };
+            let native_paths = if operation != CallerOperation::Consult {
+                std::iter::once(registered.transcript.clone())
+                    .chain(registered.native_home.clone())
+                    .collect()
+            } else {
+                vec![]
+            };
             match Invocation::load(&self.store, &id, &registered.scope.user).await {
                 Ok(invocation) => {
                     let old = invocation.diagnostic();
-                    if old.caller != registered.source
+                    if invocation.native_paths != native_paths
+                        || old.caller != registered.source
                         || old.proof != proof
                         || old.workspace != registered.workspace
                         || old.turn_id.as_deref() != Some(&call.turn_id)
@@ -239,13 +247,7 @@ impl CallerAdapter for ClaudeCaller {
                     workspace: registered.workspace.clone(),
                     config_generation: self.generation,
                 },
-                if operation != CallerOperation::Consult {
-                    std::iter::once(registered.transcript.clone())
-                        .chain(registered.native_home.clone())
-                        .collect()
-                } else {
-                    vec![]
-                },
+                native_paths,
             )
             .await
         })

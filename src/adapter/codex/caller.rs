@@ -150,10 +150,18 @@ impl CallerAdapter for CodexCaller {
             let proof = CallerProof::RegisteredRoot {
                 thread: reg.source.thread.clone(),
             };
+            let native_paths = if operation == CallerOperation::CurrentTurn {
+                std::iter::once(reg.transcript.clone())
+                    .chain(reg.native_home.clone())
+                    .collect()
+            } else {
+                vec![]
+            };
             match Invocation::load(&self.store, &id, &reg.principal).await {
                 Ok(old) => {
                     let bound = old.diagnostic();
-                    if bound.caller != reg.source
+                    if old.native_paths != native_paths
+                        || bound.caller != reg.source
                         || bound.scope != reg.scope
                         || bound.workspace != reg.workspace
                         || bound.proof != proof
@@ -207,13 +215,7 @@ impl CallerAdapter for CodexCaller {
                     workspace: reg.workspace.clone(),
                     config_generation: self.generation,
                 },
-                if operation == CallerOperation::CurrentTurn {
-                    std::iter::once(reg.transcript.clone())
-                        .chain(reg.native_home.clone())
-                        .collect()
-                } else {
-                    vec![]
-                },
+                native_paths,
             )
             .await
         })

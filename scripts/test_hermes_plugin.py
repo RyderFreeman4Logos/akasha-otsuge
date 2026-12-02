@@ -213,6 +213,7 @@ class HermesPlugin(unittest.TestCase):
 
     def test_current_turn_consumes_its_own_hook_once_without_research(self):
         self.assertIsNone(self.bind(tool_name='akasha_current_turn',args={}))
+        self.assertEqual(self.server.requests, [])
         handle=self.ctx.tools['akasha_current_turn']['handler']
         self.assertEqual(self.call(args={})['error']['code'],'BINDING_UNAVAILABLE')
         data=json.loads(handle({},session_id='session-a',task_id='task-a'))['data']
