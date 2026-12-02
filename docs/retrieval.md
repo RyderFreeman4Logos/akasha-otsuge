@@ -33,6 +33,13 @@ query after content/configuration changes. Plain `job show` on a completed searc
 the archived output with `retrieval_mode: receipt_replay`. `receipt replay` writes
 the exact archived bytes without adding a newline and records transport delivery.
 
+If the CLI sends a complete original-range `show` request and cannot verify
+the reply, stderr includes its `request_id` and `error.recovery.receipt_id`.
+The `commit_status` is `unconfirmed` because the CLI could not verify the reply.
+Run `akasha-otsuge receipt replay ID` against the same daemon with that receipt
+ID. A prepared receipt returns the original bytes under the current read grant.
+`RECEIPT_NOT_FOUND` means the receipt was absent at the time of replay.
+
 Before acting on a search result, read `job show SEARCH_JOB_ID --check-selected`.
 While queued or running, repeat the same read. A failed job retains its error.
 On success, `result.retrieval_mode` is `checked_selection`. Each selected item

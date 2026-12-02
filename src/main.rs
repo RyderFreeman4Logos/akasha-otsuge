@@ -932,7 +932,27 @@ async fn execute(args: Vec<std::ffi::OsString>) -> Result<u8> {
             })
             .await?
         } else {
-            ipc::call(&socket, &request).await?
+            let mut request_sent = false;
+            match ipc::call_tracking_send(&socket, &request, &mut request_sent).await {
+                Err(error)
+                    if request_sent && matches!(request.command, Command::OriginalShow { .. }) =>
+                {
+                    let mut detail = error.value();
+                    detail["recovery"] = serde_json::json!({
+                        "receipt_id": request.request_id,
+                        "commit_status": "unconfirmed",
+                        "command": ["receipt", "replay", request.request_id],
+                    });
+                    let diagnostic = serde_json::json!({
+                        "schema_version": ipc::VERSION,
+                        "request_id": request.request_id,
+                        "error": detail,
+                    });
+                    writeln!(io::stderr().lock(), "{diagnostic}")?;
+                    return Ok(error.exit_code());
+                }
+                response => response?,
+            }
         };
         let response = decision_command::finish(
             &socket,
