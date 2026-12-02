@@ -384,6 +384,58 @@ fn native_decision(daemon: &Daemon, host: &str, action: &Value) -> Value {
 }
 
 #[test]
+fn native_decision_recall_returns_the_checked_project_choice_without_starting_a_grill() {
+    use akasha_otsuge::{config::ReviewMode, domain::MemoryKind};
+    for host in ["pi", "hermes", "claude"] {
+        let mut daemon = Daemon::new();
+        let revision = super::review_tests::seed_memory(
+            &daemon,
+            ReviewMode::Automatic,
+            "format",
+            MemoryKind::Decision,
+            extraction_tests::scope(),
+            "Use TSV for operations.",
+        );
+        daemon.configure(&format!("[access]\nread_roots=[{:?}]\n", daemon.root));
+        daemon.start();
+        daemon.cli(&["index", "sync", "--idempotency-key", "seed-sync"]);
+        assert_eq!(
+            extraction_tests::finished(&daemon, "seed-sync")["state"],
+            "succeeded"
+        );
+        let action = json!({"action":"recall","project":"alpha","query":"operations"});
+        let event = native_decision(&daemon, host, &action);
+        let mut changed = event.clone();
+        changed["action"]["project"] = json!("other");
+        assert_eq!(
+            native(&daemon, host, changed)["error"]["code"],
+            "BINDING_CONFLICT"
+        );
+        let read = native(&daemon, host, event.clone());
+        assert_eq!(read["data"]["state"], "succeeded", "{host}: {read}");
+        let result = &read["data"]["result"];
+        assert!(result["checked_at_seq"].is_u64());
+        let selected = ["items", "rules"]
+            .into_iter()
+            .flat_map(|k| result[k].as_array().unwrap())
+            .find(|r| r["memory_id"] == "format")
+            .unwrap();
+        assert_eq!(selected["revision"], revision);
+        assert_eq!(selected["claim"], "Use TSV for operations.");
+        let jobs = daemon.cli(&["job", "list"]);
+        assert!(
+            jobs["data"]["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|j| j["grill_plan"].is_null() && j["consult_plan"].is_null())
+        );
+        daemon.cli(&["access", "revoke"]);
+        assert_eq!(native(&daemon, host, event)["error"]["code"], "READ_DENIED");
+    }
+}
+
+#[test]
 fn native_decisions_check_recorded_arguments_and_return_a_fresh_revision() {
     use akasha_otsuge::{config::ReviewMode, domain::MemoryKind};
     for host in ["pi", "hermes", "claude"] {

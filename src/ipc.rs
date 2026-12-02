@@ -38,6 +38,34 @@ pub async fn wait_job<F: Future<Output = Result<Value>> + Send>(
     }
 }
 
+/// Project a grant-checked search onto the fields used by decision clients.
+pub fn checked_decision_result(result: &Value) -> Result<Value> {
+    if result["retrieval_mode"] != "checked_selection" || !result["checked_at_seq"].is_u64() {
+        return Err(Error("PROTOCOL_INVALID"));
+    }
+    let output: Value =
+        serde_json::from_str(result["output"].as_str().ok_or(Error("PROTOCOL_INVALID"))?)?;
+    let selections = |name: &str| -> Result<Vec<Value>> {
+        output[name].as_array().ok_or(Error("PROTOCOL_INVALID"))?.iter().map(|item| {
+            let memory = &item["memory"];
+            let record = &memory["record"];
+            let draft = &record["draft"];
+            let revision = memory["revision"]["commit_seq"].as_u64().ok_or(Error("PROTOCOL_INVALID"))?;
+            let id = memory["revision"]["key"]["id"].as_str().ok_or(Error("PROTOCOL_INVALID"))?;
+            Ok(json!({"memory_id":id,"revision":revision,"kind":draft["kind"],"claim":draft["claim"],
+                "authority":record["authority"],"lifecycle":record["lifecycle"],"origin":record["provenance"]["origin"],
+                "previous_revision":memory["previous"],"source_spans":draft["source_spans"],
+                "conditions":draft["conditions"],"assumptions":draft["assumptions"],
+                "scope":draft["scope"],"valid_from_ms":draft["valid_from_ms"],"valid_until_ms":draft["valid_until_ms"]}))
+        }).collect()
+    };
+    Ok(
+        json!({"receipt_id":result["receipt_id"],"checked_at_seq":result["checked_at_seq"],
+        "search_read_seq":result["search_read_seq"],"status":output["status"],"coverage":output["coverage"],
+        "items":selections("items")?,"rules":selections("rules")?}),
+    )
+}
+
 /// A failed follow-up read cannot undo a committed correction.
 pub fn update_correction_sync(receipt: &mut Value, read: Result<Value>) {
     let response = match read {

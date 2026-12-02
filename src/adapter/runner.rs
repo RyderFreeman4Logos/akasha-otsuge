@@ -243,8 +243,14 @@ impl ToolPolicy {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum CallerDecision {
+    Recall {
+        project: String,
+        query: String,
+    },
     #[serde(rename = "grillme")]
-    Grill { project: Option<String> },
+    Grill {
+        project: Option<String>,
+    },
     Correct {
         memory_id: String,
         revision: u64,

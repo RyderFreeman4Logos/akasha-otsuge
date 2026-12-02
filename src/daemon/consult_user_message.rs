@@ -6,8 +6,35 @@ impl Service {
         invocation: &str,
         action: crate::adapter::CallerDecision,
     ) -> Result<Value> {
+        action.verify_action(invocation)?;
         let key = crate::adapter::CallerDecision::key(invocation);
         let mut data = match action {
+            crate::adapter::CallerDecision::Recall { project, query } => {
+                let (scope, _) = self.current_turn_project(invocation, Some(project)).await?;
+                self.submit_retrieval(
+                    key.clone(),
+                    crate::retrieval::Request::Search { query, scope },
+                )
+                .await?;
+                let read = ipc::wait_job(Duration::from_secs(2), || {
+                    let service = Arc::clone(self);
+                    let id = key.clone();
+                    async move { Ok(json!({"data":service.show_job(&id, true).await?})) }
+                })
+                .await?;
+                self.current_turn_by_id(invocation).await?;
+                let job = &read["data"];
+                let mut result = json!({"job_id":key,"state":job["state"]});
+                if job["state"] == "succeeded" {
+                    result["result"] = ipc::checked_decision_result(&job["result"])?;
+                } else if read["error"]["code"] == "WAIT_TIMEOUT" {
+                    result["resume_command"] =
+                        json!(["akasha-otsuge", "job", "show", key, "--check-selected"]);
+                } else {
+                    result["error"] = json!(job["error"].as_str().unwrap_or("JOB_FAILED"));
+                }
+                Ok(result)
+            }
             crate::adapter::CallerDecision::Grill { project } => {
                 self.start_bound_grill(invocation, project, None, key).await
             }
@@ -73,6 +100,25 @@ impl Service {
         data["invocation_id"] = json!(invocation);
         Ok(data)
     }
+    pub(in crate::daemon) async fn current_turn_project(
+        &self,
+        invocation_id: &str,
+        project: Option<String>,
+    ) -> Result<(crate::domain::Scope, Value)> {
+        let (mut scope, turn) = self.current_turn_by_id(invocation_id).await?;
+        if let Some(project) = project {
+            if scope
+                .project
+                .as_ref()
+                .is_some_and(|bound| bound != &project)
+            {
+                return Err(Error("SCOPE_DENIED"));
+            }
+            scope.project = Some(project);
+        }
+        Ok((scope, turn))
+    }
+
     pub(in crate::daemon) async fn current_turn_by_id(
         &self,
         id: &str,

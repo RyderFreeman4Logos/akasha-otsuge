@@ -18,18 +18,8 @@ impl Service {
             project: project.clone(),
         }
         .authorize_write(invocation_id, &id, question.as_deref())?;
-        let (mut scope, turn) = self.current_turn_by_id(invocation_id).await?;
+        let (scope, turn) = self.current_turn_project(invocation_id, project).await?;
         let sources: Vec<SourceSpan> = serde_json::from_value(turn["sources"].clone())?;
-        if let Some(project) = project {
-            if scope
-                .project
-                .as_ref()
-                .is_some_and(|bound| bound != &project)
-            {
-                return Err(Error("SCOPE_DENIED"));
-            }
-            scope.project = Some(project);
-        }
         let question = question.unwrap_or(
             turn["text"]
                 .as_str()

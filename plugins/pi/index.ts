@@ -30,8 +30,9 @@ export default function (pi: ExtensionAPI) {
   bridge.registerCaller(pi, getAgentDir, DEFAULTS, Type.Object({
     hint: Type.Optional(Type.Union([Type.String({ maxLength: 512 }), Type.Null()])),
   }, { additionalProperties: false }), Type.Object({
-    action: Type.Union([Type.Literal('grillme'), Type.Literal('correct')]),
+    action: Type.Union([Type.Literal('recall'), Type.Literal('grillme'), Type.Literal('correct')]),
     project: Type.Optional(Type.String()),
+    query: Type.Optional(Type.String()),
     memory_id: Type.Optional(Type.String()),
     revision: Type.Optional(Type.Integer({minimum:1})),
     claim: Type.Optional(Type.String()),
