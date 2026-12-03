@@ -1970,16 +1970,26 @@ async fn fragmented_lexical_build_resumes_each_column_before_final_maintenance()
 }
 
 async fn append_lexical_fragment(index: &Index, n: u64, scope: &Scope) {
-    let id = format!("member-{n}");
+    append_lexical_range(index, n..n + 1, scope).await;
+}
+
+async fn append_lexical_range(index: &Index, rows: std::ops::Range<u64>, scope: &Scope) {
+    let ids: Vec<_> = rows.clone().map(|n| format!("member-{n}")).collect();
     let scope_key = hash(&serde_json::to_vec(scope).unwrap());
     let row = RecordBatch::try_new(
         index.schema.clone(),
         vec![
-            Arc::new(StringArray::from(vec![hash(id.as_bytes())])),
-            Arc::new(StringArray::from(vec![id])),
-            Arc::new(UInt64Array::from(vec![n])),
-            Arc::new(StringArray::from(vec![scope_key.as_str()])),
-            Arc::new(StringArray::from(vec![format!("distinctword{}", n / 2)])),
+            Arc::new(StringArray::from_iter_values(
+                ids.iter().map(|id| hash(id.as_bytes())),
+            )),
+            Arc::new(StringArray::from(ids)),
+            Arc::new(UInt64Array::from_iter_values(rows.clone())),
+            Arc::new(StringArray::from_iter_values(
+                rows.clone().map(|_| scope_key.as_str()),
+            )),
+            Arc::new(StringArray::from_iter_values(
+                rows.map(|n| format!("distinctword{}", n / 2)),
+            )),
         ],
     )
     .unwrap();
@@ -1988,6 +1998,195 @@ async fn append_lexical_fragment(index: &Index, n: u64, scope: &Scope) {
         index.schema.clone(),
     ));
     index.table.add(rows).execute().await.unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn segmented_lexical_tail_does_not_read_unrelated_postings() {
+    use lance::index::DatasetIndexExt;
+    use rustix::fs::inotify::{self, CreateFlags, WatchFlags};
+    use std::collections::BTreeSet;
+
+    let fixture = Fixture::new();
+    let config = resolve(
+        "[runtime]\nmemory_budget_mib = 4",
+        None,
+        "",
+        fixture.config().base_paths(),
+    )
+    .unwrap();
+    let store = Storage::open(&config).await.unwrap();
+    let index = Index::open(&config, &store).await.unwrap();
+    for i in 0..6 {
+        append_lexical_range(&index, i * 512..(i + 1) * 512, &scope()).await;
+    }
+    // Six disjoint 512-row segments per column; each fragment is already compact.
+    lexical::ensure_indexes(&index.table, 1, true, true, &|| Ok(()))
+        .await
+        .unwrap();
+    let dataset = index.table.dataset().unwrap().get().await.unwrap();
+    let segments = dataset.load_indices().await.unwrap();
+    assert_eq!(segments.len(), 18);
+    let root = fixture
+        .0
+        .join("data/search")
+        .join(format!("{}.lance", index.table.name()))
+        .join("_indices");
+    let watches = inotify::init(CreateFlags::NONBLOCK).unwrap();
+    for segment in segments.iter().filter(|s| s.name == "body_idx") {
+        inotify::add_watch(
+            &watches,
+            root.join(segment.uuid.to_string()),
+            WatchFlags::OPEN,
+        )
+        .unwrap();
+    }
+    let opened_postings = || {
+        let mut buf = [std::mem::MaybeUninit::uninit(); 4096];
+        let mut reader = inotify::Reader::new(&watches, &mut buf);
+        let mut segments = BTreeSet::new();
+        loop {
+            match reader.next() {
+                Ok(e)
+                    if e.file_name()
+                        .is_some_and(|p| p.to_bytes().starts_with(b"part_")) =>
+                {
+                    segments.insert(e.wd());
+                }
+                Ok(_) => (),
+                Err(rustix::io::Errno::AGAIN) => break,
+                Err(e) => panic!("inotify: {e}"),
+            }
+        }
+        segments
+    };
+    drop(dataset);
+    let other = Scope {
+        project: Some("other".into()),
+        ..scope()
+    };
+    append_lexical_fragment(&index, 3072, &other).await;
+    drop(index);
+    // Stop after Compact and before Index to attribute physical reads to a phase.
+    let index = Index::open(&config, &store).await.unwrap();
+    let calls = std::sync::atomic::AtomicUsize::new(0);
+    let stop = || {
+        if calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 1 {
+            return Err(error("CANCELLED"));
+        }
+        Ok(())
+    };
+    assert_eq!(
+        index
+            .maintain_tables(None, false, &stop)
+            .await
+            .unwrap_err()
+            .code,
+        "CANCELLED"
+    );
+    assert!(
+        opened_postings().is_empty(),
+        "Compact read an existing FTS segment"
+    );
+    drop(index);
+    let index = Index::open(&config, &store).await.unwrap();
+    index
+        .maintain_tables(None, false, &|| Ok(()))
+        .await
+        .unwrap();
+    let reads = opened_postings();
+    assert!(
+        reads.is_empty(),
+        "Index opened postings in {} unrelated segments: {reads:?}",
+        reads.len()
+    );
+    assert_eq!(
+        index.keyword("distinctword1536", &other, 5).await.unwrap(),
+        vec![("member-3072".into(), 3072)]
+    );
+    let revision = memory(&store, "new-authority", "distinctword1536", None).await;
+    assert_eq!(
+        sync(&index, &store, revision).await.lexical_watermark,
+        revision
+    );
+    // The first column commits; lose the lease before the second can publish.
+    let checks = std::sync::atomic::AtomicUsize::new(0);
+    let stop_before_scope_commit = || {
+        if checks.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 5 {
+            return Err(error("CANCELLED"));
+        }
+        Ok(())
+    };
+    assert_eq!(
+        index
+            .maintain_tables(None, false, &stop_before_scope_commit)
+            .await
+            .unwrap_err()
+            .code,
+        "CANCELLED"
+    );
+    assert_eq!(status(&store).unwrap().lexical_watermark, revision);
+    drop(index);
+    let index = Index::open(&config, &store).await.unwrap();
+    for (name, missing) in [("key_idx", 0), ("scope_idx", 1), ("body_idx", 1)] {
+        assert_eq!(
+            index
+                .table
+                .index_stats(name)
+                .await
+                .unwrap()
+                .unwrap()
+                .num_unindexed_rows,
+            missing
+        );
+    }
+    index
+        .maintain_tables(None, false, &|| Ok(()))
+        .await
+        .unwrap();
+    drop(index);
+    let index = Index::open(&config, &store).await.unwrap();
+    for name in ["key_idx", "scope_idx", "body_idx"] {
+        let stats = index.table.index_stats(name).await.unwrap().unwrap();
+        assert_eq!(
+            (stats.num_indexed_rows, stats.num_unindexed_rows),
+            (3074, 0)
+        );
+        assert_eq!(
+            stats.num_indices,
+            Some(7),
+            "two tail fragments share a segment"
+        );
+    }
+    for (scope, id, rev) in [
+        (scope(), "new-authority", revision),
+        (other, "member-3072", 3072),
+    ] {
+        assert_eq!(
+            index.keyword("distinctword1536", &scope, 5).await.unwrap(),
+            vec![(id.into(), rev)]
+        );
+    }
+    index
+        .table
+        .delete(&format!("key = '{}'", hash(b"member-0")))
+        .await
+        .unwrap();
+    append_lexical_fragment(&index, 3074, &scope()).await;
+    index
+        .maintain_tables(None, false, &|| Ok(()))
+        .await
+        .unwrap();
+    drop(index);
+    let index = Index::open(&config, &store).await.unwrap();
+    for (term, id) in [("distinctword0", 1), ("distinctword1537", 3074)] {
+        assert_eq!(
+            index.keyword(term, &scope(), 5).await.unwrap(),
+            vec![(format!("member-{id}"), id)]
+        );
+    }
+    drop(index);
+    store.close().await.unwrap();
 }
 
 #[tokio::test]

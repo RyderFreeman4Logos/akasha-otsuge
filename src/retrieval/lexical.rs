@@ -1,9 +1,39 @@
 use super::*;
-use lance::index::{DatasetIndexExt, IndexParams};
+use lance::{
+    Dataset,
+    index::{DatasetIndexExt, IndexParams},
+    table::format::IndexMetadata,
+};
 use lance_index::{
     IndexType,
     scalar::{BuiltinIndexType, ScalarIndexParams},
 };
+use std::collections::BTreeMap;
+
+fn group_limits(budget_mib: u32) -> (usize, usize) {
+    (
+        (budget_mib as usize * 2).clamp(1, 1024),
+        (budget_mib as usize * 512).clamp(1, 262_144),
+    )
+}
+
+async fn build_segment(
+    dataset: &mut Dataset,
+    column: &str,
+    kind: IndexType,
+    params: &dyn IndexParams,
+    name: &str,
+    ids: Vec<u32>,
+) -> Result<IndexMetadata> {
+    dataset
+        .create_index_builder(&[column], kind, params)
+        .name(name.to_owned())
+        .replace(true)
+        .fragments(ids)
+        .execute_uncommitted()
+        .await
+        .map_err(index_error)
+}
 
 pub(super) async fn ensure_indexes(
     table: &Table,
@@ -56,8 +86,7 @@ pub(super) async fn ensure_indexes(
         return Ok(());
     }
 
-    let fragment_limit = (budget_mib as usize * 2).clamp(1, 1024);
-    let row_limit = (budget_mib as usize * 512).clamp(1, 262_144);
+    let (fragment_limit, row_limit) = group_limits(budget_mib);
     let mut fragments = Vec::new();
     let mut total_rows = 0usize;
     if pending || unknown_columns > 0 {
@@ -171,14 +200,7 @@ pub(super) async fn ensure_indexes(
                 rows = rows.saturating_add(count);
                 missing.next();
             }
-            let segment = dataset
-                .create_index_builder(&[column], kind, params)
-                .name(name.clone())
-                .replace(true)
-                .fragments(ids)
-                .execute_uncommitted()
-                .await
-                .map_err(index_error)?;
+            let segment = build_segment(&mut dataset, column, kind, params, &name, ids).await?;
             authorize()?;
             staged.push(segment);
             if replace && missing.peek().is_some() {
@@ -192,4 +214,156 @@ pub(super) async fn ensure_indexes(
         }
     }
     Ok(())
+}
+
+// On a heavily segmented table Lance opens every old scalar index before choosing
+// a merge. A complete, known fragment map lets us train just the affected rows.
+pub(super) async fn extend_segmented_tail(
+    table: &Table,
+    budget_mib: u32,
+    authorize: &(impl Fn() -> Result<()> + Sync),
+) -> Result<()> {
+    let wrapper = table.dataset().ok_or_else(|| error("INDEX_MISSING"))?;
+    let mut dataset = (*wrapper.get().await.map_err(index_error)?).clone();
+    let indices = dataset.load_indices().await.map_err(index_error)?;
+    if indices.len() <= 3 * super::MAX_LEXICAL_SEGMENTS
+        || indices.iter().any(lance_index::is_system_index)
+        || (dataset.manifest().uses_stable_row_ids()
+            && dataset.iter_fragments().any(|f| f.deletion_file.is_some()))
+    {
+        return Ok(());
+    }
+    let Some(live) = dataset
+        .iter_fragments()
+        .map(|f| Some((u32::try_from(f.id).ok()?, f.physical_rows?)))
+        .collect::<Option<BTreeMap<_, _>>>()
+    else {
+        return Ok(());
+    };
+    if live.len() != dataset.count_fragments() {
+        return Ok(());
+    }
+    let btree = ScalarIndexParams::for_builtin(BuiltinIndexType::BTree);
+    for (column, kind) in [
+        ("key", IndexType::BTree),
+        ("scope", IndexType::BTree),
+        ("body", IndexType::Inverted),
+    ] {
+        let name = format!("{column}_idx");
+        let segments: Vec<_> = indices.iter().filter(|s| s.name == name).collect();
+        let Some(first) = segments.first() else {
+            continue;
+        };
+        let Some(details) = &first.index_details else {
+            continue;
+        };
+        let id = dataset.schema().field_id(column).map_err(index_error)?;
+        let known_type = if kind == IndexType::Inverted {
+            details
+                .to_msg::<lance_index::pbold::InvertedIndexDetails>()
+                .is_ok()
+        } else {
+            details
+                .to_msg::<lance_index::pbold::BTreeIndexDetails>()
+                .is_ok()
+        };
+        let max_version = lance::index::scalar::IndexDetails(details.clone()).index_version();
+        if !known_type
+            || !max_version.is_ok_and(|v| u32::try_from(first.index_version).is_ok_and(|f| f <= v))
+            || segments.iter().any(|s| {
+                s.fields != [id]
+                    || !s.covering_fields.is_empty()
+                    || s.index_details != first.index_details
+                    || s.index_version != first.index_version
+            })
+        {
+            continue;
+        }
+        let Some(ids) = tail_group(&segments, &live, group_limits(budget_mib)) else {
+            continue;
+        };
+        authorize()?;
+        let body;
+        let params: &dyn IndexParams = if kind == IndexType::Inverted {
+            // Use the declared tokenizer and native posting format, including older formats.
+            let details = lance::index::scalar::fetch_index_details(&dataset, column, first)
+                .await
+                .map_err(index_error)?;
+            let details = details
+                .to_msg::<lance_index::pbold::InvertedIndexDetails>()
+                .map_err(index_error)?;
+            body = FtsIndexBuilder::try_from(&details)
+                .map_err(index_error)?
+                .memory_limit_mb((budget_mib as u64 / 16).clamp(1, 32))
+                .num_workers(1);
+            &body
+        } else {
+            &btree
+        };
+        let segment = build_segment(&mut dataset, column, kind, params, &name, ids).await?;
+        authorize()?;
+        dataset
+            .commit_existing_index_segments(&name, column, vec![segment])
+            .await
+            .map_err(index_error)?;
+        wrapper.update(dataset.clone());
+    }
+    Ok(())
+}
+
+fn tail_group(
+    segments: &[&IndexMetadata],
+    live: &BTreeMap<u32, usize>,
+    (fragment_limit, row_limit): (usize, usize),
+) -> Option<Vec<u32>> {
+    let mut bitmaps = segments.iter().map(|s| s.fragment_bitmap.as_ref());
+    let mut covered = bitmaps.next()??.clone();
+    for bitmap in bitmaps {
+        let bitmap = bitmap?;
+        if !covered.is_disjoint(bitmap) {
+            return None;
+        }
+        covered |= bitmap;
+    }
+    let mut ids: Vec<_> = live
+        .keys()
+        .copied()
+        .filter(|id| !covered.contains(*id))
+        .take(fragment_limit + 1)
+        .collect();
+    if ids.is_empty()
+        || ids.len() > fragment_limit
+        || covered.len() != (live.len() - ids.len()) as u64
+    {
+        return None;
+    }
+    let mut rows = ids
+        .iter()
+        .try_fold(0usize, |n, id| n.checked_add(live[id]))?;
+    if rows > row_limit {
+        return None;
+    }
+    // Merge equal or smaller tiers. A large clean segment stays untouched; repeated
+    // single-row updates share progressively larger segments within the build budget.
+    let mut siblings = Vec::new();
+    for segment in segments {
+        let bitmap = segment.fragment_bitmap.as_ref()?;
+        if bitmap.len() + ids.len() as u64 <= fragment_limit as u64 {
+            let rows = bitmap
+                .iter()
+                .try_fold(0usize, |n, id| n.checked_add(*live.get(&id)?))?;
+            siblings.push((rows, bitmap));
+        }
+    }
+    siblings.sort_unstable_by_key(|(rows, _)| *rows);
+    for (size, bitmap) in siblings {
+        if size > rows || size > row_limit - rows {
+            break;
+        }
+        if bitmap.len() as usize <= fragment_limit - ids.len() {
+            ids.extend(bitmap.iter());
+            rows += size;
+        }
+    }
+    Some(ids)
 }
