@@ -163,6 +163,13 @@ from the data files. Each new group records its coverage so a retry can resume.
 For an old index with missing coverage, Lance can recover a B-tree's fragment
 IDs from its stored row addresses. When an index requires replacement, its old
 segments stay registered until all new groups are ready for a single commit.
+
+When an update leaves a small gap in a heavily segmented lexical index,
+the writer uses the recorded fragment coverage to train the new segment.
+It can include smaller existing segments within the same row and fragment
+limits, so repeated small writes can share a segment. It preserves the
+index's tokenizer and postings format. Tables with ambiguous coverage or
+unsupported index metadata use Lance's native maintenance path.
 The product creates address-based tables. If an externally created table uses
 stable row IDs and lacks coverage for multiple indexed columns, an explicit
 `index rebuild` reconstructs the candidate from authoritative records.

@@ -32,6 +32,7 @@ use crate::storage::{
 
 const GENERATION: &str = "lexical-icu-v1";
 const TABLE: &str = "memory_lexical_v1";
+const MAX_LEXICAL_SEGMENTS: usize = 4;
 fn error(code: &'static str) -> StorageError {
     StorageError::new(code)
 }
@@ -646,7 +647,6 @@ impl Index {
         use lance::index::DatasetIndexExt;
         let dataset = self.table.dataset()?.get().await.ok()?;
         let indices = dataset.load_indices().await.ok()?;
-        const MAX_LEXICAL_SEGMENTS: usize = 4;
         if indices.len() > 3 * MAX_LEXICAL_SEGMENTS {
             return None;
         }
@@ -753,10 +753,12 @@ impl Index {
                     )
                     .await?;
                 OptimizeOptions::append()
+            } else if let Some(count) = self.lexical_merge_count().await {
+                OptimizeOptions::merge(count)
             } else {
-                self.lexical_merge_count()
-                    .await
-                    .map_or_else(OptimizeOptions::default, OptimizeOptions::merge)
+                lexical::extend_segmented_tail(table, self.budget_mib, authorize).await?;
+                authorize()?;
+                OptimizeOptions::default()
             };
             table
                 .optimize(lancedb::table::OptimizeAction::Index(options))
