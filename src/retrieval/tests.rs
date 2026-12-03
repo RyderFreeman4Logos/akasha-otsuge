@@ -1974,6 +1974,16 @@ async fn append_lexical_fragment(index: &Index, n: u64, scope: &Scope) {
 }
 
 async fn append_lexical_range(index: &Index, rows: std::ops::Range<u64>, scope: &Scope) {
+    let texts = rows.clone().map(|n| format!("distinctword{}", n / 2));
+    append_lexical_texts(index, rows, scope, texts).await;
+}
+
+async fn append_lexical_texts(
+    index: &Index,
+    rows: std::ops::Range<u64>,
+    scope: &Scope,
+    texts: impl Iterator<Item = String>,
+) {
     let ids: Vec<_> = rows.clone().map(|n| format!("member-{n}")).collect();
     let scope_key = hash(&serde_json::to_vec(scope).unwrap());
     let row = RecordBatch::try_new(
@@ -1987,9 +1997,7 @@ async fn append_lexical_range(index: &Index, rows: std::ops::Range<u64>, scope: 
             Arc::new(StringArray::from_iter_values(
                 rows.clone().map(|_| scope_key.as_str()),
             )),
-            Arc::new(StringArray::from_iter_values(
-                rows.map(|n| format!("distinctword{}", n / 2)),
-            )),
+            Arc::new(StringArray::from_iter_values(texts)),
         ],
     )
     .unwrap();
@@ -2378,4 +2386,325 @@ async fn readable_legacy_lexical_segments_recover_without_publishing_partial_rep
         drop((index, published));
         store.close().await.unwrap();
     }
+}
+
+#[cfg(target_os = "linux")]
+async fn watch_body_readers(index: &Index, root: &std::path::Path) -> impl FnOnce() {
+    use lance::index::DatasetIndexExt;
+    use rustix::fs::inotify::{self, CreateFlags, ReadFlags, WatchFlags};
+    use std::collections::HashSet;
+
+    let dataset = index.table.dataset().unwrap().get().await.unwrap();
+    let watches = inotify::init(CreateFlags::NONBLOCK).unwrap();
+    let segments = dataset.load_indices().await.unwrap();
+    let mut watched = HashSet::new();
+    for segment in segments.iter().filter(|s| s.name == "body_idx") {
+        let directory = root
+            .join("data/search")
+            .join(format!("{}.lance", index.table.name()))
+            .join("_indices")
+            .join(segment.uuid.to_string());
+        let posting = std::fs::read_dir(directory)
+            .unwrap()
+            .map(|f| f.unwrap().path())
+            .find(|f| {
+                f.file_name()
+                    .unwrap()
+                    .as_encoded_bytes()
+                    .ends_with(b"_invert.lance")
+            })
+            .unwrap();
+        watched.insert(
+            inotify::add_watch(
+                &watches,
+                posting,
+                WatchFlags::OPEN | WatchFlags::CLOSE_NOWRITE,
+            )
+            .unwrap(),
+        );
+    }
+    move || {
+        let mut buf = [std::mem::MaybeUninit::uninit(); 4096];
+        let mut reader = inotify::Reader::new(&watches, &mut buf);
+        let mut live = HashSet::new();
+        let mut visited = HashSet::new();
+        loop {
+            match reader.next() {
+                Ok(e) if e.events().contains(ReadFlags::OPEN) => {
+                    live.insert(e.wd());
+                    visited.insert(e.wd());
+                    assert_eq!(
+                        live.len(),
+                        1,
+                        "cold query retained multiple FTS segment readers"
+                    );
+                }
+                Ok(e) if e.events().contains(ReadFlags::CLOSE_NOWRITE) => {
+                    live.remove(&e.wd());
+                }
+                Ok(_) => (),
+                Err(rustix::io::Errno::AGAIN) => break,
+                Err(e) => panic!("inotify: {e}"),
+            }
+        }
+        assert!(live.is_empty(), "cold query retained FTS segment readers");
+        assert_eq!(visited, watched, "cold query skipped an FTS segment");
+    }
+}
+
+#[tokio::test]
+async fn cold_scoped_keyword_matches_native_global_bm25_across_segments() {
+    let fixture = Fixture::new();
+    let config = fixture.config();
+    let store = Storage::open(&config).await.unwrap();
+    let index = Index::open(&config, &store).await.unwrap();
+    let own = scope();
+    let foreign = Scope {
+        project: Some("private".into()),
+        ..scope()
+    };
+    let query = "maple spruce";
+    for group in 0..6u64 {
+        let range = group * 512..(group + 1) * 512;
+        let texts = range.clone().map(|row| match row % 512 {
+            0..=5 => format!(
+                "{} {}",
+                "maple ".repeat(1 + group as usize),
+                "spruce ".repeat(6 - group as usize)
+            ),
+            6..=9 => "spruce".into(),
+            _ if group.is_multiple_of(2) => "maple meadow".into(),
+            _ => "ordinary meadow".into(),
+        });
+        append_lexical_texts(
+            &index,
+            range,
+            if group == 2 { &foreign } else { &own },
+            texts,
+        )
+        .await;
+    }
+    lexical::ensure_indexes(&index.table, 1, true, true, &|| Ok(()))
+        .await
+        .unwrap();
+    assert_eq!(
+        index
+            .table
+            .index_stats("body_idx")
+            .await
+            .unwrap()
+            .unwrap()
+            .num_indices,
+        Some(6)
+    );
+    index.table.delete("revision = 0").await.unwrap();
+    drop(index);
+    let index = Index::open(&config, &store).await.unwrap();
+    let key = hash(&serde_json::to_vec(&own).unwrap());
+    // Force the bounded path even if a future eligibility change would send this fixture to the scanner.
+    #[cfg(target_os = "linux")]
+    let verify_readers = watch_body_readers(&index, &fixture.0).await;
+    let got = keyword::segmented(&index.table, query, &key, 20)
+        .await
+        .unwrap()
+        .unwrap();
+    #[cfg(target_os = "linux")]
+    verify_readers();
+    assert_eq!(got.len(), 20);
+    assert_native_bm25(&index, query, &key, &got).await;
+    assert!(
+        index
+            .keyword("unknownword", &own, 20)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let none = Scope {
+        project: Some("empty".into()),
+        ..scope()
+    };
+    assert!(index.keyword(query, &none, 20).await.unwrap().is_empty());
+    append_lexical_texts(
+        &index,
+        3072..3073,
+        &own,
+        ["unindexedtoken".into()].into_iter(),
+    )
+    .await;
+    drop(index);
+    let index = Index::open(&config, &store).await.unwrap();
+    #[cfg(target_os = "linux")]
+    let verify_readers = watch_body_readers(&index, &fixture.0).await;
+    assert_eq!(
+        keyword::segmented(&index.table, "unindexedtoken", &key, 5)
+            .await
+            .unwrap()
+            .expect("bounded mixed search"),
+        vec![("member-3072".into(), 3072)]
+    );
+    #[cfg(target_os = "linux")]
+    verify_readers();
+    let range = 3073..3230;
+    let texts = range.clone().map(|n| match n % 5 {
+        0 => "maple spruce spruce spruce".into(),
+        1 => "spruce spruce spruce spruce spruce spruce spruce".into(),
+        _ => "alder".into(),
+    });
+    append_lexical_texts(&index, range, &own, texts).await;
+    append_lexical_texts(
+        &index,
+        3230..3240,
+        &foreign,
+        (3230..3240).map(|_| "spruce unindexedtoken".into()),
+    )
+    .await;
+    index
+        .table
+        .delete("revision = 3073 OR revision = 3081")
+        .await
+        .unwrap();
+    let mixed = keyword::segmented(&index.table, query, &key, 65)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(mixed.iter().any(|(_, r)| *r >= 3073));
+    assert!(mixed.iter().any(|(_, r)| *r < 3072));
+    assert!(
+        mixed
+            .iter()
+            .all(|(_, r)| *r < 3230 && ![3073, 3081].contains(r))
+    );
+    assert_native_bm25(&index, query, &key, &mixed).await;
+    assert_eq!(
+        index.keyword("unindexedtoken", &own, 5).await.unwrap(),
+        vec![("member-3072".into(), 3072)]
+    );
+    // Simulate independently published columns. Postings now cover the new rows,
+    // while their scope values are still present only in the data fragments.
+    {
+        use lance::index::{DatasetIndexExt, DatasetIndexInternalExt};
+        let wrapper = index.table.dataset().unwrap();
+        let mut dataset = (*wrapper.get().await.unwrap()).clone();
+        let fragments = dataset
+            .unindexed_fragments("body_idx")
+            .await
+            .unwrap()
+            .iter()
+            .map(|f| u32::try_from(f.id).unwrap())
+            .collect();
+        let old = dataset.load_indices_by_name("body_idx").await.unwrap();
+        let details = old[0]
+            .index_details
+            .as_ref()
+            .unwrap()
+            .to_msg::<lance_index::pbold::InvertedIndexDetails>()
+            .unwrap();
+        let params = FtsIndexBuilder::try_from(&details).unwrap().num_workers(1);
+        let segment = dataset
+            .create_index_builder(&["body"], lance_index::IndexType::Inverted, &params)
+            .name("body_idx".to_owned())
+            .replace(true)
+            .fragments(fragments)
+            .execute_uncommitted()
+            .await
+            .unwrap();
+        dataset
+            .commit_existing_index_segments("body_idx", "body", vec![segment])
+            .await
+            .unwrap();
+        wrapper.update(dataset);
+    }
+    assert_eq!(
+        index
+            .table
+            .index_stats("body_idx")
+            .await
+            .unwrap()
+            .unwrap()
+            .num_unindexed_rows,
+        0
+    );
+    assert!(
+        index
+            .table
+            .index_stats("scope_idx")
+            .await
+            .unwrap()
+            .unwrap()
+            .num_unindexed_rows
+            > 0
+    );
+    assert_eq!(
+        keyword::segmented(&index.table, "unindexedtoken", &key, 5)
+            .await
+            .unwrap()
+            .unwrap(),
+        vec![("member-3072".into(), 3072)]
+    );
+    // A legacy table without scope index details keeps the normal native query path.
+    index.table.drop_index("scope_idx").await.unwrap();
+    assert!(
+        keyword::segmented(&index.table, "unindexedtoken", &key, 5)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        index.keyword("unindexedtoken", &own, 5).await.unwrap(),
+        vec![("member-3072".into(), 3072)]
+    );
+    drop(index);
+    store.close().await.unwrap();
+}
+
+async fn assert_native_bm25(index: &Index, query: &str, key: &str, got: &[(String, u64)]) {
+    let mut oracle = index
+        .table
+        .query()
+        .only_if(format!("scope = '{key}'"))
+        .select(Select::Columns(vec!["revision".into(), "_score".into()]))
+        .full_text_search(
+            lance_index::scalar::FullTextSearchQuery::new(query.into())
+                .with_column("body".into())
+                .unwrap(),
+        )
+        .limit(4096)
+        .execute()
+        .await
+        .unwrap();
+    let mut ranked = Vec::new();
+    let mut scores = std::collections::HashMap::new();
+    while let Some(batch) = oracle.try_next().await.unwrap() {
+        let rev = batch
+            .column_by_name("revision")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<UInt64Array>()
+            .unwrap();
+        let score = batch
+            .column_by_name("_score")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<arrow_array::Float32Array>()
+            .unwrap();
+        for i in 0..batch.num_rows() {
+            ranked.push(score.value(i).to_bits());
+            scores.insert(rev.value(i), score.value(i).to_bits());
+        }
+    }
+    assert!(ranked.len() > got.len() && ranked[0] != ranked[got.len() - 1]);
+    assert!(!scores.contains_key(&0));
+    assert!(scores.keys().all(|r| r / 512 != 2));
+    let actual: Vec<_> = got
+        .iter()
+        .map(|(id, rev)| {
+            assert_eq!(id, &format!("member-{rev}"));
+            scores[rev]
+        })
+        .collect();
+    assert_eq!(
+        actual,
+        ranked[..got.len()],
+        "native BM25 score and order, including ties"
+    );
 }
