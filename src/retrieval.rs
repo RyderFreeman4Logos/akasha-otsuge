@@ -1,5 +1,6 @@
 //! Rebuildable disk search; authority remains in Storage and Domain.
 mod batch;
+mod keyword;
 mod lexical;
 #[cfg(test)]
 mod tests;
@@ -1048,7 +1049,11 @@ impl Index {
         if !(1..=100).contains(&limit) {
             return Err(error("INVALID_SEARCH_BUDGET"));
         }
-        let filter = format!("scope = '{}'", hash(&serde_json::to_vec(scope)?));
+        let scope_key = hash(&serde_json::to_vec(scope)?);
+        if let Some(rows) = keyword::segmented(&self.table, query, &scope_key, limit).await? {
+            return Ok(rows);
+        }
+        let filter = format!("scope = '{scope_key}'");
         let batches = self
             .table
             .query()
@@ -1073,22 +1078,31 @@ async fn candidates(
 ) -> Result<Vec<(String, u64)>> {
     let mut result = Vec::new();
     while let Some(batch) = batches.try_next().await.map_err(index_error)? {
-        let ids = batch
-            .column_by_name("id")
-            .and_then(|a| a.as_any().downcast_ref::<StringArray>())
-            .ok_or_else(|| error("INDEX_CORRUPT"))?;
-        let revisions = batch
-            .column_by_name("revision")
-            .and_then(|a| a.as_any().downcast_ref::<UInt64Array>())
-            .ok_or_else(|| error("INDEX_CORRUPT"))?;
-        for row in 0..batch.num_rows() {
-            if ids.is_null(row) || revisions.is_null(row) || result.len() == limit {
-                return Err(error("INDEX_CORRUPT"));
-            }
-            result.push((ids.value(row).to_owned(), revisions.value(row)));
-        }
+        collect_candidates(&batch, limit, &mut result)?;
     }
     Ok(result)
+}
+
+fn collect_candidates(
+    batch: &RecordBatch,
+    limit: usize,
+    result: &mut Vec<(String, u64)>,
+) -> Result<()> {
+    let ids = batch
+        .column_by_name("id")
+        .and_then(|a| a.as_any().downcast_ref::<StringArray>())
+        .ok_or_else(|| error("INDEX_CORRUPT"))?;
+    let revisions = batch
+        .column_by_name("revision")
+        .and_then(|a| a.as_any().downcast_ref::<UInt64Array>())
+        .ok_or_else(|| error("INDEX_CORRUPT"))?;
+    for row in 0..batch.num_rows() {
+        if ids.is_null(row) || revisions.is_null(row) || result.len() == limit {
+            return Err(error("INDEX_CORRUPT"));
+        }
+        result.push((ids.value(row).to_owned(), revisions.value(row)));
+    }
+    Ok(())
 }
 
 fn completion_outcome(

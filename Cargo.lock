@@ -89,11 +89,13 @@ version = "0.1.0-dev"
 dependencies = [
  "arrow-array",
  "arrow-schema",
+ "async-trait",
  "chrono",
  "futures",
  "lance",
  "lance-index",
  "lance-io",
+ "lance-select",
  "lancedb",
  "reqwest",
  "rusqlite",
