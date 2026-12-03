@@ -158,8 +158,14 @@ The public lexical table builds FTS before exposing its first checkpoint.
 A private rebuild can defer lexical indexing until the target. For large
 candidates it builds the key, scope, and full-text indexes in groups of Lance
 fragments. Each group has a row limit and a fragment limit. A single fragment
-that exceeds the row limit runs alone. Each completed group records its
-coverage in the native index so a retry can resume after interruption.
+that exceeds the row limit runs alone. The writer reads missing row counts
+from the data files. Each new group records its coverage so a retry can resume.
+For an old index with missing coverage, Lance can recover a B-tree's fragment
+IDs from its stored row addresses. When an index requires replacement, its old
+segments stay registered until all new groups are ready for a single commit.
+The product creates address-based tables. If an externally created table uses
+stable row IDs and lacks coverage for multiple indexed columns, an explicit
+`index rebuild` reconstructs the candidate from authoritative records.
 
 A fresh bulk vector table trains IVF at the target or when its vectors reach
 one sixteenth of the memory budget, checked at each window. Later native
