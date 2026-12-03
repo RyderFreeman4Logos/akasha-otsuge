@@ -2511,6 +2511,153 @@ async fn cold_scoped_keyword_matches_native_global_bm25_across_segments() {
     #[cfg(target_os = "linux")]
     verify_readers();
     assert_eq!(got.len(), 20);
+    assert_native_bm25(&index, query, &key, &got).await;
+    assert!(
+        index
+            .keyword("unknownword", &own, 20)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let none = Scope {
+        project: Some("empty".into()),
+        ..scope()
+    };
+    assert!(index.keyword(query, &none, 20).await.unwrap().is_empty());
+    append_lexical_texts(
+        &index,
+        3072..3073,
+        &own,
+        ["unindexedtoken".into()].into_iter(),
+    )
+    .await;
+    drop(index);
+    let index = Index::open(&config, &store).await.unwrap();
+    #[cfg(target_os = "linux")]
+    let verify_readers = watch_body_readers(&index, &fixture.0).await;
+    assert_eq!(
+        keyword::segmented(&index.table, "unindexedtoken", &key, 5)
+            .await
+            .unwrap()
+            .expect("bounded mixed search"),
+        vec![("member-3072".into(), 3072)]
+    );
+    #[cfg(target_os = "linux")]
+    verify_readers();
+    let range = 3073..3230;
+    let texts = range.clone().map(|n| match n % 5 {
+        0 => "maple spruce spruce spruce".into(),
+        1 => "spruce spruce spruce spruce spruce spruce spruce".into(),
+        _ => "alder".into(),
+    });
+    append_lexical_texts(&index, range, &own, texts).await;
+    append_lexical_texts(
+        &index,
+        3230..3240,
+        &foreign,
+        (3230..3240).map(|_| "spruce unindexedtoken".into()),
+    )
+    .await;
+    index
+        .table
+        .delete("revision = 3073 OR revision = 3081")
+        .await
+        .unwrap();
+    let mixed = keyword::segmented(&index.table, query, &key, 65)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(mixed.iter().any(|(_, r)| *r >= 3073));
+    assert!(mixed.iter().any(|(_, r)| *r < 3072));
+    assert!(
+        mixed
+            .iter()
+            .all(|(_, r)| *r < 3230 && ![3073, 3081].contains(r))
+    );
+    assert_native_bm25(&index, query, &key, &mixed).await;
+    assert_eq!(
+        index.keyword("unindexedtoken", &own, 5).await.unwrap(),
+        vec![("member-3072".into(), 3072)]
+    );
+    // Simulate independently published columns. Postings now cover the new rows,
+    // while their scope values are still present only in the data fragments.
+    {
+        use lance::index::{DatasetIndexExt, DatasetIndexInternalExt};
+        let wrapper = index.table.dataset().unwrap();
+        let mut dataset = (*wrapper.get().await.unwrap()).clone();
+        let fragments = dataset
+            .unindexed_fragments("body_idx")
+            .await
+            .unwrap()
+            .iter()
+            .map(|f| u32::try_from(f.id).unwrap())
+            .collect();
+        let old = dataset.load_indices_by_name("body_idx").await.unwrap();
+        let details = old[0]
+            .index_details
+            .as_ref()
+            .unwrap()
+            .to_msg::<lance_index::pbold::InvertedIndexDetails>()
+            .unwrap();
+        let params = FtsIndexBuilder::try_from(&details).unwrap().num_workers(1);
+        let segment = dataset
+            .create_index_builder(&["body"], lance_index::IndexType::Inverted, &params)
+            .name("body_idx".to_owned())
+            .replace(true)
+            .fragments(fragments)
+            .execute_uncommitted()
+            .await
+            .unwrap();
+        dataset
+            .commit_existing_index_segments("body_idx", "body", vec![segment])
+            .await
+            .unwrap();
+        wrapper.update(dataset);
+    }
+    assert_eq!(
+        index
+            .table
+            .index_stats("body_idx")
+            .await
+            .unwrap()
+            .unwrap()
+            .num_unindexed_rows,
+        0
+    );
+    assert!(
+        index
+            .table
+            .index_stats("scope_idx")
+            .await
+            .unwrap()
+            .unwrap()
+            .num_unindexed_rows
+            > 0
+    );
+    assert_eq!(
+        keyword::segmented(&index.table, "unindexedtoken", &key, 5)
+            .await
+            .unwrap()
+            .unwrap(),
+        vec![("member-3072".into(), 3072)]
+    );
+    // A legacy table without scope index details keeps the normal native query path.
+    index.table.drop_index("scope_idx").await.unwrap();
+    assert!(
+        keyword::segmented(&index.table, "unindexedtoken", &key, 5)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        index.keyword("unindexedtoken", &own, 5).await.unwrap(),
+        vec![("member-3072".into(), 3072)]
+    );
+    drop(index);
+    store.close().await.unwrap();
+}
+
+async fn assert_native_bm25(index: &Index, query: &str, key: &str, got: &[(String, u64)]) {
     let mut oracle = index
         .table
         .query()
@@ -2521,7 +2668,7 @@ async fn cold_scoped_keyword_matches_native_global_bm25_across_segments() {
                 .with_column("body".into())
                 .unwrap(),
         )
-        .limit(3072)
+        .limit(4096)
         .execute()
         .await
         .unwrap();
@@ -2560,35 +2707,4 @@ async fn cold_scoped_keyword_matches_native_global_bm25_across_segments() {
         ranked[..got.len()],
         "native BM25 score and order, including ties"
     );
-    assert!(
-        index
-            .keyword("unknownword", &own, 20)
-            .await
-            .unwrap()
-            .is_empty()
-    );
-    let none = Scope {
-        project: Some("empty".into()),
-        ..scope()
-    };
-    assert!(index.keyword(query, &none, 20).await.unwrap().is_empty());
-    append_lexical_texts(
-        &index,
-        3072..3073,
-        &own,
-        ["unindexedtoken".into()].into_iter(),
-    )
-    .await;
-    assert!(
-        keyword::segmented(&index.table, "unindexedtoken", &key, 5)
-            .await
-            .unwrap()
-            .is_none()
-    );
-    assert_eq!(
-        index.keyword("unindexedtoken", &own, 5).await.unwrap(),
-        vec![("member-3072".into(), 3072)]
-    );
-    drop(index);
-    store.close().await.unwrap();
 }
