@@ -1837,3 +1837,346 @@ async fn bulk_legacy_vector_tail_resumes_from_committed_fragment_groups() {
         .await
         .unwrap();
 }
+
+#[tokio::test]
+async fn fragmented_lexical_build_resumes_each_column_before_final_maintenance() {
+    use lance::index::DatasetIndexExt;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    const ROWS: u64 = 72;
+    let fixture = Fixture::new();
+    let config = resolve(
+        "[runtime]\nmemory_budget_mib = 4",
+        None,
+        "",
+        fixture.config().base_paths(),
+    )
+    .unwrap();
+    let store = Storage::open(&config).await.unwrap();
+    let mut pending = Index::start_rebuild(&store, "fragmented", 1, &|| Ok(()))
+        .await
+        .unwrap();
+    let open = || async {
+        Index::open_generation(
+            Arc::new(IndexOwner::open(&config).await.unwrap()),
+            pending_rebuild(&store).unwrap().unwrap(),
+            true,
+        )
+        .await
+        .unwrap()
+    };
+    let index = open().await;
+    let scope_for = |n: u64| Scope {
+        project: Some(format!("project{}", n % 2)),
+        ..scope()
+    };
+
+    for n in 0..ROWS {
+        append_lexical_fragment(&index, n, &scope_for(n)).await;
+    }
+    pending.indexed_rows = ROWS as usize;
+    pending.lexical_watermark = store.sequence().unwrap();
+    save_pending(&store, 1, Some(&pending), &|| Ok(()))
+        .await
+        .unwrap();
+    let target = store.sequence().unwrap();
+    let backlog = target - pending.lexical_watermark;
+    let checks = AtomicUsize::new(0);
+    let check = || {
+        // Cancel after training group two but before committing it.
+        if checks.fetch_add(1, Ordering::Relaxed) == 4 {
+            return Err(error("CANCELLED"));
+        }
+        Ok(())
+    };
+    let mut mode = SyncMode::for_backlog(backlog, false, &check);
+    assert!(!mode.bulk());
+    let refused = index
+        .sync_window(&store, target, 1, &mut mode, &|| Ok(()))
+        .await;
+    assert!(matches!(refused, Err(e) if e.code == "CANCELLED"));
+    drop(index);
+    assert_eq!(
+        pending_rebuild(&store).unwrap().unwrap().lexical_watermark,
+        pending.lexical_watermark
+    );
+    assert_eq!(status(&store).unwrap().lexical_watermark, 0);
+    let index = open().await;
+    let stats = index.table.index_stats("key_idx").await.unwrap().unwrap();
+    assert_eq!(
+        (stats.num_indexed_rows, stats.num_unindexed_rows),
+        (8, ROWS as usize - 8)
+    );
+    let mut mode = SyncMode::for_backlog(backlog, false, &|| Ok(()));
+    let resumed = index
+        .sync_window(&store, target, 1, &mut mode, &|| Ok(()))
+        .await
+        .unwrap();
+    assert_eq!(resumed.lexical_watermark, target);
+    assert_eq!(status(&store).unwrap().lexical_watermark, 0);
+    assert!(index.lexical_merge_count().await.is_none());
+    let original = index
+        .table
+        .dataset()
+        .unwrap()
+        .get()
+        .await
+        .unwrap()
+        .load_indices()
+        .await
+        .unwrap();
+    index.maintain_tables(None, true, &|| Ok(())).await.unwrap();
+    drop(index);
+    let index = open().await;
+    let dataset = index.table.dataset().unwrap().get().await.unwrap();
+    let current = dataset.load_indices().await.unwrap();
+    // Compaction can rewrite at most 64 of these 72 fragments. A complete
+    // rebuild would replace the untouched segments as well.
+    assert!(dataset.count_fragments() < ROWS as usize);
+
+    for name in ["key_idx", "scope_idx", "body_idx"] {
+        assert!(
+            original.iter().filter(|s| s.name == name).any(|old| current
+                .iter()
+                .any(|s| s.name == name
+                    && s.uuid == old.uuid
+                    && s.fragment_bitmap == old.fragment_bitmap))
+        );
+        let stats = index.table.index_stats(name).await.unwrap().unwrap();
+        assert_eq!(
+            (stats.num_indexed_rows, stats.num_unindexed_rows),
+            (ROWS as usize, 0)
+        );
+    }
+    for n in 0..ROWS {
+        let id = format!("member-{n}");
+        assert_eq!(
+            index
+                .table
+                .count_rows(Some(format!("key = '{}'", hash(id.as_bytes()))))
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            index
+                .keyword(&format!("distinctword{}", n / 2), &scope_for(n), 10)
+                .await
+                .unwrap(),
+            vec![(id, n)]
+        );
+    }
+    drop(index);
+    store.close().await.unwrap();
+}
+
+async fn append_lexical_fragment(index: &Index, n: u64, scope: &Scope) {
+    let id = format!("member-{n}");
+    let scope_key = hash(&serde_json::to_vec(scope).unwrap());
+    let row = RecordBatch::try_new(
+        index.schema.clone(),
+        vec![
+            Arc::new(StringArray::from(vec![hash(id.as_bytes())])),
+            Arc::new(StringArray::from(vec![id])),
+            Arc::new(UInt64Array::from(vec![n])),
+            Arc::new(StringArray::from(vec![scope_key.as_str()])),
+            Arc::new(StringArray::from(vec![format!("distinctword{}", n / 2)])),
+        ],
+    )
+    .unwrap();
+    let rows: Box<dyn arrow_array::RecordBatchReader + Send> = Box::new(RecordBatchIterator::new(
+        [Ok(row)].into_iter(),
+        index.schema.clone(),
+    ));
+    index.table.add(rows).execute().await.unwrap();
+}
+
+#[tokio::test]
+async fn readable_legacy_lexical_segments_recover_without_publishing_partial_replacements() {
+    use lance::index::DatasetIndexExt;
+    use lance::table::format::{MAGIC, MAJOR_VERSION, MINOR_VERSION, pb};
+    use lance_io::traits::WriteExt;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    for (missing, stable) in [
+        ("key_idx", false),
+        ("body_idx", false),
+        ("key_idx", true),
+        ("both", true),
+    ] {
+        let fixture = Fixture::new();
+        let config = fixture.config();
+        let store = Storage::open(&config).await.unwrap();
+        let at = memory(&store, "authority", "oracletree", None).await;
+        let published = Index::open(&config, &store).await.unwrap();
+        sync(&published, &store, at).await;
+        let pending = Index::start_rebuild(&store, "legacy", 1, &|| Ok(()))
+            .await
+            .unwrap();
+        let open = || async {
+            Index::open_generation(
+                Arc::new(IndexOwner::open(&config).await.unwrap()),
+                pending.clone(),
+                true,
+            )
+            .await
+            .unwrap()
+        };
+        let index = open().await;
+        if stable {
+            let native = index.table.dataset().unwrap();
+            let mut ds = (*native.get().await.unwrap()).clone();
+            ds.migrate_to_stable_row_ids().await.unwrap();
+            native.update(ds);
+        }
+        for n in 0..12 {
+            append_lexical_fragment(&index, n, &scope()).await;
+            if n == 1 {
+                lexical::ensure_indexes(&index.table, 1, true, true, &|| Ok(()))
+                    .await
+                    .unwrap();
+            }
+        }
+        // Encode the legacy optional-field layout into this isolated fixture. The
+        // real index/data files and their row addresses remain exactly as written.
+        let dataset = index.table.dataset().unwrap().get().await.unwrap();
+        let old = dataset.load_indices().await.unwrap();
+        let target = if missing == "both" {
+            "key_idx"
+        } else {
+            missing
+        };
+        let uuid = old.iter().find(|s| s.name == target).unwrap().uuid;
+        let (manifest, location) = dataset.latest_manifest().await.unwrap();
+        let mut manifest = (*manifest).clone();
+        for fragment in Arc::make_mut(&mut manifest.fragments) {
+            fragment.physical_rows = None;
+        }
+        let section = pb::IndexSection {
+            indices: old
+                .iter()
+                .map(|s| {
+                    let mut meta = pb::IndexMetadata::from(s);
+                    if meta.name == target || (missing == "both" && meta.name == "scope_idx") {
+                        meta.fragment_bitmap.clear();
+                    }
+                    meta
+                })
+                .collect(),
+        };
+        let file = fixture
+            .0
+            .join("data/search")
+            .join(format!("{}.lance", table_name(&pending.generation)))
+            .join("_versions")
+            .join(location.path.filename().unwrap());
+        let mut writer = tokio::fs::File::create(file).await.unwrap();
+        manifest.index_section = Some(writer.write_protobuf(&section).await.unwrap());
+        manifest.transaction_section = None;
+        let start = writer.write_struct(&manifest).await.unwrap();
+        writer
+            .write_magics(start, MAJOR_VERSION, MINOR_VERSION, MAGIC)
+            .await
+            .unwrap();
+        writer.sync_all().await.unwrap();
+        drop((writer, dataset, index));
+        let mut index = open().await;
+        let ds = index.table.dataset().unwrap().get().await.unwrap();
+        assert!(ds.iter_fragments().all(|f| f.physical_rows.is_none()));
+        assert!(
+            ds.load_indices_by_name(target).await.unwrap()[0]
+                .fragment_bitmap
+                .is_none()
+        );
+        assert!(index.table.list_indices().await.is_err());
+        let version = ds.version().version;
+        drop(ds);
+        if missing == "both" {
+            let result = lexical::ensure_indexes(&index.table, 1, true, true, &|| Ok(())).await;
+            assert!(matches!(result, Err(e) if e.code=="INDEX_CORRUPT"));
+            assert_eq!(index.table.version().await.unwrap(), version);
+            assert!(
+                index
+                    .mark_damaged_candidate(&store, 1, &|| Ok(()))
+                    .await
+                    .unwrap()
+            );
+            drop(index);
+            let snapshot = crate::config::ConfigManager::new(1, config.clone(), |_| Ok(()))
+                .unwrap()
+                .pin();
+            let replacement = Index::open_candidate(
+                &store,
+                &published.owner,
+                &snapshot,
+                pending_rebuild(&store).unwrap().unwrap(),
+                "rebuild",
+                true,
+                &|| Ok(()),
+            )
+            .await
+            .unwrap();
+            assert_ne!(replacement.generation, pending.generation);
+            sync(&replacement, &store, at).await;
+            for serving in [&published, &replacement] {
+                assert_eq!(
+                    serving.keyword("oracletree", &scope(), 4).await.unwrap(),
+                    [("authority".into(), at)]
+                );
+            }
+            drop((replacement, published));
+            store.close().await.unwrap();
+            continue;
+        }
+        if missing == "body_idx" {
+            // Read twelve row counts, train two groups, then cancel before the
+            // second group could be registered. The original FTS remains intact.
+            let checks = AtomicUsize::new(0);
+            let check = || {
+                if checks.fetch_add(1, Ordering::Relaxed) == 15 {
+                    Err(error("CANCELLED"))
+                } else {
+                    Ok(())
+                }
+            };
+            let result = lexical::ensure_indexes(&index.table, 1, true, true, &check).await;
+            assert!(
+                matches!(&result, Err(e) if e.code=="CANCELLED"),
+                "{result:?} after {} checks",
+                checks.load(Ordering::Relaxed)
+            );
+            drop(index);
+            index = open().await;
+            let ds = index.table.dataset().unwrap().get().await.unwrap();
+            let retained = ds.load_indices_by_name(target).await.unwrap();
+            assert_eq!(retained.len(), 1);
+            assert_eq!(retained[0].uuid, uuid);
+            assert!(retained[0].fragment_bitmap.is_none());
+        }
+        lexical::ensure_indexes(&index.table, 1, true, true, &|| Ok(()))
+            .await
+            .unwrap();
+        drop(index);
+        let index = open().await;
+        let ds = index.table.dataset().unwrap().get().await.unwrap();
+        let recovered = ds.load_indices_by_name(target).await.unwrap();
+        assert_eq!(recovered.len(), 6);
+        assert_eq!(
+            recovered.iter().any(|s| s.uuid == uuid),
+            missing == "key_idx" && !stable
+        );
+        for name in ["key_idx", "scope_idx", "body_idx"] {
+            let stats = index.table.index_stats(name).await.unwrap().unwrap();
+            assert_eq!((stats.num_indexed_rows, stats.num_unindexed_rows), (12, 0));
+        }
+        assert_eq!(
+            index
+                .keyword("distinctword5", &scope(), 2)
+                .await
+                .unwrap()
+                .len(),
+            2
+        );
+        drop((index, published));
+        store.close().await.unwrap();
+    }
+}

@@ -1,10 +1,10 @@
 # MVP-028 逐项验收记录
 
-最近核对日期为 2026-12-02 UTC。初版证据基线为 [a177d6e23568][baseline]。本表按产品契约列出 24 项结果。测试源码给出可运行入口，公开结果链接到报告或回执，各自保留实际运行的提交、环境和限制。[该提交的公开 CI][main-ci] 通过。各版 Linux CI 下载件的成绩列在对应行。正式发行标签、附件校验和及同一发行提交的完整验收和下载复测仍待 [#28][i28]。
+最近核对日期为 2026-12-03 UTC。初版证据基线为 [a177d6e23568][baseline]。本表按产品契约列出 24 项结果。测试源码给出可运行入口，公开结果链接到报告或回执，各自保留实际运行的提交、环境和限制。[该提交的公开 CI][main-ci] 通过。各版 Linux CI 下载件的成绩列在对应行。正式发行标签、附件校验和及同一发行提交的完整验收和下载复测仍待 [#28][i28]。
 
-“组件通过”表示已有公开运行覆盖该行的组件行为。“局部通过”列出已证实的部分和剩余判据。本快照记录 12 月 2 日冻结的共同候选 `5415c933` 及该包的实测结果。后续修复须在各自的可执行文件上验收。最后一列记录该包已实测的部分与待验判据。正式标签和发布附件的重装复验仍由 #28 汇总。旧包、受控本地响应和真实模型结果均保留各自的运行条件。[共同包及哈希][frozen] · [历史待办][historic-todo] · [验收门槛][docs-spec-09-md] · [MVP-028 原始验收][docs-spec-issues-mvp-028-md] · [计划与 Issue 索引][docs-plan-issues-index-md]
+“组件通过”和“局部通过”均按行内所列用例判定。最后一列保留 12 月 2 日下载件 `5415c933` 的实测范围；12 月 3 日下载件 `92bf98d5` 的复验见下方共同候选记录。真人盲评、原始规模负载以及正式标签的下载重装仍待完成。[历史包][frozen] · [当前候选][current] · [验收门槛][docs-spec-09-md] · [MVP-028 原始验收][docs-spec-issues-mvp-028-md]
 
-| 原始需求与验收判据 | 计划事项 | 回归用例 | 公开运行或基准 | 结论与缺项 | 共同候选实测与剩余判据 |
+| 原始需求与验收判据 | 计划事项 | 回归用例 | 公开运行或基准 | 结论与缺项 | 5415c933 下载件实测与剩余判据 |
 | --- | --- | --- | --- | --- | --- |
 | [REQ-01][docs-spec-01-md-l17] 新项目与 KISS。新名称、新仓库、Rust 核心；只迁移需要的能力；只保留一种正式存储后端。 | [#1][i1] [#26][i26] | [CLI][tests-cli-rs] | [后端选型][docs-benchmarks-storage-decision-md] | 局部通过。Rust 核心和唯一正式后端可核对，下载的 Linux 候选包已验证干净安装及 487 个依赖的许可清单。[安装记录][pkg] | 下载包已通过干净环境的 Pi 单宿主演练、升级和回滚。原规模后端验收见 [#65][scale-now]。[共同包][frozen] |
 | [REQ-02][docs-spec-01-md-l18] 按需求助。consult 可带一句短 hint，也可省略；不要求调用方输出上下文包；不自动逐轮注入记忆。 | [#10][i10] [#16][i16] [#27][i27] [#181][i181] | [无 hint][no-hint] · [短 hint][short-hint] | [原生 consult][docs-benchmarks-results-mvp016-readme-md] | 局部通过。已有可选 hint 的真实调用；10 组意图已有 Direct 和 Consult 结果，54 份回答待真人盲评。[实测][pairs] [冻结集准入回执][quality-preflight] | 四宿主各跑一次无 hint 和一次短 hint。Codex 首轮用了短 hint，其余三宿主首轮未给 hint。第二轮交换设置。受控本地响应只验证了传递与持久化。10 组意图的回答质量及调用方开销待 [#27][i27]。[宿主回执][host-routes] |
@@ -69,7 +69,11 @@ Pi 1.4.0 候选包演练在隔离存储和确定性本地协议响应下串联�
 
 ## 共同候选与历史验收范围
 
-共同 Linux 候选包的 `SOURCE_COMMIT` 为 `5415c93301d4374f5dc56e69e67b9aff56af9291`。它与 `main` 合并提交 `bf21d029` 的树相同。公开工作流 46926679031 产出制品 15636321955，ELF 的 SHA-256 为 `235ba5b99ccd6f71e5b498b06abc0a0d8c0768df12388c232a8bdaaadc6f32a1`。#65、#26、#27、#28 共用这份下载件。加上 #180、#181、#182 和 [#193][i193]，这份快照共八项开放。各项历史运行保留原提交。[冻结记录与完整哈希][frozen] · [Linux 制品][artifact] · [同树主线 CI][frozen-ci] · [八项待办](todo.md)
+12 月 3 日核验的 Linux 下载件来自 `92bf98d5dbd8d89b2d78ef3c9ffb9f6668b9d6ab`，与产品合并提交 `73f0169e` 同树。发行工作流 46951911445 的制品编号为 15643738991。四宿主共 16 项本地观测、五次原文读取、升级回滚与两个墙钟测试通过。K5 冷开后，配置状态、生效配置与 daemon 状态均在首次请求的 3.57 秒内返回，#193 已关闭。[共同包及哈希][current] · [宿主实测][current-hosts] · [配置冷读][current-cold] · [七项待办](todo.md)
+
+同包重新转换原始 SQLite，29 张表的 3,525,645 行通过核对。两次导入、一次重复导入、两次导出均保留 27,511 个提交和 1,687,022 条修订。两个进程冷启读回原文与待审状态，队列均为空。按 RC2 时钟重放的完整输出也逐字节相同。[迁移验收][current-migration]
+
+原始库已写入 11,564,715 行词法数据和 999,963 个向量。候选有 47,090 个词法片段，首个标量索引仍未提交。60 道冻结题的 120 次本地准入覆盖全部分母，27 对可运行，33 对缺少获准输入。真实回答、54 份答复的真人盲评和百客户端负载仍待验收。[原始库][current-scale] · [逐题准入][current-quality] · [安装与 GB10][current-guides]
 
 A5 进程退出前的采样为 500,573 行词法记录和 313,195 个向量。12 月 2 日独立冷开读到 500,621 行和 313,259 个向量，队列已空，四条原文与预期一致。原 WAL 及冷开后的作业都记录了 `INDEX_INTERRUPTED`。冻结评测的两臂各有 27 项准入和 33 项缺少获准输入，V02 另缺前置记录。仍无真人评审员为 54 份匿名答复评分。[A5 冷开与封存 WAL][a5-status] · [原样本准入记录][quality-preflight]
 
@@ -357,3 +361,10 @@ A5 进程退出前的采样为 500,573 行词法记录和 313,195 个向量。12
 [incident-fixture]: https://github.com/RyderFreeman4Logos/akasha-otsuge/blob/5415c93301d4374f5dc56e69e67b9aff56af9291/tests/fixtures/pi/1.4.0/check_release_rehearsal.py#L313-L427
 [notification-fixture]: https://github.com/RyderFreeman4Logos/akasha-otsuge/blob/5415c93301d4374f5dc56e69e67b9aff56af9291/tests/fixtures/pi/1.4.0/check_release_rehearsal.py#L430-L499
 [reload-fixture]: https://github.com/RyderFreeman4Logos/akasha-otsuge/blob/5415c93301d4374f5dc56e69e67b9aff56af9291/tests/fixtures/pi/1.4.0/check_release_rehearsal.py#L210-L249
+[current]: https://github.com/RyderFreeman4Logos/akasha-otsuge/issues/182#issuecomment-7385144558
+[current-hosts]: https://github.com/RyderFreeman4Logos/akasha-otsuge/issues/27#issuecomment-7385540142
+[current-guides]: https://github.com/RyderFreeman4Logos/akasha-otsuge/issues/26#issuecomment-7385455849
+[current-scale]: https://github.com/RyderFreeman4Logos/akasha-otsuge/issues/65#issuecomment-7384989374
+[current-cold]: https://github.com/RyderFreeman4Logos/akasha-otsuge/issues/193#issuecomment-7384741188
+[current-quality]: https://github.com/RyderFreeman4Logos/akasha-otsuge/issues/181#issuecomment-7384915528
+[current-migration]: https://github.com/RyderFreeman4Logos/akasha-otsuge/issues/28#issuecomment-7386129939

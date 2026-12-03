@@ -2,10 +2,8 @@ use super::*;
 use std::collections::BTreeMap;
 
 /// Backfill state belongs to one serialized native writer and its pinned target.
-#[derive(Default)]
 pub(crate) enum SyncMode<'a> {
-    #[default]
-    Incremental,
+    Incremental(&'a (dyn Fn() -> Result<()> + Sync)),
     Bulk {
         native_ceiling: Option<u64>,
         check: &'a (dyn Fn() -> Result<()> + Sync),
@@ -24,7 +22,7 @@ impl<'a> SyncMode<'a> {
                 check,
             }
         } else {
-            Self::Incremental
+            Self::Incremental(check)
         }
     }
 
@@ -33,10 +31,9 @@ impl<'a> SyncMode<'a> {
     }
 
     pub(super) fn check(&self) -> Result<()> {
-        if let Self::Bulk { check, .. } = self {
-            check()?;
+        match self {
+            Self::Incremental(check) | Self::Bulk { check, .. } => check(),
         }
-        Ok(())
     }
 
     pub(super) fn end(&self, before: u64, target: u64) -> u64 {
