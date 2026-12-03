@@ -18,7 +18,7 @@ The December 3 Linux candidate is `92bf98d5`. Seven issues remain open (#26, #27
 ### [#65][i65] Production scale and recovery
 
 - On `5415c933`, the earlier checkpoint retained four original records at lexical watermark 22,528 and vector watermark 14,336. [Earlier checkpoint][frozen]
-- On `92bf98d5`, the original build reached 11,564,715 lexical rows and 999,963 vectors. Its candidate lexical manifest had 47,090 fragments and no committed scalar index. The candidate watermarks stayed at 23,142,400 and 23,107,584 across a 6 h 20 min gap between successful status reads. The process incurred 49.71 TB of physical reads during that interval. [Original-store measurements][current-scale]
+- On `92bf98d5`, the original build reached 11,564,715 lexical rows and 999,963 vectors. Its candidate lexical manifest had 47,090 fragments and no committed scalar index. The candidate watermarks stayed at 23,142,400 and 23,107,584 across a 6 h 20 min gap between successful status reads. The process incurred 49.71 TB of physical reads during that interval. After its forced exit, the 92bf98d5 and 3af11755 downloads independently cold-opened the K6 snapshot and verified the original records, interrupted job and exact watermarks. [Original-store measurements][current-scale] · [Cold recovery][k6-cold]
 - **Remaining.** Publish and independently reopen the generation. Check physical retrieval and withdrawals, 100,000 historical edits, all three 100-client intervals, memory limits, backlog and recovery. [Scale specification][scale]
 
 ### [#26][i26] Installation and upgrade
@@ -36,7 +36,7 @@ The December 3 Linux candidate is `92bf98d5`. Seven issues remain open (#26, #27
 ### [#28][i28] Release and final readback
 
 - The candidate passed the nine-step Pi rehearsal, upgrade and rollback, and two real wall-clock tests with local endpoints. The earlier `5415c933` run also included ten controlled product regressions. [Candidate gates][current] · [Earlier regressions][release-now]
-- On `92bf98d5`, a fresh conversion matched all 29 source tables (3,525,645 rows). The package imported the archive, exported it and imported the export into a second empty store. The archive contains 27,511 commits and 1,687,022 revisions. [Original-data run][i28]
+- On `92bf98d5`, all 29 source tables matched (3,525,645 rows). Two imports, a duplicate import and two exports preserved 27,511 commits and 1,687,022 revisions. Two cold starts recovered the original records, pending review state and empty queues. Replaying the RC2 clock reproduced its output byte for byte. [Original-data run][current-migration]
 - On `5415c933`, fresh conversion matched all 29 table digests, and recovery, duplicate import, exports and cold readback preserved 27,511 commits and 1,687,022 revisions. [Original migration][release-now] · [Archive recovery][migration]
 - **Remaining.** Complete the 24-row matrix after scale and quality acceptance. Publish the tag and checksums. Reinstall from the release asset and verify persisted data. [Release conditions][release]
 
@@ -75,3 +75,5 @@ Record interim measurements, failures and resumes on the issue that owns the run
 [current-artifact]: https://github.com/RyderFreeman4Logos/akasha-otsuge/actions/runs/46951911445/artifacts/15643738991
 [current-ci]: https://github.com/RyderFreeman4Logos/akasha-otsuge/actions/runs/46951911445/job/143715321772
 [current-grill]: https://github.com/RyderFreeman4Logos/akasha-otsuge/issues/180#issuecomment-7385967857
+[current-migration]: https://github.com/RyderFreeman4Logos/akasha-otsuge/issues/28#issuecomment-7386129939
+[k6-cold]: https://github.com/RyderFreeman4Logos/akasha-otsuge/issues/65#issuecomment-7386647733

@@ -71,7 +71,7 @@ Pi 1.4.0 候选包演练在隔离存储和确定性本地协议响应下串联�
 
 12 月 3 日核验的 Linux 下载件来自 `92bf98d5dbd8d89b2d78ef3c9ffb9f6668b9d6ab`，与产品合并提交 `73f0169e` 同树。发行工作流 46951911445 的制品编号为 15643738991。四宿主共 16 项本地观测、五次原文读取、升级回滚与两个墙钟测试通过。K5 冷开后，配置状态、生效配置与 daemon 状态均在首次请求的 3.57 秒内返回，#193 已关闭。[共同包及哈希][current] · [宿主实测][current-hosts] · [配置冷读][current-cold] · [七项待办](todo.md)
 
-同包重新转换原始 SQLite，29 张表的 3,525,645 行通过核对。首次导入、从该库导出，再向第二个空库导入均成功。归档含 27,511 个提交和 1,687,022 条修订。[迁移验收][i28]
+同包重新转换原始 SQLite，29 张表的 3,525,645 行通过核对。两次导入、一次重复导入、两次导出均保留 27,511 个提交和 1,687,022 条修订。两个进程冷启读回原文与待审状态，队列均为空。按 RC2 时钟重放的完整输出也逐字节相同。[迁移验收][current-migration]
 
 原始库已写入 11,564,715 行词法数据和 999,963 个向量。候选有 47,090 个词法片段，首个标量索引仍未提交。60 道冻结题的 120 次本地准入覆盖全部分母，27 对可运行，33 对缺少获准输入。真实回答、54 份答复的真人盲评和百客户端负载仍待验收。[原始库][current-scale] · [逐题准入][current-quality] · [安装与 GB10][current-guides]
 
@@ -367,3 +367,4 @@ A5 进程退出前的采样为 500,573 行词法记录和 313,195 个向量。12
 [current-scale]: https://github.com/RyderFreeman4Logos/akasha-otsuge/issues/65#issuecomment-7384989374
 [current-cold]: https://github.com/RyderFreeman4Logos/akasha-otsuge/issues/193#issuecomment-7384741188
 [current-quality]: https://github.com/RyderFreeman4Logos/akasha-otsuge/issues/181#issuecomment-7384915528
+[current-migration]: https://github.com/RyderFreeman4Logos/akasha-otsuge/issues/28#issuecomment-7386129939
