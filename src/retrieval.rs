@@ -1,5 +1,6 @@
 //! Rebuildable disk search; authority remains in Storage and Domain.
 mod batch;
+mod lexical;
 #[cfg(test)]
 mod tests;
 mod vector;
@@ -897,7 +898,7 @@ impl Index {
             storage,
             target,
             config_generation,
-            &mut SyncMode::Incremental,
+            &mut SyncMode::Incremental(&|| Ok(())),
             authorize,
         )
         .await
@@ -999,34 +1000,17 @@ impl Index {
             || (!mode.bulk() && (changed || before == 0))
             || (!self.pending && before == 0)
         {
-            let indices = self.table.list_indices().await.map_err(index_error)?;
-            for column in ["key", "scope"] {
-                if !indices.iter().any(|i| i.columns == [column]) {
-                    self.table
-                        .create_index(&[column], NativeIndex::BTree(BTreeIndexBuilder::default()))
-                        .execute()
-                        .await
-                        .map_err(index_error)?;
-                }
-            }
-            if !indices.iter().any(|i| i.columns == ["body"]) {
-                self.table
-                    .create_index(
-                        &["body"],
-                        NativeIndex::FTS(
-                            FtsIndexBuilder::default()
-                                .base_tokenizer("icu".into())
-                                .stem(false)
-                                .remove_stop_words(false)
-                                .memory_limit_mb((self.owner.budget_mib as u64 / 16).clamp(1, 32))
-                                .num_workers(1)
-                                .with_position(false),
-                        ),
-                    )
-                    .execute()
-                    .await
-                    .map_err(index_error)?;
-            }
+            lexical::ensure_indexes(
+                &self.table,
+                self.owner.budget_mib,
+                self.pending,
+                progress.lexical_watermark == target,
+                &|| {
+                    mode.check()?;
+                    authorize()
+                },
+            )
+            .await?;
         }
         progress.indexed_rows = self.table.count_rows(None).await.map_err(index_error)?;
         #[cfg(test)]

@@ -155,9 +155,15 @@ The bulk writer appends first revisions in bounded native batches. On reopen it
 checks the native revision column for unpublished rows and uses keyed merges
 when replay could encounter one. Updates retain keyed replacement semantics.
 The public lexical table builds FTS before exposing its first checkpoint.
-A private rebuild can defer FTS until the target. A fresh bulk vector table
-trains IVF at the target or when its vectors reach one sixteenth of the memory
-budget, checked at each window. Later native passes append a tail of that size.
+A private rebuild can defer lexical indexing until the target. For large
+candidates it builds the key, scope, and full-text indexes in groups of Lance
+fragments. Each group has a row limit and a fragment limit. A single fragment
+that exceeds the row limit runs alone. Each completed group records its
+coverage in the native index so a retry can resume after interruption.
+
+A fresh bulk vector table trains IVF at the target or when its vectors reach
+one sixteenth of the memory budget, checked at each window. Later native
+passes append a tail of that size.
 An older interrupted table can already contain a larger unindexed tail. When
 that tail exceeds twice the checkpoint size, the writer indexes disjoint groups
 of existing Lance fragments and commits each group with the same IVF centroids.

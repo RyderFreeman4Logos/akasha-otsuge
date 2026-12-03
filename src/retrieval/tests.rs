@@ -1837,3 +1837,112 @@ async fn bulk_legacy_vector_tail_resumes_from_committed_fragment_groups() {
         .await
         .unwrap();
 }
+
+#[tokio::test]
+async fn fragmented_lexical_build_resumes_each_column_before_final_maintenance() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let fixture = Fixture::new();
+    let config = resolve(
+        "[runtime]\nmemory_budget_mib = 1",
+        None,
+        "",
+        fixture.config().base_paths(),
+    )
+    .unwrap();
+    let store = Storage::open(&config).await.unwrap();
+    let mut pending = Index::start_rebuild(&store, "fragmented", 1, &|| Ok(()))
+        .await
+        .unwrap();
+    let open = || async {
+        Index::open_generation(
+            Arc::new(IndexOwner::open(&config).await.unwrap()),
+            pending_rebuild(&store).unwrap().unwrap(),
+            true,
+        )
+        .await
+        .unwrap()
+    };
+    let index = open().await;
+    let scope_key = hash(&serde_json::to_vec(&scope()).unwrap());
+    for n in 0..12u64 {
+        let id = format!("member-{n}");
+        let row = RecordBatch::try_new(
+            index.schema.clone(),
+            vec![
+                Arc::new(StringArray::from(vec![hash(id.as_bytes())])),
+                Arc::new(StringArray::from(vec![id])),
+                Arc::new(UInt64Array::from(vec![n])),
+                Arc::new(StringArray::from(vec![scope_key.as_str()])),
+                Arc::new(StringArray::from(vec![format!("distinctword{n}")])),
+            ],
+        )
+        .unwrap();
+        let rows: Box<dyn arrow_array::RecordBatchReader + Send> = Box::new(
+            RecordBatchIterator::new([Ok(row)].into_iter(), index.schema.clone()),
+        );
+        index.table.add(rows).execute().await.unwrap();
+    }
+    pending.indexed_rows = 12;
+    pending.lexical_watermark = store.sequence().unwrap();
+    save_pending(&store, 1, Some(&pending), &|| Ok(()))
+        .await
+        .unwrap();
+    let target = store.sequence().unwrap();
+    let backlog = target - pending.lexical_watermark;
+    let checks = AtomicUsize::new(0);
+    let check = || {
+        // Flush the window and allow the first two-fragment group to commit.
+        if checks.fetch_add(1, Ordering::Relaxed) == 3 {
+            return Err(error("CANCELLED"));
+        }
+        Ok(())
+    };
+    let mut mode = SyncMode::for_backlog(backlog, false, &check);
+    assert!(!mode.bulk());
+    let refused = index
+        .sync_window(&store, target, 1, &mut mode, &|| Ok(()))
+        .await;
+    assert!(matches!(refused, Err(e) if e.code == "CANCELLED"));
+    drop(index);
+    assert_eq!(
+        pending_rebuild(&store).unwrap().unwrap().lexical_watermark,
+        pending.lexical_watermark
+    );
+    assert_eq!(status(&store).unwrap().lexical_watermark, 0);
+    let index = open().await;
+    let stats = index.table.index_stats("key_idx").await.unwrap().unwrap();
+    assert_eq!((stats.num_indexed_rows, stats.num_unindexed_rows), (2, 10));
+    let mut mode = SyncMode::for_backlog(backlog, false, &|| Ok(()));
+    let resumed = index
+        .sync_window(&store, target, 1, &mut mode, &|| Ok(()))
+        .await
+        .unwrap();
+    assert_eq!(resumed.lexical_watermark, target);
+    assert_eq!(status(&store).unwrap().lexical_watermark, 0);
+    assert!(index.lexical_merge_count().await.is_none());
+    index.maintain_tables(None, true, &|| Ok(())).await.unwrap();
+    for name in ["key_idx", "scope_idx", "body_idx"] {
+        let stats = index.table.index_stats(name).await.unwrap().unwrap();
+        assert_eq!((stats.num_indexed_rows, stats.num_unindexed_rows), (12, 0));
+    }
+    for n in 0..12u64 {
+        let id = format!("member-{n}");
+        assert_eq!(
+            index
+                .table
+                .count_rows(Some(format!("key = '{}'", hash(id.as_bytes()))))
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            index
+                .keyword(&format!("distinctword{n}"), &scope(), 10)
+                .await
+                .unwrap(),
+            vec![(id, n)]
+        );
+    }
+    drop(index);
+    store.close().await.unwrap();
+}
