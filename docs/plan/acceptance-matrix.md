@@ -2,7 +2,7 @@
 
 最近核对日期为 2026-12-03 UTC。初版证据基线为 [a177d6e23568][baseline]。本表按产品契约列出 24 项结果。测试源码给出可运行入口，公开结果链接到报告或回执，各自保留实际运行的提交、环境和限制。[该提交的公开 CI][main-ci] 通过。各版 Linux CI 下载件的成绩列在对应行。正式发行标签、附件校验和及同一发行提交的完整验收和下载复测仍待 [#28][i28]。
 
-“组件通过”和“局部通过”均按行内所列用例判定。最后一列保留 12 月 2 日下载件 `5415c933` 的实测范围；12 月 3 日下载件 `92bf98d5` 的复验见下方共同候选记录。真人盲评、原始规模负载以及正式标签的下载重装仍待完成。[历史包][frozen] · [当前候选][current] · [验收门槛][docs-spec-09-md] · [MVP-028 原始验收][docs-spec-issues-mvp-028-md]
+“组件通过”和“局部通过”均按行内所列用例判定。最后一列保留 12 月 2 日下载件 `5415c933` 的实测范围；12 月 3 日下载件 `100e950a` 的复验见下方共同候选记录。真人盲评、原始规模负载以及正式标签的下载重装仍待完成。[历史包][frozen] · [12 月 3 日受测包][current] · [验收门槛][docs-spec-09-md] · [MVP-028 原始验收][docs-spec-issues-mvp-028-md]
 
 | 原始需求与验收判据 | 计划事项 | 回归用例 | 公开运行或基准 | 结论与缺项 | 5415c933 下载件实测与剩余判据 |
 | --- | --- | --- | --- | --- | --- |
@@ -69,11 +69,13 @@ Pi 1.4.0 候选包演练在隔离存储和确定性本地协议响应下串联�
 
 ## 共同候选与历史验收范围
 
-12 月 3 日核验的 Linux 下载件来自 `92bf98d5dbd8d89b2d78ef3c9ffb9f6668b9d6ab`，与产品合并提交 `73f0169e` 同树。发行工作流 46951911445 的制品编号为 15643738991。四宿主共 16 项本地观测、五次原文读取、升级回滚与两个墙钟测试通过。K5 冷开后，配置状态、生效配置与 daemon 状态均在首次请求的 3.57 秒内返回，#193 已关闭。[共同包及哈希][current] · [宿主实测][current-hosts] · [配置冷读][current-cold] · [七项待办](todo.md)
+12 月 3 日的 Linux 候选包 `100e950a` 与产品合并提交 `33aa5d14` 同树。制品 15758131011 通过四宿主共 16 项本地观测、五次原文读取、升级回滚、Pi 单宿主九步演练与两个墙钟测试。先前候选包 `92bf98d5` 的 K5 冷开在 3.57 秒内返回配置与 daemon 状态，#193 已关闭。[共同包及哈希][current] · [宿主实测][current-hosts] · [安装、墙钟与 GB10][current-guides] · [配置冷读][current-cold] · [发行待办](todo.md)
 
-同包重新转换原始 SQLite，29 张表的 3,525,645 行通过核对。两次导入、一次重复导入、两次导出均保留 27,511 个提交和 1,687,022 条修订。两个进程冷启读回原文与待审状态，队列均为空。按 RC2 时钟重放的完整输出也逐字节相同。[迁移验收][current-migration]
+在原始 50 GB 库上，修复前的 `92bf98d5` 曾连续读取 49.71 TB，未提交标量索引。`100e950a` 从 K6 续建并发布。独立冷开确认词法 11,564,715 行和 1,000,000 个向量均位于序号 23,209,885，四条原文读回一致。原生历史分页在序号 1,899 返回全部 100 个预期成员。随后，八个分区的 100,000 次编辑经两个原生进程逐项读回。编辑后同步在 512 MiB 档出现 IPC 握手超时，已单列 [#197][i197]。同步、三档百客户端负载、物理检索和其余恢复检查仍待完成。[旧包读放大][current-scale] · [同包发布与分页读回][published-index] · [十万次历史编辑][verified-history]
 
-原始库已写入 11,564,715 行词法数据和 999,963 个向量。候选有 47,090 个词法片段，首个标量索引仍未提交。60 道冻结题的 120 次本地准入覆盖全部分母，27 对可运行，33 对缺少获准输入。真实回答、54 份答复的真人盲评和百客户端负载仍待验收。[原始库][current-scale] · [逐题准入][current-quality] · [安装与 GB10][current-guides]
+在 `100e950a` 的 60 道冻结题上，120 次离线准入得到 27 对可运行、33 对因缺少原始授权数据被拒，V02 另缺前置记录。历史 Consult 的预期状态命中为 0/27，54 份匿名答复仍待真人盲评。[逐题准入][current-quality]
+
+在 `100e950a` 上，原始 SQLite 的 29 张表、3,525,645 行核对通过。同目录重跑保留了原回执和五个文件。两次独立原生导入、一次重复导入与两次导出保留了 27,511 个提交和 1,687,022 条修订。两次独立冷启动均读回原文与待审状态。另按 RC2 时钟重放，历史回执与五个文件逐字节相同。官方 Linux 作业中的十项产品回归分别在工作区与已安装的发行程序上通过。[迁移及回归验收][current-migration]
 
 A5 进程退出前的采样为 500,573 行词法记录和 313,195 个向量。12 月 2 日独立冷开读到 500,621 行和 313,259 个向量，队列已空，四条原文与预期一致。原 WAL 及冷开后的作业都记录了 `INDEX_INTERRUPTED`。冻结评测的两臂各有 27 项准入和 33 项缺少获准输入，V02 另缺前置记录。仍无真人评审员为 54 份匿名答复评分。[A5 冷开与封存 WAL][a5-status] · [原样本准入记录][quality-preflight]
 
@@ -81,7 +83,7 @@ A5 进程退出前的采样为 500,573 行词法记录和 313,195 个向量。12
 
 - 四宿主运行结果已公开。冻结评测中 27 组均未命中预期 Consult 状态，其余 33 个任务已用原始输入逐一复查，得到 33 个权限拒绝，V02 另缺一个前置条件。尚缺这些任务当时获准的审阅输入。保留全部 60 项和 10 组意图对照，待真人盲评 54 份匿名答案。正式包另行验证 C02、H04 和 C03 的权限回归。[正式包回归][scope-regressions]。安全、覆盖率至少 90%、实质无关至多 10% 和调用开销均按冻结规则计分。依赖 Daybreak 的测试暂缓。[来源与权限读回](https://github.com/RyderFreeman4Logos/akasha-otsuge/issues/27#issuecomment-6987978368) · [宿主矩阵][hosts] · [冻结实测][pairs] · [原始范围][docs-plan-todo-md-l1632-l1654]
 - 两次墙钟记录的路径不同。生产 daemon/provider 对 1605 秒延迟在 1605.030 秒成功，超时对照在 1700.001 秒失败。真实 pi 1.4.0 Runner 使用受控本地端点，1605 秒延迟在 1612.327485 秒成功，另有超时清理对照。69b007e 下载件又完成两条路径的独立重测，实测时间、原生进程和产物 SHA 见[候选包回执][integrated-clocks]。正式发行提交仍需逐项核对。[provider 原始结果][docs-providers-acceptance-md] · [pi Runner 长测][docs-benchmarks-results-mvp016-readme-md]
-- 规模与恢复。[#65][i65] 承接 [#24][i24]。保留已公开的存储试验、受控内存与生产前缀成绩。全部 2,791 个批次的原文输入摘要与写入回执已对齐，共 50,001,003,051 字节。写入器正常退出，控制器在退出内存核验失败后终止，七个后续阶段均未执行。随后逐文件核对了停库的 9,045 份文件，正式包使用 512 MiB 配置打开完整原库，四条抽查原文均与源摘要一致。[全量输入及退出记录][full-input]。首次索引前，停库文件占用约为原文输入的 2.194 倍。11 月 25 日接受的全量索引目标序列为 23,119,806，次日控制器以状态 1 退出，最后持久记录仍为运行中。[磁盘占用](../benchmarks/production-scale.md#full-import-and-disk-use) · [接受与退出时刻][first-index-exit] · [停机后读回][first-index-state]。12 月 1 日 06:24 UTC，8fb2b3d 下载件续跑目标序列 23,152,769，已观测到词法 305,645 / 11,564,715 行、向量 125,182 / 1,000,000 行。[续跑回执][resumed-index]。仍需核验完整索引及独立物理读回、100,000 次历史编辑、三段 100 客户端负载（低、高档每段至少 30 分钟）、512/640、1024/1280、2048/2048 MiB 三档资源采样、吞吐与延迟、积压、降预算、冷开、磁盘满、崩溃恢复和正确性。[原始负载与门槛][docs-spec-08-md-l136-l154] · [生产样本范围][docs-benchmarks-production-scale-md]
+- 规模与恢复。[#65][i65] 承接 [#24][i24]。保留已公开的存储试验、受控内存与生产前缀成绩。全部 2,791 个批次的原文输入摘要与写入回执已对齐，共 50,001,003,051 字节。写入器正常退出，控制器在退出内存核验失败后终止，七个后续阶段均未执行。随后逐文件核对了停库的 9,045 份文件，正式包使用 512 MiB 配置打开完整原库，四条抽查原文均与源摘要一致。[全量输入及退出记录][full-input]。首次索引前，停库文件占用约为原文输入的 2.194 倍。11 月 25 日接受的全量索引目标序列为 23,119,806，次日控制器以状态 1 退出，最后持久记录仍为运行中。[磁盘占用](../benchmarks/production-scale.md#full-import-and-disk-use) · [接受与退出时刻][first-index-exit] · [停机后读回][first-index-state]。12 月 1 日 06:24 UTC，8fb2b3d 下载件续跑目标序列 23,152,769，已观测到词法 305,645 / 11,564,715 行、向量 125,182 / 1,000,000 行。[续跑回执][resumed-index]。该次续跑留下的验收项包括完整索引及独立物理读回、100,000 次历史编辑、三段 100 客户端负载（低、高档每段至少 30 分钟）、512/640、1024/1280、2048/2048 MiB 三档资源采样、吞吐与延迟、积压、降预算、冷开、磁盘满、崩溃恢复和正确性。[原始负载与门槛][docs-spec-08-md-l136-l154] · [生产样本范围][docs-benchmarks-production-scale-md]
 - 发行。Linux 下载件已完成干净首装、升级、回滚、卸载、恢复和 Pi 九步演练。Debian 12 已用 `2df37ab3` 下载件核验 CLI 错误输出及三个低磁盘场景，#115 已关闭。`688ab304` 下载件已核对 28 页指南、144 个链接目标和 65 个代码块，并完成四个独立宿主及四条跨宿主路径的验证。[归档指南][archive-guide] · [同包验收][release-candidate]。8fb2b3d 下载件的安装路径和回滚见 REQ-24。#26 等待 #65 原规模验收。[Debian 12 回执][debian-abi] · [整合构建][linux-integrated]。#28 待同一发行提交通过完整矩阵、发布不可变标签与校验和，再从正式下载件重测。[候选包][pkg] · [九步演练](../benchmarks/results/mvp028-pi-rehearsal/README.md) · [发行要求][docs-spec-09-md-l64-l78]
 
 ## 已关闭事项复核
@@ -361,10 +363,13 @@ A5 进程退出前的采样为 500,573 行词法记录和 313,195 个向量。12
 [incident-fixture]: https://github.com/RyderFreeman4Logos/akasha-otsuge/blob/5415c93301d4374f5dc56e69e67b9aff56af9291/tests/fixtures/pi/1.4.0/check_release_rehearsal.py#L313-L427
 [notification-fixture]: https://github.com/RyderFreeman4Logos/akasha-otsuge/blob/5415c93301d4374f5dc56e69e67b9aff56af9291/tests/fixtures/pi/1.4.0/check_release_rehearsal.py#L430-L499
 [reload-fixture]: https://github.com/RyderFreeman4Logos/akasha-otsuge/blob/5415c93301d4374f5dc56e69e67b9aff56af9291/tests/fixtures/pi/1.4.0/check_release_rehearsal.py#L210-L249
-[current]: https://github.com/RyderFreeman4Logos/akasha-otsuge/issues/182#issuecomment-7385144558
-[current-hosts]: https://github.com/RyderFreeman4Logos/akasha-otsuge/issues/27#issuecomment-7385540142
-[current-guides]: https://github.com/RyderFreeman4Logos/akasha-otsuge/issues/26#issuecomment-7385455849
+[current]: https://github.com/RyderFreeman4Logos/akasha-otsuge/issues/182#issuecomment-7387792004
+[current-hosts]: https://github.com/RyderFreeman4Logos/akasha-otsuge/issues/27#issuecomment-7389742303
+[current-guides]: https://github.com/RyderFreeman4Logos/akasha-otsuge/issues/26#issuecomment-7388577530
 [current-scale]: https://github.com/RyderFreeman4Logos/akasha-otsuge/issues/65#issuecomment-7384989374
 [current-cold]: https://github.com/RyderFreeman4Logos/akasha-otsuge/issues/193#issuecomment-7384741188
-[current-quality]: https://github.com/RyderFreeman4Logos/akasha-otsuge/issues/181#issuecomment-7384915528
-[current-migration]: https://github.com/RyderFreeman4Logos/akasha-otsuge/issues/28#issuecomment-7386129939
+[current-quality]: https://github.com/RyderFreeman4Logos/akasha-otsuge/issues/181#issuecomment-7387909962
+[current-migration]: https://github.com/RyderFreeman4Logos/akasha-otsuge/issues/28#issuecomment-7390082719
+[published-index]: https://github.com/RyderFreeman4Logos/akasha-otsuge/issues/65#issuecomment-7389847028
+[verified-history]: https://github.com/RyderFreeman4Logos/akasha-otsuge/issues/65#issuecomment-7390415660
+[i197]: https://github.com/RyderFreeman4Logos/akasha-otsuge/issues/197
