@@ -1201,6 +1201,43 @@ async fn candidate_manifest_detects_missing_data_and_truncated_index_files() {
 }
 
 #[tokio::test]
+async fn segmented_keyword_keeps_postings_separate_across_generations() {
+    let fixture = Fixture::new();
+    let config = fixture.config();
+    let store = Storage::open(&config).await.unwrap();
+    let published = Index::open(&config, &store).await.unwrap();
+    let pending = Index::start_rebuild(&store, "replacement", 1, &|| Ok(()))
+        .await
+        .unwrap();
+    let candidate = Index::open_generation(published.owner.clone(), pending, true)
+        .await
+        .unwrap();
+    let scope = scope();
+    let key = hash(&serde_json::to_vec(&scope).unwrap());
+    for (index, hit) in [(&published, 7), (&candidate, 513)] {
+        for range in [0..512, 512..1024] {
+            let text = range
+                .clone()
+                .map(|row| if row == hit { "juniper" } else { "alder" }.into());
+            append_lexical_texts(index, range, &scope, text).await;
+        }
+        lexical::ensure_indexes(&index.table, 1, true, true, &|| Ok(()))
+            .await
+            .unwrap();
+    }
+    for (index, hit) in [(&published, 7), (&candidate, 513), (&published, 7)] {
+        assert_eq!(
+            keyword::segmented(&index.table, "juniper", &key, 2)
+                .await
+                .unwrap(),
+            Some(vec![(format!("member-{hit}"), hit)])
+        );
+    }
+    drop((candidate, published));
+    store.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn published_and_candidate_share_one_native_session_across_budget_changes() {
     let fixture = Fixture::new();
     let config = fixture.config();
