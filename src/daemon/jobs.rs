@@ -100,7 +100,7 @@ mod tests {
             reopen_ready: std::sync::atomic::AtomicBool::new(false),
             instance: "new-daemon".into(),
             providers: crate::provider::Client::new().unwrap(),
-            native_read_slots: Arc::new(Semaphore::new(MAX_RUNNING)),
+            native_index_slots: Arc::new(Semaphore::new(MAX_RUNNING)),
             runner_slots: Arc::new(Semaphore::new(16)),
             notification_slots: Arc::new(Semaphore::new(1)),
             search_index: Mutex::default(),

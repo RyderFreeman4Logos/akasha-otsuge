@@ -9,26 +9,7 @@ impl Service {
         read: impl Future<Output = crate::storage::Result<T>> + Send + 'static,
     ) -> Result<T> {
         let native = async {
-            let permit = {
-                let _guard = self.admission.lock().await;
-                let max = self
-                    .config
-                    .pin()
-                    .resolved()
-                    .config()
-                    .runtime
-                    .max_concurrent_jobs;
-                if MAX_RUNNING - self.native_read_slots.available_permits() >= max {
-                    return Err(Error("RESOURCE_BUSY"));
-                }
-                let permit = self
-                    .native_read_slots
-                    .clone()
-                    .try_acquire_owned()
-                    .map_err(|_| Error("RESOURCE_BUSY"))?;
-                self.authorize_index_work(id, workflow)?;
-                permit
-            };
+            let permit = self.native_index_slot(id, workflow).await?;
             // Dropping the waiter detaches the owned read. Lance must finish with its
             // original generation before its slot and native files can be reclaimed.
             let task = tokio::spawn(async move {
@@ -566,22 +547,46 @@ mod tests {
             "RESOURCE_BUSY"
         );
         let rebuild = "rebuild-while-reading";
+        let sync = "sync-while-reading";
         claim_read(&service, rebuild, RetrievalRequest::Rebuild).await;
+        claim_read(&service, sync, RetrievalRequest::Sync).await;
+        let before = service.index_epoch.load(Ordering::Acquire);
+        for id in [rebuild, sync] {
+            assert_eq!(
+                service.retrieval_result(id, &clock).await.unwrap_err().0,
+                "RESOURCE_BUSY",
+                "{id}"
+            );
+        }
+        assert_eq!(service.index_epoch.load(Ordering::Acquire), before);
+
+        std::fs::write(&service.config_path, &config).unwrap();
+        assert_eq!(service.reload().await.unwrap()["status"], "applied");
+        let cache = service.search_index.lock().await;
+        let maintenance = service.retrieval_result(sync, &clock);
+        tokio::pin!(maintenance);
+        assert!(futures::poll!(&mut maintenance).is_pending());
         assert_eq!(
             service
-                .retrieval_result(rebuild, &clock)
+                .search_read(next, &clock, async { Ok(()) })
                 .await
                 .unwrap_err()
                 .0,
             "RESOURCE_BUSY"
         );
+        drop(cache);
+        maintenance.await.unwrap();
+        service
+            .search_read(next, &clock, async { Ok(()) })
+            .await
+            .unwrap();
 
         release
             .send(())
             .expect("cancellation dropped the native read");
         drop(
             service
-                .native_read_slots
+                .native_index_slots
                 .acquire_many(MAX_RUNNING as u32)
                 .await
                 .unwrap(),
@@ -610,6 +615,8 @@ mod tests {
             },
         )
         .await;
+        let sync = "sync-at-shutdown";
+        claim_read(&service, sync, RetrievalRequest::Sync).await;
         tokio::time::pause();
         let duration = Duration::from_secs(30);
         let clock = Deadline::start(Layer::Workflow, duration, None).unwrap();
@@ -627,8 +634,19 @@ mod tests {
         let (result, ()) = tokio::join!(service.search_read(id, &clock, native), expire);
         assert_eq!(result.unwrap_err().0, "WORKFLOW_TIMEOUT");
         tokio::time::resume();
+        let live = Deadline::start(Layer::Workflow, duration, None).unwrap();
+        let admission = service.admission.lock().await;
+        let maintenance = service.retrieval_result(sync, &live);
+        tokio::pin!(maintenance);
+        assert!(futures::poll!(&mut maintenance).is_pending());
         let closing = service.close(Ok(()));
         tokio::pin!(closing);
+        assert!(futures::poll!(&mut closing).is_pending());
+        drop(admission);
+        assert!(matches!(
+            maintenance.await,
+            Err(Error("INDEX_INTERRUPTED" | "PROVIDER_INTERRUPTED"))
+        ));
         assert!(futures::poll!(&mut closing).is_pending());
         release.send(()).expect("deadline dropped the native read");
         closing.await.unwrap();

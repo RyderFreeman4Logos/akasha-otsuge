@@ -131,7 +131,7 @@ struct Service {
     reopen_ready: std::sync::atomic::AtomicBool,
     instance: String,
     providers: crate::provider::Client,
-    native_read_slots: Arc<Semaphore>,
+    native_index_slots: Arc<Semaphore>,
     runner_slots: Arc<Semaphore>,
     notification_slots: Arc<Semaphore>,
     search_index: Mutex<crate::retrieval::IndexCache>,
@@ -187,10 +187,10 @@ impl Service {
         }
         // Cancelled clients may already have left their native reads to finish.
         let _drained = self
-            .native_read_slots
+            .native_index_slots
             .acquire_many(jobs::MAX_RUNNING as u32)
             .await
-            .expect("the native read semaphore stays open");
+            .expect("the native index semaphore stays open");
         self.search_index.lock().await.published.take();
         if let Err(error) = self.storage.close().await {
             first_error.lock().unwrap().get_or_insert(error.into());
@@ -799,7 +799,7 @@ async fn open_service(
         reopen_ready: std::sync::atomic::AtomicBool::new(false),
         instance,
         providers,
-        native_read_slots: Arc::new(Semaphore::new(jobs::MAX_RUNNING)),
+        native_index_slots: Arc::new(Semaphore::new(jobs::MAX_RUNNING)),
         runner_slots: Arc::new(Semaphore::new(16)),
         notification_slots: Arc::new(Semaphore::new(1)),
         search_index: Mutex::default(),
