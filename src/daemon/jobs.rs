@@ -189,44 +189,66 @@ mod tests {
 
     #[tokio::test]
     async fn a_search_can_first_wait_for_a_slot_without_any_capture() {
-        let (root, service, binding) =
-            fixture("empty-capture-cohort", "[runtime]\nmax_concurrent_jobs=2\n").await;
-        for id in ["running", "waiting"] {
-            service
-                .submit_retrieval(
-                    id.into(),
-                    crate::retrieval::Request::Search {
-                        query: "needle".into(),
-                        scope: binding.scope.clone(),
-                    },
-                )
+        for (cap, running, pressure) in [(2, 2, false), (2, 1, true), (3, 1, true), (2, 1, false)] {
+            let config = format!("[runtime]\nmax_concurrent_jobs={cap}\n");
+            let (root, service, binding) = fixture("empty-capture-cohort", &config).await;
+            for id in ["running", "waiting"] {
+                service
+                    .submit_retrieval(
+                        id.into(),
+                        crate::retrieval::Request::Search {
+                            query: "needle".into(),
+                            scope: binding.scope.clone(),
+                        },
+                    )
+                    .await
+                    .unwrap();
+            }
+            assert!(service.claim("running", 0).await.unwrap());
+            let owned = BTreeSet::from(["running".to_string()]);
+            let mut occupied = owned.clone();
+            if running == 2 {
+                occupied.insert("other".into());
+            }
+            if pressure {
+                service
+                    .resources
+                    .set_fixture_sample(Some((512 * 1024 * 1024, 0)));
+                assert!(!service.memory_available().await);
+            }
+            let mut turn = None;
+            let mut ids = service.active().unwrap().1;
+            let claimed = service
+                .claim_next(&mut ids, 1, &occupied, &mut false, &mut turn)
                 .await
                 .unwrap();
-        }
-        assert!(service.claim("running", 0).await.unwrap());
-        let mut turn = None;
-        let full = BTreeSet::from(["running".to_string(), "other".to_string()]);
-        assert!(
+            if running < cap && !pressure {
+                assert_eq!(claimed.as_deref(), Some("waiting"));
+                assert!(turn.is_none());
+                service.storage.close().await.unwrap();
+                continue;
+            }
+            assert!(claimed.is_none());
+            assert_eq!(turn.is_some(), running + 1 >= cap);
+            assert!(service.job("waiting").unwrap().1.started_at_ms.is_none());
+
+            service.resources.set_fixture_sample(Some((1024 * 1024, 0)));
             service
-                .claim_next(&mut ["waiting".into()], 0, &full, &mut false, &mut turn)
+                .submit("later".into(), binding, root.0.join("file"))
                 .await
-                .unwrap()
-                .is_none()
-        );
-        service
-            .submit("later".into(), binding, root.0.join("file"))
-            .await
-            .unwrap();
-        let mut ids = ["waiting".to_string(), "later".to_string()];
-        let owned = BTreeSet::from(["running".to_string()]);
-        service
-            .admission
-            .lock()
-            .await
-            .choose(&mut ids, 0, &owned, 2, &mut turn, || unreachable!())
-            .unwrap();
-        assert_eq!(ids, ["waiting", "later"]);
-        service.storage.close().await.unwrap();
+                .unwrap();
+            let mut ids = service.active().unwrap().1;
+            assert_eq!(
+                service
+                    .claim_next(&mut ids, 1, &owned, &mut false, &mut turn)
+                    .await
+                    .unwrap()
+                    .as_deref(),
+                Some("waiting")
+            );
+            assert!(service.job("later").unwrap().1.started_at_ms.is_none());
+            service.storage.close().await.unwrap();
+        }
     }
 
     #[tokio::test]
@@ -2715,20 +2737,25 @@ impl Service {
         }
         let runtime = &snapshot.resolved().config().runtime;
         let cap = runtime.max_concurrent_jobs.min(MAX_RUNNING);
-        if running >= cap {
-            if cap >= 2 && turn.is_none() && job.is_search() {
-                // No capture may be active when the oldest search first waits.
+        let last_slot_search = cap >= 2 && running + 1 >= cap && turn.is_none() && job.is_search();
+        let mut decline = || {
+            // A temporarily ineligible search can first wait with a free last
+            // slot and no captures. Preserve that cohort only if it must wait.
+            if last_slot_search {
                 *turn = Some((id.to_owned(), Arc::clone(hints)));
             }
+            Ok(false)
+        };
+        if running >= cap {
             // A serial cap can rise before the next claim in this scan.
             *earlier_waiter |= !hints.captures.is_empty();
-            return Ok(false);
+            return decline();
         }
         if cap >= 2 && *earlier_waiter {
             // Revisit the earlier job if a worker finished or the cap increased
             // after its claim. The rest of this scan still processes expirations.
             self.scheduler_wake.notify_one();
-            return Ok(false);
+            return decline();
         }
         if runtime.paused
             || self.storage_reopen_required()
@@ -2736,7 +2763,7 @@ impl Service {
             || now < job.retry_at_ms
             || !self.memory_available().await
         {
-            return Ok(false);
+            return decline();
         }
         let now = ipc::now_ms()?;
         if (job.started_at_ms.is_none() && now >= job.queue_deadline_ms)
@@ -2760,7 +2787,7 @@ impl Service {
         job.lease_until_ms = Some(now.saturating_add(30_000));
         match self.save_job(&job, Some(revision), vec![]).await {
             Ok(()) => Ok(true),
-            Err(Error("RESOURCE_BUSY")) => Ok(false),
+            Err(Error("RESOURCE_BUSY")) => decline(),
             Err(error) => Err(error),
         }
     }
