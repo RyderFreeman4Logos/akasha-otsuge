@@ -21,6 +21,60 @@ pub(crate) fn checkpoint(phase: &str) {
     }
 }
 
+pub(super) async fn observe_commit(
+    runtime: &tokio::runtime::Handle,
+    mut tx: Transaction,
+    on_pending: impl FnOnce(),
+) -> std::result::Result<(), surrealkv::Error> {
+    // Poll on the single-threaded native runtime so the flusher cannot race this observation.
+    let (first, commit) = runtime
+        .spawn(async move {
+            let mut commit = Box::pin(async move { tx.commit().await });
+            (futures::poll!(&mut commit), commit)
+        })
+        .await
+        .unwrap();
+    if let std::task::Poll::Ready(result) = first {
+        return result;
+    }
+    on_pending();
+    commit.await
+}
+
+#[tokio::test]
+async fn commit_observation_distinguishes_ready_errors_and_pending_writes() {
+    let root =
+        std::env::temp_dir().join(format!("akasha-commit-observation-{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    let fixture = OwnedFixture(root);
+    let store = Storage::open(&config(&fixture.0)).await.unwrap();
+    let runtime = &store.tree.runtime;
+    let unexpected = || panic!("a ready commit was reported as pending");
+    observe_commit(runtime, store.tree.begin().unwrap(), unexpected)
+        .await
+        .unwrap();
+    let read_only = store
+        .tree
+        .begin_with_mode(surrealkv::Mode::ReadOnly)
+        .unwrap();
+    assert!(matches!(
+        observe_commit(runtime, read_only, unexpected).await,
+        Err(surrealkv::Error::TransactionReadOnly)
+    ));
+    let mut tx = store.tree.begin().unwrap();
+    tx.set(b"probe", b"written").unwrap();
+    let mut pending = false;
+    observe_commit(runtime, tx, || pending = true)
+        .await
+        .unwrap();
+    assert!(pending);
+    assert_eq!(
+        store.tree.begin().unwrap().get(b"probe").unwrap().unwrap(),
+        b"written"
+    );
+    store.close().await.unwrap();
+}
+
 fn config(root: &Path) -> ResolvedConfig {
     resolve(
         "",

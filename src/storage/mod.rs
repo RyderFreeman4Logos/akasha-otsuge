@@ -505,17 +505,15 @@ impl Storage {
             let _writer = writer;
             #[cfg(test)]
             {
-                use std::future::{Future, poll_fn};
                 crash_tests::checkpoint("before-commit");
-                let mut commit = std::pin::pin!(tx.commit());
-                poll_fn(|cx| {
-                    let result = commit.as_mut().poll(cx);
-                    if result.is_pending() {
+                if std::env::var("AKASHA_TEST_CRASH_PHASE").as_deref() == Ok("commit-pending") {
+                    crash_tests::observe_commit(&_tree.runtime, tx, || {
                         crash_tests::checkpoint("commit-pending");
-                    }
-                    result
-                })
-                .await?;
+                    })
+                    .await?;
+                } else {
+                    tx.commit().await?;
+                }
                 crash_tests::checkpoint("after-commit");
             }
             #[cfg(not(test))]
