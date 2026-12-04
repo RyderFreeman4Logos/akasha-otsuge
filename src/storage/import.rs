@@ -2,12 +2,10 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Read};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
-use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use surrealkv::Durability;
-use tokio::sync::Mutex;
 
 use super::archive::{ArchiveCommit, ArchiveFile, ArchiveManifest};
 use super::import_publish::{Replacement, Root};
@@ -280,7 +278,7 @@ impl Storage {
     fn import_store(config: &ResolvedConfig, root: &Root) -> Result<Self> {
         Ok(Self {
             tree: Self::open_tree(config, root)?,
-            writer: Arc::new(Mutex::new(())),
+            writer: Default::default(),
             root: root.path(),
             budget_mib: config.config().runtime.memory_budget_mib,
         })

@@ -4,7 +4,70 @@ use super::{
 };
 use surrealkv::LSMIterator;
 
+/// Fully examined (exclusive lower, inclusive upper] ranges containing no active
+/// membership at one immutable scope/read point. The empty lower key means start.
+#[derive(Default)]
+pub(crate) struct EmptyStateRanges {
+    query: String,
+    spans: Vec<(String, String)>,
+}
+
+impl EmptyStateRanges {
+    pub(crate) fn through(&self, query: &str, after: Option<&str>) -> Option<&str> {
+        if self.query != query {
+            return None;
+        }
+        let after = after.unwrap_or_default();
+        let index = self.spans.partition_point(|(_, end)| end.as_str() <= after);
+        let (start, end) = self.spans.get(index)?;
+        (start.as_str() <= after).then_some(end)
+    }
+
+    pub(crate) fn record(&mut self, query: &str, after: Option<&str>, through: &str) {
+        // State membership IDs have a fixed length. One store retains at most 128 pairs.
+        const MAX_SPANS: usize = 128;
+        if self.query != query {
+            query.clone_into(&mut self.query);
+            self.spans.clear();
+        }
+        let lower = after.unwrap_or_default();
+        let left = self.spans.partition_point(|(_, end)| end.as_str() < lower);
+        let right = self
+            .spans
+            .partition_point(|(start, _)| start.as_str() <= through);
+        if left == right && self.spans.len() == MAX_SPANS {
+            return;
+        }
+        let range = if left == right {
+            (lower.to_owned(), through.to_owned())
+        } else {
+            (
+                lower.min(&self.spans[left].0).to_owned(),
+                through.max(&self.spans[right - 1].1).to_owned(),
+            )
+        };
+        self.spans.splice(left..right, [range]);
+    }
+}
+
+impl RecordKey {
+    pub(crate) fn check_head_cursor(&self, end: &Self, after: &str) -> Result<()> {
+        if after.len() != self.id.len() || after < self.id.as_str() || after >= end.id.as_str() {
+            return Err(StorageError::new("INVALID_CURSOR"));
+        }
+        Ok(())
+    }
+}
+
 impl Storage {
+    pub(crate) async fn read_state_ranges<T>(
+        &self,
+        read: impl FnOnce(&mut EmptyStateRanges) -> Result<T>,
+    ) -> Result<T> {
+        let mut ranges = self.writer.lock().await;
+        read(&mut ranges)
+    }
+
     pub(crate) fn check_point(&self, at: u64) -> Result<()> {
         if at > i64::MAX as u64 || at > self.sequence()? {
             return Err(StorageError::new("INVALID_READ_POINT"));
@@ -55,12 +118,7 @@ impl Storage {
             return Err(StorageError::new("INVALID_PAGE"));
         }
         let lower = if let Some(after) = after {
-            if after.len() != start.id.len()
-                || after < start.id.as_str()
-                || after >= end.id.as_str()
-            {
-                return Err(StorageError::new("INVALID_CURSOR"));
-            }
+            start.check_head_cursor(end, after)?;
             let mut bytes = RecordKey {
                 kind: start.kind.clone(),
                 id: after.into(),
@@ -148,5 +206,39 @@ impl Storage {
         read_revision(&tx, key, seq)?
             .map(Some)
             .ok_or_else(|| StorageError::new("STORAGE_CORRUPT"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::EmptyStateRanges;
+
+    #[test]
+    fn empty_state_ranges_merge_only_proven_positions_and_stay_bounded() {
+        let mut cache = EmptyStateRanges::default();
+        cache.record("a", Some("b"), "f");
+        cache.record("a", Some("h"), "m");
+        assert_eq!(cache.through("a", None), None);
+        assert_eq!(cache.through("a", Some("b")), Some("f"));
+        assert_eq!(cache.through("a", Some("f")), None);
+        assert_eq!(cache.through("a", Some("g")), None);
+        assert_eq!(cache.through("b", Some("i")), None);
+        cache.record("a", Some("e"), "h");
+        assert_eq!(cache.through("a", Some("f")), Some("m"));
+        assert_eq!(cache.through("a", Some("m")), None);
+
+        for i in 0..129 {
+            cache.record(
+                "b",
+                Some(&format!("{:04}", i * 2)),
+                &format!("{:04}", i * 2 + 1),
+            );
+        }
+        assert_eq!(cache.spans.len(), 128);
+        assert_eq!(cache.through("a", Some("b")), None);
+        assert_eq!(cache.through("b", Some("0256")), None);
+        cache.record("b", None, "0257");
+        assert_eq!(cache.spans.len(), 1);
+        assert_eq!(cache.through("b", Some("0256")), Some("0257"));
     }
 }

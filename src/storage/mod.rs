@@ -217,7 +217,7 @@ impl CommitRequest {
 
 pub struct Storage {
     tree: Arc<PinnedTree>,
-    writer: Arc<Mutex<()>>,
+    writer: Arc<Mutex<history::EmptyStateRanges>>,
     root: std::path::PathBuf,
     budget_mib: u32,
 }
@@ -317,7 +317,7 @@ impl Storage {
         let (root, created) = layout::open_root(admission)?;
         let store = Self {
             tree: Self::open_tree(config, &root)?,
-            writer: Arc::new(Mutex::new(())),
+            writer: Default::default(),
             root: root.path(),
             budget_mib: config.config().runtime.memory_budget_mib,
         };

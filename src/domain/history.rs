@@ -371,7 +371,7 @@ impl Domain<'_> {
             return Err(error("INVALID_CURSOR"));
         }
         self.storage
-            .serialized_read(|| {
+            .read_state_ranges(|empty| {
                 self.permission(context, Some(scope))?;
                 self.storage.check_point(at)?;
                 let prefix = scope_prefix(scope)?;
@@ -383,10 +383,14 @@ impl Domain<'_> {
                     kind: RecordKind::State,
                     id: format!("{prefix}{}", "g".repeat(64)),
                 };
+                let after = cursor.map(|c| c.after.as_str());
+                if let Some(after) = after {
+                    start.check_head_cursor(&end, after)?;
+                }
                 let keys = self.storage.head_keys(
                     &start,
                     &end,
-                    cursor.map(|c| c.after.as_str()),
+                    empty.through(&query, after).or(after),
                     budget.limit,
                 )?;
                 let mut items = Vec::new();
@@ -407,6 +411,9 @@ impl Domain<'_> {
                         items.push(timed);
                     }
                     examined += 1;
+                }
+                if items.is_empty() && examined > 0 {
+                    empty.record(&query, after, &keys[examined - 1].id);
                 }
                 let next = (examined < keys.len()).then(|| StateCursor {
                     query_sha256: query,
