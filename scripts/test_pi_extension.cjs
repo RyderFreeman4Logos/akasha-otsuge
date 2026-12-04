@@ -77,7 +77,7 @@ test('lifecycle reads only persisted identity and resumes with a fresh extension
 test('native decision passes only the explicit choice and the pinned caller context', async t => {
   const f=fixture(t); fs.writeFileSync(f.transcript,'persisted');
   registerCaller(f.pi,()=>f.agent,f.defaults,{type:'object'},{type:'object'});
-  const action={action:'correct',memory_id:'saved-choice',revision:7,claim:'Use TSV.'};
+  const action={action:'correct',memory_id:'saved-choice',revision:7,claim:'Use TSV.',qualifiers:{conditions:['Spreadsheet only']}};
   const call=f.branch[0].message.content[0]; Object.assign(call,{name:'akasha_decision',arguments:action});
   await f.tools.akasha_decision.execute('call-a',action,undefined,undefined,f.ctx);
   const event=f.requests().at(-1);

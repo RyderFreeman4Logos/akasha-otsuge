@@ -266,6 +266,8 @@ pub enum Command {
         memory_id: String,
         expected_revision: u64,
         claim: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        qualifiers: Option<crate::adapter::DecisionQualifiers>,
         idempotency_key: String,
     },
     GrillRun {

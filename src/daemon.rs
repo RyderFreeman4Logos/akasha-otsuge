@@ -253,6 +253,7 @@ impl Service {
                 memory_id,
                 expected_revision,
                 claim,
+                qualifiers,
                 idempotency_key,
             } => {
                 self.correct_decision(
@@ -260,6 +261,7 @@ impl Service {
                     memory_id,
                     expected_revision,
                     claim,
+                    qualifiers,
                     idempotency_key,
                 )
                 .await

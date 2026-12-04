@@ -201,7 +201,8 @@ class HermesPlugin(unittest.TestCase):
             {'hint': 'preferences'} if args is None else args, **kwargs))
 
     def test_decision_waits_for_the_approved_tool_handler(self):
-        action={'action':'correct','claim':'Use TSV','memory_id':'choice','revision':7}
+        action={'action':'correct','claim':'Use TSV','memory_id':'choice','revision':7,
+                'qualifiers':{'conditions':['Spreadsheet only']}}
         self.assertIsNone(self.bind(tool_name='akasha_decision',args=action))
         self.assertEqual(self.server.requests,[])
         handle=self.ctx.tools['akasha_decision']['handler']

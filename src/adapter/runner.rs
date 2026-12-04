@@ -241,6 +241,15 @@ impl ToolPolicy {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct DecisionQualifiers {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conditions: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assumptions: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum CallerDecision {
     Recall {
@@ -258,6 +267,9 @@ pub enum CallerDecision {
         memory_id: String,
         revision: u64,
         claim: String,
+        // Older recorded actions have no qualifiers in their authenticated digest.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        qualifiers: Option<DecisionQualifiers>,
     },
 }
 impl CallerDecision {
@@ -693,12 +705,17 @@ mod decision_tests {
         let args = json!({"action":"correct","memory_id":"choice","revision":4,"claim":"Use TSV"});
         let action: CallerDecision = serde_json::from_value(args.clone()).unwrap();
         let operation = action.operation().unwrap();
+        assert_eq!(
+            operation.invocation_id("original".into()),
+            "current-turn/decision/22e6f60c86f3fb4c67e6aa8c3d624a08462829c662bac71626eac8631aecba9f/original"
+        );
         let name = json!("akasha_decision");
         operation.validate_call(&name, &args).unwrap();
         for (key, value) in [
             ("revision", json!(5)),
             ("claim", json!("Use CSV")),
             ("memory_id", json!("other")),
+            ("qualifiers", json!({"conditions":[]})),
         ] {
             let mut changed = args.clone();
             changed[key] = value;
@@ -707,6 +724,12 @@ mod decision_tests {
                 ErrorCode::BindingConflict
             );
         }
+        let mut forged = args.clone();
+        forged["qualifiers"] = json!({"authority":"human_confirmed"});
+        assert_eq!(
+            operation.validate_call(&name, &forged).unwrap_err().code,
+            ErrorCode::InvalidArgument
+        );
         let mut changed = args.clone();
         changed["scope"] = json!("foreign");
         assert_eq!(

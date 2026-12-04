@@ -63,12 +63,14 @@ impl Service {
         memory_id: String,
         expected_revision: u64,
         claim: String,
+        qualifiers: Option<crate::adapter::DecisionQualifiers>,
         id: String,
     ) -> Result<serde_json::Value> {
         crate::adapter::CallerDecision::Correct {
             memory_id: memory_id.clone(),
             revision: expected_revision,
             claim: claim.clone(),
+            qualifiers: qualifiers.clone(),
         }
         .authorize_write(&invocation_id, &id)?;
         let service = self.clone();
@@ -99,6 +101,14 @@ impl Service {
                     }
                 }
                 draft.claim = claim;
+                if let Some(qualifiers) = qualifiers {
+                    if let Some(conditions) = qualifiers.conditions {
+                        draft.conditions = conditions;
+                    }
+                    if let Some(assumptions) = qualifiers.assumptions {
+                        draft.assumptions = assumptions;
+                    }
+                }
                 // Retrying an already committed patch must reproduce its original digest.
                 let expires_at_ms = if service.storage.receipt(&id)?.is_some() {
                     domain.show_patch(&context, &id).await

@@ -40,7 +40,7 @@ Commands:
   grill choose JOB_ID QUESTION_ID expert|reviewer --reason TEXT --idempotency-key ID
   grill resume JOB_ID --idempotency-key ID
   index sync --idempotency-key ID
-  decision correct INVOCATION_ID MEMORY_ID --revision NUMBER --claim TEXT --idempotency-key ID
+  decision correct INVOCATION_ID MEMORY_ID --revision NUMBER --claim TEXT [--qualifiers JSON] --idempotency-key ID
   decision recall QUERY (--project PROJECT | --scope JSON_FILE) --idempotency-key ID
   index rebuild --idempotency-key ID
   index status [--build-epoch]
@@ -469,7 +469,10 @@ async fn execute(args: Vec<std::ffi::OsString>) -> Result<u8> {
             job_id: (*id).into(),
         }),
         ["decision", "correct", invocation, memory, args @ ..] => {
-            let flags = options(args, &["--revision", "--claim", "--idempotency-key"])?;
+            let flags = options(
+                args,
+                &["--revision", "--claim", "--qualifiers", "--idempotency-key"],
+            )?;
             Some(Command::DecisionCorrect {
                 invocation_id: (*invocation).into(),
                 memory_id: (*memory).into(),
@@ -477,6 +480,10 @@ async fn execute(args: Vec<std::ffi::OsString>) -> Result<u8> {
                     flags.get("--revision").ok_or(Error("INVALID_ARGUMENT"))?,
                 )?,
                 claim: (*flags.get("--claim").ok_or(Error("INVALID_ARGUMENT"))?).into(),
+                qualifiers: flags
+                    .get("--qualifiers")
+                    .map(|input| serde_json::from_str(input).map_err(|_| Error("INVALID_ARGUMENT")))
+                    .transpose()?,
                 idempotency_key: (*flags
                     .get("--idempotency-key")
                     .ok_or(Error("INVALID_ARGUMENT"))?)

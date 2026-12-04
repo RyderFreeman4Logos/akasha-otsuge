@@ -36,5 +36,9 @@ export default function (pi: ExtensionAPI) {
     memory_id: Type.Optional(Type.String()),
     revision: Type.Optional(Type.Integer({minimum:1})),
     claim: Type.Optional(Type.String()),
+    qualifiers: Type.Optional(Type.Object({
+      conditions: Type.Optional(Type.Array(Type.String())),
+      assumptions: Type.Optional(Type.Array(Type.String())),
+    }, { additionalProperties: false })),
   }, { additionalProperties: false }));
 }

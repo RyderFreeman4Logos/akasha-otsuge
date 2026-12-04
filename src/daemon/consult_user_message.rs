@@ -46,6 +46,7 @@ impl Service {
                 memory_id,
                 revision,
                 claim,
+                qualifiers,
             } => {
                 let mut receipt = self
                     .correct_decision(
@@ -53,6 +54,7 @@ impl Service {
                         memory_id.clone(),
                         revision,
                         claim.clone(),
+                        qualifiers.clone(),
                         key.clone(),
                     )
                     .await?;
@@ -84,19 +86,23 @@ impl Service {
                         repair
                     ]);
                 } else if receipt["sync_state"] != "succeeded" {
-                    receipt["resume_command"] = json!([
-                        "akasha-otsuge",
-                        "decision",
-                        "correct",
-                        invocation,
+                    let mut command = vec![
+                        "akasha-otsuge".into(),
+                        "decision".into(),
+                        "correct".into(),
+                        invocation.into(),
                         memory_id,
-                        "--revision",
+                        "--revision".into(),
                         revision.to_string(),
-                        "--claim",
+                        "--claim".into(),
                         claim,
-                        "--idempotency-key",
-                        key
-                    ]);
+                    ];
+                    if let Some(qualifiers) = qualifiers {
+                        command
+                            .extend(["--qualifiers".into(), serde_json::to_string(&qualifiers)?]);
+                    }
+                    command.extend(["--idempotency-key".into(), key]);
+                    receipt["resume_command"] = json!(command);
                 }
                 Ok(receipt)
             }
