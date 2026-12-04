@@ -170,6 +170,15 @@ The current concurrency cap is checked while claiming a queued job under that
 same boundary; lowering it allows existing jobs to drain without admitting extra
 work from a stale scheduling decision.
 
+With at least two slots, a running ordinary search can share capacity with
+waiting captures. When another ordinary search would take the last slot, it
+can yield to captures already admitted when the scheduler first considers the
+oldest waiting search for that slot. An empty set stays empty. Later captures
+wait behind that search, including after a cancellation or a concurrency change.
+On restart the scheduler determines eligible captures from the recovered queue.
+An earlier queued maintenance, model, or other kind of job keeps its position.
+Existing workers keep their slots until they finish.
+
 Running jobs persist lease owner, expiry, attempt and original execution deadline.
 Restart holds the sole daemon lock before reclaiming old leases. Only this
 idempotent capture operation is recoverable here; ambiguous external model or
