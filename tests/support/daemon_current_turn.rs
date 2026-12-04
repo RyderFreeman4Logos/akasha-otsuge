@@ -370,11 +370,21 @@ fn bound_correction_is_idempotent_and_scoped_and_recall_reads_the_synced_revisio
 }
 
 fn native_decision(daemon: &Daemon, host: &str, action: &Value) -> Value {
-    let mut event = current_event(
+    native_decision_with_text(
         daemon,
         host,
+        action,
         ["Use TSV for the spreadsheet.", "Keep JSON for clients."],
-    );
+    )
+}
+
+fn native_decision_with_text(
+    daemon: &Daemon,
+    host: &str,
+    action: &Value,
+    text: [&str; 2],
+) -> Value {
+    let mut event = current_event(daemon, host, text);
     let path = daemon.root.join(format!("{host}.jsonl"));
     let text = std::fs::read_to_string(&path).unwrap();
     if host == "hermes" {
@@ -590,6 +600,149 @@ fn native_decisions_check_recorded_arguments_and_return_a_fresh_revision() {
         assert_eq!(command_error(&daemon, &args), "READ_DENIED");
         daemon.cli(&["access", "revoke"]);
         assert_eq!(native(&daemon, host, event)["error"]["code"], "READ_DENIED");
+    }
+}
+
+#[test]
+fn bound_corrections_replace_only_explicit_qualifiers_on_fresh_recall() {
+    use akasha_otsuge::{config::ReviewMode, domain::MemoryKind};
+    let mut daemon = Daemon::new();
+    let scope = extraction_tests::scope();
+    let mut revision = super::review_tests::seed_memory(
+        &daemon,
+        ReviewMode::Automatic,
+        "format",
+        MemoryKind::Decision,
+        scope.clone(),
+        "Use JSON for the spreadsheet.",
+    );
+    let settings = format!(
+        "[access]\nread_roots=[{:?}]\n[review]\nmode='automatic'\n",
+        daemon.root
+    );
+    daemon.configure(&settings);
+    daemon.start();
+    let mut old_spans = Vec::new();
+    let claim = "Use TSV for the spreadsheet. Keep JSON for clients.";
+    let conditions = json!(["Spreadsheet exports use TSV", "Clients use JSON"]);
+    let assumptions = json!(["There are separate spreadsheet and client outputs"]);
+    for (host, instruction, qualifiers, expected_conditions, expected_assumptions) in [
+        (
+            "pi",
+            "Record that the spreadsheet and client outputs are separate. Keep Linux as a condition.",
+            json!({"assumptions":assumptions}),
+            json!(["Linux"]),
+            assumptions.clone(),
+        ),
+        (
+            "claude",
+            "Replace Linux with the two format conditions. Keep the existing assumption.",
+            json!({"conditions":conditions}),
+            conditions.clone(),
+            assumptions,
+        ),
+        (
+            "hermes",
+            "Clear the separate-output assumption. Keep both format conditions.",
+            json!({"assumptions":[]}),
+            conditions,
+            json!([]),
+        ),
+    ] {
+        let action = json!({"action":"correct","memory_id":"format","revision":revision,
+            "claim":claim,"qualifiers":qualifiers});
+        let event = native_decision_with_text(&daemon, host, &action, [claim, instruction]);
+        if host == "pi" {
+            daemon.configure(&format!("{settings}[runtime]\npaused=true\n"));
+            daemon.cli(&["config", "reload"]);
+        }
+        let response = native(&daemon, host, event.clone());
+        let receipt = &response["data"];
+        let invocation = receipt["invocation_id"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{host}: {response}"));
+        let key = receipt["patch_id"].as_str().unwrap();
+        let expected_revision = revision.to_string();
+        let encoded = qualifiers.to_string();
+        let mut args = [
+            "decision",
+            "correct",
+            invocation,
+            "format",
+            "--revision",
+            &expected_revision,
+            "--claim",
+            claim,
+            "--qualifiers",
+            &encoded,
+            "--idempotency-key",
+            key,
+        ];
+        if host == "pi" {
+            let command = receipt["resume_command"].as_array().unwrap();
+            assert_eq!(command[0], "akasha-otsuge");
+            assert_eq!(command[1..], json!(args).as_array().unwrap()[..]);
+            daemon.configure(&settings);
+            daemon.cli(&["config", "reload"]);
+        }
+        assert_eq!(daemon.cli(&args)["data"]["revision"], receipt["revision"]);
+        args[9] = r#"{"conditions":["For everything"]}"#;
+        assert_eq!(command_error(&daemon, &args), "BINDING_CONFLICT");
+        assert_eq!(
+            native(&daemon, host, event)["data"]["revision"],
+            receipt["revision"]
+        );
+
+        let fresh = daemon.cli(&[
+            "decision",
+            "recall",
+            "spreadsheet",
+            "--project",
+            "alpha",
+            "--idempotency-key",
+            &format!("recall-{host}"),
+        ]);
+        let result = &fresh["data"]["result"];
+        let selected = ["items", "rules"]
+            .into_iter()
+            .flat_map(|kind| result[kind].as_array().unwrap())
+            .find(|row| row["memory_id"] == "format")
+            .unwrap();
+        assert_eq!(selected["revision"], receipt["revision"]);
+        assert_eq!(selected["previous_revision"], revision);
+        revision = receipt["revision"].as_u64().unwrap();
+        assert!(result["checked_at_seq"].as_u64().unwrap() >= revision);
+        assert_eq!(selected["conditions"], expected_conditions);
+        assert_eq!(selected["assumptions"], expected_assumptions);
+        assert_eq!(selected["claim"], claim);
+        assert_eq!(selected["scope"], json!(scope));
+        assert_eq!(selected["authority"], "delegated_approved");
+        let exported = daemon.cli(&["memory", "export", "format"]);
+        assert_eq!(
+            exported["data"]["record"]["draft"]["rationale"],
+            "native build receipt"
+        );
+        let spans = selected["source_spans"].as_array().unwrap();
+        assert!(spans.iter().any(|span| span["event_id"] == "source-format"));
+        assert!(old_spans.iter().all(|span| spans.contains(span)));
+        let source = spans
+            .iter()
+            .find(|span| span["event_id"] != "source-format" && !old_spans.contains(span))
+            .unwrap();
+        let original = daemon.cli(&[
+            "show",
+            source["event_id"].as_str().unwrap(),
+            "--revision",
+            &source["revision"].to_string(),
+            "--range",
+            &source["start"].to_string(),
+            &source["end"].to_string(),
+        ]);
+        assert_eq!(
+            original["data"]["output"],
+            format!("{claim}\n{instruction}")
+        );
+        old_spans = spans.clone();
     }
 }
 

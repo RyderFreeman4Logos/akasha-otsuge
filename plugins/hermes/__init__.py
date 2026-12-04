@@ -120,7 +120,7 @@ def _exchange(ctx, event, *, runner=False):
 
 
 def _key(args, session_id, task_id, tool_name):
-    fields = {'akasha_consult': {'hint'}, 'akasha_decision': {'action','project','query','memory_id','revision','claim'}}
+    fields = {'akasha_consult': {'hint'}, 'akasha_decision': {'action','project','query','memory_id','revision','claim','qualifiers'}}
     if (not isinstance(args, dict) or set(args) - fields.get(tool_name,set())
             or (args.get('hint') is not None
                 and (not isinstance(args['hint'], str) or len(args['hint']) > 512))):
@@ -391,10 +391,14 @@ def register(ctx):
     from functools import partial
     decision = ctx.register_tool(name='akasha_decision',toolset='akasha',
                       handler=partial(consume,'akasha_decision'),
-                      schema={'name':'akasha_decision','description':'Recall an existing project decision using action recall with project and query. Use grillme for a new unattended decision, with optional project and query (the design question). Apply a user correction with correct, memory_id, revision and claim.',
+                      schema={'name':'akasha_decision','description':'Recall an existing project decision using action recall with project and query. Use grillme for a new unattended decision, with optional project and query (the design question). Apply a user correction with correct, memory_id, revision and claim. In qualifiers, supply only the conditions or assumptions lists to replace.',
                               'parameters':{'type':'object','required':['action'],'properties':{
                                   'action':{'enum':['recall','grillme','correct']},'project':{'type':'string'},'query':{'type':'string'},'memory_id':{'type':'string'},
-                                  'revision':{'type':'integer','minimum':1},'claim':{'type':'string'}},'additionalProperties':False}})
+                                  'revision':{'type':'integer','minimum':1},'claim':{'type':'string'},
+                                  'qualifiers':{'type':'object','properties':{
+                                      'conditions':{'type':'array','items':{'type':'string'}},
+                                      'assumptions':{'type':'array','items':{'type':'string'}}},
+                                      'additionalProperties':False}},'additionalProperties':False}})
     current = ctx.register_tool(name='akasha_current_turn', toolset='akasha',
                       handler=partial(consume, 'akasha_current_turn'),
                       schema={'name':'akasha_current_turn', 'description':'Read the original user text and verified source spans for this native turn.',

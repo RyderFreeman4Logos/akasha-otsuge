@@ -118,10 +118,10 @@ async function fixture(initialCwd = '/workspace/A') {
   }
   return {
     move: path => { cwd = path; },
-    async decide() {
-      const response=await hooks.get('mcp__akasha-otsuge__decision')($,{action:'grillme',project:'demo',tool_use_id:'do-grill'},async()=>assert.fail());
+    async decide(action) {
+      const response=await hooks.get('mcp__akasha-otsuge__decision')($,{...action,tool_use_id:'fixture-decision'},async()=>assert.fail());
       assert.ok(JSON.parse(response.result).data);
-      assert.deepEqual(binds.at(-1).action,{action:'grillme',project:'demo'});
+      assert.deepEqual(binds.at(-1).action,action);
     },
     async original() {
       const response=await hooks.get('mcp__akasha-otsuge__current_turn')($,{tool_use_id:'turn-reader'},async()=>assert.fail());
@@ -197,5 +197,6 @@ test('caller accepts empty and Unicode hints and rejects oversized hints before 
 test('current turn sends a bound native read without a Consult', async () => {
   const native=await fixture();
   await native.original();
-  await native.decide();
+  await native.decide({action:'grillme',project:'demo'});
+  await native.decide({action:'correct',memory_id:'format',revision:7,claim:'Use TSV.',qualifiers:{conditions:['Spreadsheet only']}});
 });
