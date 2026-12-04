@@ -90,7 +90,7 @@ mod tests {
             config: manager,
             config_path: root.join("config.toml"),
             profile: None,
-            admission: Mutex::new(()),
+            admission: Mutex::default(),
             operations: Mutex::new(JoinSet::new()),
             last_config: Mutex::new(None),
             stop: Notify::new(),
@@ -119,6 +119,51 @@ mod tests {
             "scope":scope,"stream":"stream","coverage":"available_payloads"
         })).unwrap();
         (service, binding)
+    }
+
+    #[test]
+    fn later_captures_cannot_extend_the_wait_of_an_older_search() {
+        let names = |items: &[&str]| items.iter().map(|s| s.to_string()).collect::<BTreeSet<_>>();
+        let occupied = names(&["running"]);
+        let admitted = Arc::new(MixedQueue {
+            captures: names(&["first"]),
+            searches: names(&["running", "waiting"]),
+        });
+        let mut turn = None;
+        let mut ids = ["waiting".to_string(), "first".to_string()];
+        admitted.choose(&mut ids, &occupied, 2, &mut turn);
+        assert_eq!(ids, ["first", "waiting"]);
+
+        let arrivals = Arc::new(MixedQueue {
+            captures: names(&["later", "newest"]),
+            searches: names(&["running", "waiting"]),
+        });
+        let mut ids = [
+            "waiting".to_string(),
+            "later".to_string(),
+            "newest".to_string(),
+        ];
+        arrivals.choose(&mut ids, &occupied, 2, &mut turn);
+        assert_eq!(ids, ["waiting", "later", "newest"]);
+
+        let mut turn = None;
+        let full = names(&["running", "first"]);
+        let mut ids = ["waiting".to_string(), "first".to_string()];
+        admitted.choose(&mut ids, &full, 2, &mut turn);
+        let mut ids = ["waiting".to_string(), "later".to_string()];
+        arrivals.choose(&mut ids, &occupied, 2, &mut turn);
+        assert_eq!(ids, ["waiting", "later"]);
+
+        let mut ids = [
+            "waiting".to_string(),
+            "maintenance".to_string(),
+            "first".to_string(),
+        ];
+        admitted.choose(&mut ids, &occupied, 2, &mut None);
+        assert_eq!(ids, ["waiting", "maintenance", "first"]);
+        let mut ids = ["waiting".to_string(), "first".to_string()];
+        admitted.choose(&mut ids, &occupied, 1, &mut None);
+        assert_eq!(ids, ["waiting", "first"]);
     }
 
     #[tokio::test]
@@ -1323,6 +1368,62 @@ pub(super) struct Job {
     error: Option<String>,
     result: Option<Value>,
 }
+#[derive(Default)]
+pub(super) struct MixedQueue {
+    captures: BTreeSet<String>,
+    searches: BTreeSet<String>,
+}
+
+impl MixedQueue {
+    fn observe(&mut self, job: &Job) {
+        if job.binding.is_some() {
+            self.captures.insert(job.id.clone());
+        } else if job.is_search() {
+            self.searches.insert(job.id.clone());
+        }
+    }
+
+    fn choose(
+        self: &Arc<Self>,
+        ids: &mut [String],
+        owned: &BTreeSet<String>,
+        cap: usize,
+        turn: &mut Option<(String, Arc<Self>)>,
+    ) {
+        if self.captures.is_empty()
+            || cap < 2
+            || owned.len() + 1 < cap
+            || owned.contains(&ids[0])
+            || !self.searches.contains(&ids[0])
+            || turn.as_ref().is_some_and(|(search, _)| search != &ids[0])
+        {
+            return;
+        }
+        // Freeze the eligible arrivals even if every slot is still occupied. A
+        // worker may finish after this search has been inspected in the scan.
+        let (_, cohort) = turn.get_or_insert_with(|| (ids[0].clone(), Arc::clone(self)));
+        if owned.is_disjoint(&self.searches) || !owned.is_disjoint(&self.captures) {
+            return;
+        }
+        // An ordinary search is already running. Let one waiting capture use the
+        // last slot, without passing an older model, maintenance, or other job.
+        for next in 1..ids.len() {
+            if owned.contains(&ids[next]) {
+                continue;
+            }
+            if self.captures.contains(&ids[next]) {
+                if cohort.captures.contains(&ids[next]) {
+                    ids[..=next].rotate_right(1);
+                }
+                return;
+            }
+            if !self.searches.contains(&ids[next]) {
+                return;
+            }
+        }
+    }
+}
+
 impl Job {
     fn is_search(&self) -> bool {
         matches!(
@@ -1604,7 +1705,7 @@ impl Service {
             };
         let service = self.clone();
         self.operation(async move {
-            let _guard = service.admission.lock().await;
+            let mut hints = service.admission.lock().await;
             if !ipc::identifier(&id) {
                 return Err(Error("INVALID_REQUEST"));
             }
@@ -1663,6 +1764,10 @@ impl Service {
             };
             let runtime = &live.resolved().config().runtime;
             let (previous, mut ids) = service.active()?;
+            // The admission scan already reads every active job. Only retain kinds
+            // while captures are present. Claims still read the current durable row.
+            let mixed = binding.is_some() || !hints.captures.is_empty();
+            let mut kinds = MixedQueue::default();
             let mut queued = 0;
             let mut reserved_bytes = 0;
             let mut rebuild_admitted = false;
@@ -1677,6 +1782,9 @@ impl Service {
                     queued += 1;
                 }
                 reserved_bytes += job.queue_reservation(content_bytes);
+                if mixed {
+                    kinds.observe(&job);
+                }
             }
             if service.stopping.load(std::sync::atomic::Ordering::Acquire)
                 || service.storage_reopen_required()
@@ -1850,6 +1958,14 @@ impl Service {
                     }],
                 )
                 .await?;
+            if mixed {
+                kinds.observe(&job);
+                *hints = if kinds.captures.is_empty() {
+                    Arc::default()
+                } else {
+                    Arc::new(kinds)
+                };
+            }
             service.wake_jobs();
             Ok(serde_json::to_value(job)?)
         })
@@ -2046,7 +2162,8 @@ impl Service {
         Ok(())
     }
     pub(super) async fn recover(&self) -> Result<()> {
-        let _guard = self.admission.lock().await;
+        let mut hints = self.admission.lock().await;
+        let mut kinds = MixedQueue::default();
         for id in self.active()?.1 {
             self.require_local_job(&id)?;
             let (revision, mut job) = self.job(&id)?;
@@ -2090,7 +2207,13 @@ impl Service {
                 job.lease_until_ms = None;
                 self.save_job(&job, Some(revision), vec![]).await?;
             }
+            kinds.observe(&job);
         }
+        *hints = if kinds.captures.is_empty() {
+            Arc::default()
+        } else {
+            Arc::new(kinds)
+        };
         Ok(())
     }
     async fn claim(&self, id: &str, running: usize) -> Result<bool> {
@@ -2365,6 +2488,7 @@ impl Service {
     pub(super) async fn jobs(self: Arc<Self>) -> Result<()> {
         let mut running = JoinSet::new();
         let mut owned = BTreeSet::new();
+        let mut capture_turn = None;
         let mut notification_after = None;
         let mut notification_scan = 0;
         let mut notifications = JoinSet::new();
@@ -2382,18 +2506,38 @@ impl Service {
                 }
                 self.advance_incidents().await?;
                 }
-                let ids = {
-                    let _guard = self.admission.lock().await;
-                    self.active()?.1
+                let (mut ids, mixed) = {
+                    let hints = self.admission.lock().await;
+                    let mixed = if hints.captures.is_empty() {
+                        None
+                    } else {
+                        let cap = self.config.pin().resolved().config().runtime.max_concurrent_jobs.min(MAX_RUNNING);
+                        (cap >= 2).then(|| (Arc::clone(&hints), cap))
+                    };
+                    (self.active()?.1, mixed)
                 };
-                for id in ids {
+                if mixed.is_none() || capture_turn.as_ref().is_some_and(|(protected, _)| !ids.contains(protected)) {
+                    capture_turn = None;
+                }
+                for index in 0..ids.len() {
                     // A previous job can finish while the scheduler checks the durable queue.
-                    while let Some(result) = running.try_join_next() {
-                        let (id, result) = result.map_err(|_| Error("JOB_ERROR"))?;
-                        owned.remove(&id);
-                        result?;
+                    // During a capture turn, revisit the oldest unclaimed capture
+                    // on a fresh pass before using capacity released partway through.
+                    if index == 0 || capture_turn.is_none() {
+                        while let Some(result) = running.try_join_next() {
+                            let (id, result) = result.map_err(|_| Error("JOB_ERROR"))?;
+                            owned.remove(&id);
+                            result?;
+                        }
                     }
+                    if let Some((hints, cap)) = &mixed {
+                        hints.choose(&mut ids[index..], &owned, *cap, &mut capture_turn);
+                    }
+                    let id = std::mem::take(&mut ids[index]);
                     if !owned.contains(&id) && self.claim(&id, owned.len()).await? {
+                        if capture_turn.as_ref().is_some_and(|(protected, _)| protected == &id) {
+                            capture_turn = None;
+                        }
                         owned.insert(id.clone());
                         let service = self.clone();
                         running.spawn(async move {
