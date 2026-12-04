@@ -201,7 +201,14 @@ pub(super) async fn segmented(
             .bm25_base_scorer(tokens, &params, None)
             .await
             .map_err(index_error)?;
-        if stats.token_docs.values().any(|df| *df > 0) {
+        // Stable row IDs do not encode their physical fragment.
+        if stats.token_docs.values().any(|df| *df > 0)
+            && (dataset.manifest().uses_stable_row_ids()
+                || segment
+                    .fragment_bitmap
+                    .as_ref()
+                    .is_none_or(|ids| ids.iter().any(|id| allowed.get(&id).is_some())))
+        {
             matching.push(segment);
         }
         global.total_tokens = global

@@ -2426,7 +2426,7 @@ async fn readable_legacy_lexical_segments_recover_without_publishing_partial_rep
 }
 
 #[cfg(target_os = "linux")]
-async fn watch_body_readers(index: &Index, root: &std::path::Path) -> impl FnOnce() {
+async fn watch_body_readers(index: &Index, root: &std::path::Path) -> impl FnOnce() -> usize {
     use lance::index::DatasetIndexExt;
     use rustix::fs::inotify::{self, CreateFlags, ReadFlags, WatchFlags};
     use std::collections::HashSet;
@@ -2465,9 +2465,11 @@ async fn watch_body_readers(index: &Index, root: &std::path::Path) -> impl FnOnc
         let mut reader = inotify::Reader::new(&watches, &mut buf);
         let mut live = HashSet::new();
         let mut visited = HashSet::new();
+        let mut opens = 0;
         loop {
             match reader.next() {
                 Ok(e) if e.events().contains(ReadFlags::OPEN) => {
+                    opens += 1;
                     live.insert(e.wd());
                     visited.insert(e.wd());
                     assert_eq!(
@@ -2486,6 +2488,7 @@ async fn watch_body_readers(index: &Index, root: &std::path::Path) -> impl FnOnc
         }
         assert!(live.is_empty(), "cold query retained FTS segment readers");
         assert_eq!(visited, watched, "cold query skipped an FTS segment");
+        opens
     }
 }
 
@@ -2546,9 +2549,23 @@ async fn cold_scoped_keyword_matches_native_global_bm25_across_segments() {
         .unwrap()
         .unwrap();
     #[cfg(target_os = "linux")]
-    verify_readers();
+    assert_eq!(
+        verify_readers(),
+        11,
+        "six statistics readers and five in-scope scoring readers"
+    );
     assert_eq!(index.keyword(query, &own, 20).await.unwrap(), got);
+    drop(index);
+    let index = Index::open(&config, &store).await.unwrap();
+    #[cfg(target_os = "linux")]
+    let verify_readers = watch_body_readers(&index, &fixture.0).await;
     let foreign_hits = index.keyword(query, &foreign, 20).await.unwrap();
+    #[cfg(target_os = "linux")]
+    assert_eq!(
+        verify_readers(),
+        7,
+        "six statistics readers and one in-scope scoring reader"
+    );
     assert!(!foreign_hits.is_empty() && foreign_hits.iter().all(|r| !got.contains(r)));
     assert_eq!(index.keyword(query, &own, 2).await.unwrap().len(), 2);
     assert_eq!(got.len(), 20);
