@@ -81,13 +81,14 @@ pub(super) fn catalog(home: &Path) -> Result<Value> {
 }
 
 pub(super) fn tools() -> Value {
-    // Codex 0.164 keeps descriptions but drops numeric bounds from model-facing schemas.
+    // Codex 0.164 keeps descriptions but drops numeric and string length bounds from model-facing schemas.
+    let page_size = json!({"type":"integer","minimum":1,"maximum":16,"description":"Page size from 1 to 16 events."});
     let read_size = json!({"type":"integer","minimum":1,"maximum":16384,"description":"Read 1 to 16384 bytes per call."});
     let schemas = [
         ("context_describe", json!({}), vec![]),
         (
             "context_list",
-            json!({"cursor":{"type":["string","null"]},"limit":{"type":"integer","minimum":1,"maximum":16}}),
+            json!({"cursor":{"type":["string","null"]},"limit":page_size}),
             vec!["limit"],
         ),
         (
@@ -97,7 +98,7 @@ pub(super) fn tools() -> Value {
         ),
         (
             "context_search",
-            json!({"cursor":{"type":["string","null"]},"query":{"type":"string","minLength":1,"maxLength":512,"description":"Include at least one non-whitespace character."},"limit":{"type":"integer","minimum":1,"maximum":16}}),
+            json!({"cursor":{"type":["string","null"]},"query":{"type":"string","minLength":1,"maxLength":512,"description":"Use 1 to 512 Unicode characters, including at least one non-whitespace character."},"limit":page_size}),
             vec!["query", "limit"],
         ),
         (
