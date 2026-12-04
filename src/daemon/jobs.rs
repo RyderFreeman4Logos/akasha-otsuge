@@ -444,6 +444,68 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn raising_a_serial_cap_revisits_an_older_mixed_waiter() {
+        let (root, service, binding) =
+            fixture("raise-serial-cap", "[runtime]\nmax_concurrent_jobs=1\n").await;
+        service
+            .submit_retrieval(
+                "running".into(),
+                crate::retrieval::Request::Search {
+                    query: "needle".into(),
+                    scope: binding.scope.clone(),
+                },
+            )
+            .await
+            .unwrap();
+        service
+            .submit_retrieval("maintenance".into(), crate::retrieval::Request::Sync)
+            .await
+            .unwrap();
+        service
+            .submit("capture".into(), binding, root.0.join("file"))
+            .await
+            .unwrap();
+        assert!(service.claim("running", 0).await.unwrap());
+        let owned = BTreeSet::from(["running".into()]);
+        let mut ids = service.active().unwrap().1;
+        let mut turn = None;
+        let mut earlier = false;
+        assert!(
+            service
+                .claim_next(&mut ids[1..], &owned, &mut earlier, &mut turn)
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        let candidate = format!(
+            "[access]\nread_roots=[{:?}]\n[runtime]\nmax_concurrent_jobs=2\n",
+            root.0
+        );
+        std::fs::write(&service.config_path, candidate).unwrap();
+        assert_eq!(service.reload().await.unwrap()["status"], "applied");
+
+        assert!(
+            service
+                .claim_next(&mut ids[2..], &owned, &mut earlier, &mut turn)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(service.job("capture").unwrap().1.started_at_ms.is_none());
+        let mut fresh = service.active().unwrap().1;
+        assert_eq!(
+            service
+                .claim_next(&mut fresh[1..], &owned, &mut false, &mut turn)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("maintenance")
+        );
+        service.storage.close().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn a_read_observer_cannot_consume_the_schedulers_pending_wakeup() {
         let (_root, service, binding) = fixture("scheduler-wakeup", "").await;
         service
@@ -2583,7 +2645,8 @@ impl Service {
                 // No capture may be active when the oldest search first waits.
                 *turn = Some((id.to_owned(), Arc::clone(hints)));
             }
-            *earlier_waiter |= cap >= 2 && !hints.captures.is_empty();
+            // A serial cap can rise before the next claim in this scan.
+            *earlier_waiter |= !hints.captures.is_empty();
             return Ok(false);
         }
         if cap >= 2 && *earlier_waiter {
