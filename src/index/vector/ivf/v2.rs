@@ -21,7 +21,7 @@ use crate::index::vector::{IndexFileVersion, builder::index_type_string};
 use crate::index::{PreFilter, vector::VectorIndex};
 use arrow::compute::concat_batches;
 use arrow_arith::numeric::sub;
-use arrow_array::{ArrayRef, Float32Array, RecordBatch, UInt32Array, UInt64Array};
+use arrow_array::{Array, ArrayRef, Float32Array, RecordBatch, UInt32Array, UInt64Array};
 use arrow_schema::DataType;
 use async_trait::async_trait;
 use datafusion::error::{DataFusionError, Result as DataFusionResult};
@@ -52,6 +52,7 @@ use lance_index::vector::bq::ex_dot::{blocked_ex_code_bytes, padded_query_len};
 use lance_index::vector::bq::rabit_ex_bits;
 use lance_index::vector::bq::storage::{RabitQueryEstimator, SEGMENT_NUM_CODES};
 use lance_index::vector::flat::index::{FlatBinQuantizer, FlatIndex, FlatQuantizer};
+use lance_index::vector::flat::storage::FLAT_COLUMN;
 use lance_index::vector::graph::OrderedNode;
 use lance_index::vector::hnsw::HNSW;
 use lance_index::vector::ivf::storage::IvfModel;
@@ -81,7 +82,7 @@ use lance_io::{
     ReadBatchParams, object_store::ObjectStore, scheduler::ScanScheduler, traits::Reader,
 };
 use lance_linalg::distance::DistanceType;
-use lance_select::RowAddrTreeMap;
+use lance_select::{RowAddrTreeMap, RowSetOps};
 use object_store::path::Path;
 use prost::Message;
 use roaring::RoaringBitmap;
@@ -1054,6 +1055,7 @@ pub struct IVFIndex<S: IvfSubIndex + 'static, Q: Quantization + 'static> {
     read_projection: Option<ReaderProjection>,
     sub_index_metadata: Vec<String>,
     storage: IvfQuantizationStorage<Q>,
+    flat_row_ids: Option<ReaderProjection>,
 
     distance_type: DistanceType,
 
@@ -1103,6 +1105,176 @@ impl<S: IvfSubIndex + 'static, Q: Quantization> IVFIndex<S, Q> {
                 )
             })
             .transpose()
+    }
+
+    fn flat_row_id_projection(
+        storage: &IvfQuantizationStorage<Q>,
+        can_read_stored_row_ids: bool,
+    ) -> Option<ReaderProjection> {
+        if !can_read_stored_row_ids
+            || S::name() != FlatIndex::name()
+            || Q::quantization_type() != QuantizationType::Flat
+        {
+            return None;
+        }
+        let reader = storage.reader();
+        // Small vectors share I/O blocks across many rows. Keep full partitions cacheable there.
+        let schema = reader.schema();
+        let DataType::FixedSizeList(element, dimensions) = schema.field(FLAT_COLUMN)?.data_type()
+        else {
+            return None;
+        };
+        if element.data_type() != &DataType::Float32 || dimensions < 1024 {
+            return None;
+        }
+        lance_file::versions::reader_projection_from_column_names(
+            reader.metadata().version(),
+            reader.schema(),
+            &[ROW_ID],
+        )
+        .ok()
+    }
+
+    async fn selective_flat_partition(
+        &self,
+        id: usize,
+        allow: &RowAddrTreeMap,
+        projection: &ReaderProjection,
+        metrics: &dyn MetricsCollector,
+    ) -> Result<Option<PartitionEntry<S, Q>>> {
+        if id >= self.storage.num_partitions() {
+            return Ok(None);
+        }
+        let range = self.storage.ivf().row_range(id);
+        // Limit per-probe row-ID and gather buffers, including high-concurrency queries.
+        if range.len() > 65_536 || range.end > u32::MAX as usize || range.is_empty() {
+            return Ok(None);
+        }
+        let reader = match metrics.io_stats() {
+            Some(stats) => Cow::Owned(self.storage.reader().with_io_stats(stats.recorder())),
+            None => Cow::Borrowed(self.storage.reader()),
+        };
+        let schema = self.storage.schema();
+        let mut selected = Vec::new();
+        if !allow.is_empty() {
+            let mut ids = reader
+                .read_stream_projected(
+                    ReadBatchParams::Range(range.clone()),
+                    u32::MAX,
+                    1,
+                    projection.clone(),
+                    FilterExpression::no_filter(),
+                )
+                .await?;
+            let mut offset = range.start;
+            while let Some(batch) = ids.try_next().await? {
+                let row_ids = batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<UInt64Array>()
+                    .ok_or_else(|| Error::index("invalid FLAT row ID column".to_string()))?;
+                if row_ids.null_count() != 0 || row_ids.len() > range.end - offset {
+                    return Err(Error::index("invalid FLAT partition row IDs".to_string()));
+                }
+                selected.extend(
+                    row_ids
+                        .values()
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, &row)| allow.contains(row).then_some((offset + i) as u32)),
+                );
+                offset += row_ids.len();
+            }
+            if offset != range.end {
+                return Err(Error::index(
+                    "incomplete FLAT partition row IDs".to_string(),
+                ));
+            }
+            if selected.len() * 4 > range.len() {
+                return Ok(None);
+            }
+        }
+        let batch = if selected.is_empty() {
+            RecordBatch::new_empty(schema)
+        } else {
+            let expected = selected.len();
+            let batches = reader
+                .read_stream(
+                    ReadBatchParams::Indices(UInt32Array::from(selected)),
+                    u32::MAX,
+                    1,
+                    FilterExpression::no_filter(),
+                )
+                .await?
+                .try_collect::<Vec<_>>()
+                .await?;
+            let batch = concat_batches(&schema, &batches)?;
+            if batch.num_rows() != expected {
+                return Err(Error::index("incomplete FLAT vector gather".to_string()));
+            }
+            batch
+        };
+        let index = S::load(
+            self.read_sub_index_batch(id, self.read_projection.as_ref(), metrics.io_stats())
+                .await?,
+        )?;
+        let storage = Q::Storage::try_from_batch(
+            batch,
+            self.storage.metadata(),
+            self.storage.distance_type(),
+            None,
+        )?;
+        metrics.record_part_load();
+        Ok(Some(PartitionEntry::new(index, storage)))
+    }
+
+    async fn load_search_partition(
+        &self,
+        id: usize,
+        pre_filter: Arc<dyn PreFilter>,
+        metrics: &dyn MetricsCollector,
+        ready: bool,
+    ) -> Result<(Arc<PartitionEntry<S, Q>>, Arc<dyn PreFilter>)> {
+        let wait = async {
+            if !ready {
+                let _timer = IndexTimer::new(metrics, IndexTiming::PrefilterWait);
+                pre_filter.wait_for_ready().await?;
+            }
+            Ok::<_, Error>(())
+        };
+        let entry = if let Some(projection) = &self.flat_row_ids {
+            wait.await?;
+            if !pre_filter.is_empty()
+                && !pre_filter.needs_partition_row_ids()
+                && let Some(allow) = pre_filter.mask().allow_list()
+            {
+                if let Some(full) = self
+                    .index_cache
+                    .get_with_key(&IVFPartitionKey::<S, Q>::new(id))
+                    .await
+                {
+                    metrics.record_index_cache_hit();
+                    let filter =
+                        Self::prefilter_for_partition(&self.index_cache, id, &full, pre_filter)
+                            .await?;
+                    return Ok((full, filter));
+                }
+                if let Some(part) = self
+                    .selective_flat_partition(id, allow, projection, metrics)
+                    .await?
+                {
+                    // Filtered storage belongs to this query. Only full partitions may be cached.
+                    metrics.record_index_cache_miss();
+                    return Ok((Arc::new(part), pre_filter));
+                }
+            }
+            self.load_partition(id, true, metrics).await?
+        } else {
+            tokio::try_join!(self.load_partition(id, true, metrics), wait)?.0
+        };
+        let filter =
+            Self::prefilter_for_partition(&self.index_cache, id, &entry, pre_filter).await?;
+        Ok((entry, filter))
     }
 
     async fn cache_partition_rows(
@@ -1224,14 +1396,9 @@ impl<S: IvfSubIndex + 'static, Q: Quantization> IVFIndex<S, Q> {
         raw_query_context: Option<Arc<RabitRawQueryContext>>,
     ) -> Result<PreparedPartitionSearch<S, Q>> {
         let _stage_timer = IndexTimer::new(metrics, IndexTiming::PartitionPrepare);
-        let (part_entry, ()) =
-            tokio::try_join!(self.load_partition(partition_id, true, metrics), async {
-                let _wait_timer = IndexTimer::new(metrics, IndexTiming::PrefilterWait);
-                pre_filter.wait_for_ready().await
-            },)?;
-        let pre_filter =
-            Self::prefilter_for_partition(&self.index_cache, partition_id, &part_entry, pre_filter)
-                .await?;
+        let (part_entry, pre_filter) = self
+            .load_search_partition(partition_id, pre_filter, metrics, false)
+            .await?;
         Ok(PreparedPartitionSearch {
             query: query.clone(),
             pre_filter,
@@ -1254,10 +1421,9 @@ impl<S: IvfSubIndex + 'static, Q: Quantization> IVFIndex<S, Q> {
         raw_query_context: Option<Arc<RabitRawQueryContext>>,
     ) -> Result<PreparedPartitionSearch<S, Q>> {
         let _stage_timer = IndexTimer::new(metrics, IndexTiming::PartitionPrepare);
-        let part_entry = self.load_partition(partition_id, true, metrics).await?;
-        let pre_filter =
-            Self::prefilter_for_partition(&self.index_cache, partition_id, &part_entry, pre_filter)
-                .await?;
+        let (part_entry, pre_filter) = self
+            .load_search_partition(partition_id, pre_filter, metrics, true)
+            .await?;
         Ok(PreparedPartitionSearch {
             query: query.clone(),
             pre_filter,
@@ -1595,6 +1761,8 @@ impl<S: IvfSubIndex + 'static, Q: Quantization> IVFIndex<S, Q> {
             FileReaderOptions::default(),
         )
         .await?;
+        let can_read_stored_row_ids =
+            matches!(frag_reuse_index, None | Some(ResolvedRemapping::V1Identity));
         let storage = match frag_reuse_index {
             Some(ResolvedRemapping::V0(remapper)) => {
                 IvfQuantizationStorage::try_new_with_remapper(storage_reader, Some(remapper))
@@ -1639,6 +1807,7 @@ impl<S: IvfSubIndex + 'static, Q: Quantization> IVFIndex<S, Q> {
         let open_io_stats = scheduler.stats();
 
         let read_projection = Self::read_projection(&index_reader)?;
+        let flat_row_ids = Self::flat_row_id_projection(&storage, can_read_stored_row_ids);
         Ok(Self {
             uri: to_local_path(&uri),
             index_path: uri.as_ref().to_string(),
@@ -1650,6 +1819,7 @@ impl<S: IvfSubIndex + 'static, Q: Quantization> IVFIndex<S, Q> {
             ivf,
             reader: index_reader,
             read_projection,
+            flat_row_ids,
             storage,
             sub_index_metadata,
             distance_type,
@@ -1675,11 +1845,13 @@ impl<S: IvfSubIndex + 'static, Q: Quantization> IVFIndex<S, Q> {
         index_cache: LanceCache,
         io_parallelism: usize,
         rq_search_cache: Option<Arc<RabitSearchCache>>,
+        can_read_stored_row_ids: bool,
     ) -> Result<Self> {
         let scratch_pool = Arc::new(Self::query_scratch_pool(&ivf, &storage));
         let use_query_residual = Self::use_query_residual(&storage, distance_type);
         let use_residual_scratch = Self::use_residual_scratch(&ivf, use_query_residual);
         let read_projection = Self::read_projection(&reader)?;
+        let flat_row_ids = Self::flat_row_id_projection(&storage, can_read_stored_row_ids);
         Ok(Self {
             uri,
             index_path,
@@ -1691,6 +1863,7 @@ impl<S: IvfSubIndex + 'static, Q: Quantization> IVFIndex<S, Q> {
             ivf,
             reader,
             read_projection,
+            flat_row_ids,
             storage,
             sub_index_metadata,
             distance_type,
@@ -2221,19 +2394,8 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> VectorIndex for IVFInd
         let (part_entry, pre_filter) = {
             // Match split preparation without counting CPU queueing or search.
             let _prepare_timer = IndexTimer::new(metrics, IndexTiming::PartitionPrepare);
-            let part_entry = self.load_partition(partition_id, true, metrics).await?;
-            {
-                let _wait_timer = IndexTimer::new(metrics, IndexTiming::PrefilterWait);
-                pre_filter.wait_for_ready().await?;
-            }
-            let pre_filter = Self::prefilter_for_partition(
-                &self.index_cache,
-                partition_id,
-                &part_entry,
-                pre_filter,
-            )
-            .await?;
-            (part_entry, pre_filter)
+            self.load_search_partition(partition_id, pre_filter, metrics, false)
+                .await?
         };
 
         let partition_centroid = self.ivf.centroid(partition_id);
@@ -3014,6 +3176,8 @@ async fn reconstruct_typed<S: IvfSubIndex + 'static, Q: Quantization + 'static>(
             legacy,
         )
     };
+    let can_read_stored_row_ids =
+        matches!(frag_reuse_index, None | Some(ResolvedRemapping::V1Identity));
     let storage = match frag_reuse_index {
         Some(ResolvedRemapping::V0(remapper)) => make_storage(Some(remapper)),
         Some(ResolvedRemapping::V1Translate { remapper, .. }) => {
@@ -3037,6 +3201,7 @@ async fn reconstruct_typed<S: IvfSubIndex + 'static, Q: Quantization + 'static>(
         index_cache,
         io_parallelism,
         rq_search_cache,
+        can_read_stored_row_ids,
     )?;
     Ok(Arc::new(index))
 }
