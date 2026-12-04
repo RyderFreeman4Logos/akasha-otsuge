@@ -2,6 +2,20 @@ use super::*;
 use crate::domain::{Coverage, MemoryState, RecallDraft, RecallStatus, RetrievalMode, Truncation};
 
 impl Service {
+    async fn search_read<T>(
+        &self,
+        id: &str,
+        workflow: &Deadline,
+        read: impl Future<Output = crate::storage::Result<T>>,
+    ) -> Result<T> {
+        tokio::select! {
+            biased;
+            code = self.model_cancelled(id) => Err(Error(code)),
+            _ = tokio::time::sleep(workflow.remaining()) => Err(Error("WORKFLOW_TIMEOUT")),
+            result = read => Ok(result?),
+        }
+    }
+
     pub(in crate::daemon::jobs) async fn search(
         &self,
         id: &str,
@@ -28,13 +42,12 @@ impl Service {
         if progress.lexical_watermark == 0 {
             return Err(Error("INDEX_NOT_READY"));
         }
-        let lexical = index
-            .keyword(
-                &query,
-                &scope,
-                config.resolved().config().retrieval.max_candidates,
-            )
-            .await?;
+        let keyword = index.keyword(
+            &query,
+            &scope,
+            config.resolved().config().retrieval.max_candidates,
+        );
+        let lexical = self.search_read(id, workflow, keyword).await?;
         let mut model_calls = Vec::new();
         let mut gaps = Vec::new();
         let mut mode = "keyword";
@@ -126,12 +139,7 @@ impl Service {
                             )
                             .await
                     };
-                    let semantic = tokio::select! {
-                        biased;
-                        code = self.model_cancelled(id) => return Err(Error(code)),
-                        _ = tokio::time::sleep(workflow.remaining()) => return Err(Error("WORKFLOW_TIMEOUT")),
-                        result = search => result?,
-                    };
+                    let semantic = self.search_read(id, workflow, search).await?;
                     for (rank, key) in semantic.into_iter().enumerate() {
                         *ranked.entry(key).or_default() += 1.0 / (60.0 + rank as f64);
                     }
@@ -464,5 +472,53 @@ impl Service {
             )
             .await?;
         Ok(json!({"receipt_id":receipt_id}))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::deadline::Layer;
+    use crate::daemon::jobs::tests::fixture;
+    use std::{future::pending, time::Duration};
+
+    #[tokio::test]
+    async fn a_pending_search_read_observes_the_workflow_deadline_and_job_cancellation() {
+        let (_root, service, binding) = fixture("pending-search-read", "").await;
+        let id = "pending-read";
+        service
+            .submit_retrieval(
+                id.into(),
+                RetrievalRequest::Search {
+                    query: "needle".into(),
+                    scope: binding.scope,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(service.claim(id, 0).await.unwrap());
+
+        let short = Deadline::start(Layer::Workflow, Duration::from_millis(30), None).unwrap();
+        let error = tokio::time::timeout(
+            Duration::from_secs(5),
+            service.search_read::<()>(id, &short, pending()),
+        )
+        .await
+        .expect("lexical read outlived its workflow")
+        .unwrap_err();
+        assert_eq!(error.0, "WORKFLOW_TIMEOUT");
+
+        let long = Deadline::start(Layer::Workflow, Duration::from_secs(10), None).unwrap();
+        let (started, reading) = tokio::sync::oneshot::channel();
+        let read = service.search_read(id, &long, async {
+            started.send(()).unwrap();
+            pending::<crate::storage::Result<()>>().await
+        });
+        let cancel = async {
+            reading.await.unwrap();
+            service.cancel_job(id.into()).await.unwrap();
+        };
+        let (result, ()) = tokio::join!(read, cancel);
+        assert_eq!(result.unwrap_err().0, "CANCELLED");
     }
 }
