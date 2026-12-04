@@ -21,14 +21,18 @@ pub async fn wait_job<F: Future<Output = Result<Value>> + Send>(
     let mut delay = Duration::from_millis(100);
     let mut last_pending = json!({});
     while let Ok(result) = tokio::time::timeout_at(deadline, read()).await {
-        let response = result?;
-        match (response.get("error"), response["data"]["state"].as_str()) {
-            (Some(error), _) if error["code"] == "RESOURCE_BUSY" => (),
-            (Some(_), _) | (None, Some("succeeded" | "failed" | "cancelled")) => {
-                return Ok(response);
-            }
-            (None, Some("queued" | "running")) => last_pending = response,
-            _ => return Err(Error("PROTOCOL_INVALID")),
+        match result {
+            Ok(response) => match (response.get("error"), response["data"]["state"].as_str()) {
+                (Some(error), _) if error["code"] == "RESOURCE_BUSY" => (),
+                (Some(_), _) | (None, Some("succeeded" | "failed" | "cancelled")) => {
+                    return Ok(response);
+                }
+                (None, Some("queued" | "running")) => last_pending = response,
+                _ => return Err(Error("PROTOCOL_INVALID")),
+            },
+            // A follow-up read can be repeated after its own transport deadline.
+            Err(Error("IPC_TIMEOUT" | "RESOURCE_BUSY")) => (),
+            Err(error) => return Err(error),
         }
         let now = tokio::time::Instant::now();
         tokio::time::sleep_until(deadline.min(now + delay)).await;

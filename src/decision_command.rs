@@ -101,6 +101,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn busy_exit_distinguishes_admission_from_a_terminal_job() {
+        let busy = json!({"code":"RESOURCE_BUSY"});
+        assert_eq!(response_exit_code(&json!({"error":busy})), 4);
+        assert_eq!(
+            response_exit_code(&json!({"data":{"sync_state":"not_queued"},"error":busy})),
+            4
+        );
+        for field in ["state", "sync_state"] {
+            for state in ["failed", "cancelled"] {
+                assert_eq!(
+                    response_exit_code(&json!({"data":{(field):state},"error":busy})),
+                    1
+                );
+            }
+        }
+    }
+
+    #[test]
     fn correction_follow_errors_preserve_the_receipt_and_last_known_state() {
         for (read, code) in [
             (Err(Error("IO_ERROR")), "IO_ERROR"),

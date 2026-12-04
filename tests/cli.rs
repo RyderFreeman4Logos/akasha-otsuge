@@ -127,6 +127,33 @@ async fn authorized_job_reads_retry_busy_until_the_original_deadline() {
     assert_eq!(timed_out["data"], running["data"]);
     assert_eq!(timed_out["error"]["code"], "WAIT_TIMEOUT");
 
+    let mut timed_poll = [
+        Ok(running.clone()),
+        Err(akasha_otsuge::ipc::Error("IPC_TIMEOUT")),
+        Ok(json!({"data":{"state":"succeeded"}})),
+    ]
+    .into_iter();
+    let recovered = wait_job(timeout, || ready(timed_poll.next().unwrap()))
+        .await
+        .unwrap();
+    assert_eq!(recovered["data"]["state"], "succeeded");
+    let mut lost = std::iter::once(Ok(running.clone())).chain(std::iter::repeat(Err(
+        akasha_otsuge::ipc::Error("IPC_TIMEOUT"),
+    )));
+    let expired = wait_job(timeout, || ready(lost.next().unwrap()))
+        .await
+        .unwrap();
+    assert_eq!(expired["data"], running["data"]);
+    assert_eq!(expired["error"]["code"], "WAIT_TIMEOUT");
+    let denied = wait_job(timeout, || {
+        ready(Err(akasha_otsuge::ipc::Error("READ_DENIED")))
+    })
+    .await;
+    assert!(matches!(
+        denied,
+        Err(akasha_otsuge::ipc::Error("READ_DENIED"))
+    ));
+
     let mut polls = 0;
     let stalled = wait_job(timeout, || {
         polls += 1;
