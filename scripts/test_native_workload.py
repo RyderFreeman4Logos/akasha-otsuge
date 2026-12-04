@@ -324,6 +324,36 @@ class WorkloadBounds(unittest.IsolatedAsyncioTestCase):
 
 
 class AdmissionEvidence(unittest.IsolatedAsyncioTestCase):
+    async def test_busy_poll_resumes_the_same_job_until_terminal(self):
+        ops = NativeOperations("unused", job_timeout_s=2)
+        command = dict(op="reconcile", idempotency_key="one")
+        final = dict(id="one", state="succeeded")
+        ops.request = AsyncMock(side_effect=[
+            dict(id="one", state="queued"),
+            OperationError("RESOURCE_BUSY"),
+            dict(id="one", state="running"),
+            OperationError("RESOURCE_BUSY"),
+            final,
+        ])
+
+        self.assertEqual(await ops.job(command, "one"), final)
+        self.assertEqual(ops.request.await_args_list[0].args, (command, "one/submit"))
+        self.assertEqual(
+            [call.args for call in ops.request.await_args_list[1:]],
+            [(dict(op="job_show", id="one"), f"one/observe/{n}") for n in range(1, 5)],
+        )
+
+    async def test_busy_submission_is_returned_without_a_poll(self):
+        ops = NativeOperations("unused")
+        busy = OperationError("RESOURCE_BUSY")
+        ops.request = AsyncMock(side_effect=busy)
+        command = dict(op="reconcile", idempotency_key="one")
+
+        with self.assertRaises(OperationError) as caught:
+            await ops.job(command, "one")
+        self.assertIs(caught.exception, busy)
+        ops.request.assert_awaited_once_with(command, "one/submit")
+
     async def test_unobserved_retrieval_blocks_next_offer(self):
         from scripts.native_workload.operations_by_role import NativeWorkload
 
