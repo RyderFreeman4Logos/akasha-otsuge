@@ -1771,7 +1771,7 @@ async fn exact_segment_statistics_preserves_new_term_df_after_evicting_native_pa
             n.wrapping_mul(0x9e3779b97f4a7c15).rotate_left(27)
         )
     };
-    let words: Vec<_> = (0..16384).map(term).collect();
+    let words: Vec<_> = (0..131072).map(term).collect();
     let docs: Vec<_> = words
         .iter()
         .enumerate()
@@ -1788,7 +1788,7 @@ async fn exact_segment_statistics_preserves_new_term_df_after_evicting_native_pa
     assert_eq!(initial.scorer.token_docs[&term(7)], 1);
     metadata.clear().await;
     let terms = Arc::new(Tokens::new(
-        vec![term(87), term(14137), term(22222)],
+        vec![term(87), term(14137), term(222222)],
         DocType::Text,
     ));
     objects.io_stats_incremental();
@@ -1800,7 +1800,7 @@ async fn exact_segment_statistics_preserves_new_term_df_after_evicting_native_pa
     assert!(result.plan.is_none());
     assert_eq!(result.scorer.token_docs[&term(87)], 1);
     assert_eq!(result.scorer.token_docs[&term(14137)], 1);
-    assert_eq!(result.scorer.token_docs[&term(22222)], 0);
+    assert_eq!(result.scorer.token_docs[&term(222222)], 0);
     metadata.clear().await;
     objects.io_stats_incremental();
     let original = InvertedIndex::load(store, None, &cache).await.unwrap();

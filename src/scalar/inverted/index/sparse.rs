@@ -11,6 +11,9 @@ use std::hash::{BuildHasher, RandomState};
 use crate::scalar::lance_format::{DetachedIndexBinding, LanceIndexStore};
 
 const PAGE: usize = 8192;
+// For sub-MiB scalars the native decoded-page cache and complete read are
+// cheaper than qualifying and dispatching short ranged lookups.
+const MIN_DICTIONARY: usize = 1 << 20;
 const MAX_DICTIONARY: usize = 16 << 20;
 
 struct Verified {
@@ -59,7 +62,7 @@ impl Verified {
         };
         let raw = map.as_fst();
         let data = raw.as_bytes();
-        if !(PAGE * 2..=MAX_DICTIONARY).contains(&data.len())
+        if !(MIN_DICTIONARY..=MAX_DICTIONARY).contains(&data.len())
             || map.len() > u32::MAX as usize
             || data[..8] != 3u64.to_le_bytes()
             || data[8..16] != 0u64.to_le_bytes()
