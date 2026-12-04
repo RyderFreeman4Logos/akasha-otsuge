@@ -41,6 +41,7 @@ Commands:
   grill resume JOB_ID --idempotency-key ID
   index sync --idempotency-key ID
   decision correct INVOCATION_ID MEMORY_ID --revision NUMBER --claim TEXT [--qualifiers JSON] --idempotency-key ID
+  decision correct INVOCATION_ID --grill-group JSON --claim TEXT [--qualifiers JSON] --idempotency-key ID
   decision recall QUERY (--project PROJECT | --scope JSON_FILE) --idempotency-key ID
   index rebuild --idempotency-key ID
   index status [--build-epoch]
@@ -468,22 +469,49 @@ async fn execute(args: Vec<std::ffi::OsString>) -> Result<u8> {
         ["grill", "answers", id] => Some(Command::GrillAnswers {
             job_id: (*id).into(),
         }),
-        ["decision", "correct", invocation, memory, args @ ..] => {
+        ["decision", "correct", invocation, first, rest @ ..] => {
+            let group_only = *first == "--grill-group"
+                && rest.first().is_some_and(|value| !value.starts_with("--"));
+            let args = if group_only { &command[3..] } else { rest };
             let flags = options(
                 args,
-                &["--revision", "--claim", "--qualifiers", "--idempotency-key"],
+                &[
+                    "--revision",
+                    "--claim",
+                    "--qualifiers",
+                    "--grill-group",
+                    "--idempotency-key",
+                ],
             )?;
+            let grill_group: Option<akasha_otsuge::grill::CorrectionGroup> = flags
+                .get("--grill-group")
+                .map(|input| serde_json::from_str(input).map_err(|_| Error("INVALID_ARGUMENT")))
+                .transpose()?;
+            let (memory_id, expected_revision) = if group_only {
+                if flags.contains_key("--revision") {
+                    return Err(Error("INVALID_ARGUMENT"));
+                }
+                let target = grill_group
+                    .as_ref()
+                    .and_then(|g| g.targets.first())
+                    .ok_or(Error("INVALID_ARGUMENT"))?;
+                (target.memory_id.clone(), target.revision)
+            } else {
+                (
+                    (*first).to_owned(),
+                    number(flags.get("--revision").ok_or(Error("INVALID_ARGUMENT"))?)?,
+                )
+            };
             Some(Command::DecisionCorrect {
                 invocation_id: (*invocation).into(),
-                memory_id: (*memory).into(),
-                expected_revision: number(
-                    flags.get("--revision").ok_or(Error("INVALID_ARGUMENT"))?,
-                )?,
+                memory_id,
+                expected_revision,
                 claim: (*flags.get("--claim").ok_or(Error("INVALID_ARGUMENT"))?).into(),
                 qualifiers: flags
                     .get("--qualifiers")
                     .map(|input| serde_json::from_str(input).map_err(|_| Error("INVALID_ARGUMENT")))
                     .transpose()?,
+                grill_group,
                 idempotency_key: (*flags
                     .get("--idempotency-key")
                     .ok_or(Error("INVALID_ARGUMENT"))?)

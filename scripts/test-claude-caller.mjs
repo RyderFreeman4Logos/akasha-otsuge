@@ -198,5 +198,6 @@ test('current turn sends a bound native read without a Consult', async () => {
   const native=await fixture();
   await native.original();
   await native.decide({action:'grillme',project:'demo'});
-  await native.decide({action:'correct',memory_id:'format',revision:7,claim:'Use TSV.',qualifiers:{conditions:['Spreadsheet only']}});
+  await native.decide({action:'correct',memory_id:'format',revision:7,claim:'Use TSV.',qualifiers:{conditions:['Spreadsheet only']},
+    grill_group:{job_id:'discussion',question_id:'format',targets:[{role:'expert',memory_id:'saved-choice',revision:7,claim:'Use CSV.'},{role:'reviewer',memory_id:'peer',revision:8,claim:'Use CSV.'}]}});
 });

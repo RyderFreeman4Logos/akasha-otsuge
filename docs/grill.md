@@ -122,13 +122,34 @@ on the returned ID with its current revision and the correction's original
 source. See [Apply a correction from the current conversation](editor.md#apply-a-correction-from-the-current-conversation).
 The correction schedules index sync for later searches. Its receipt includes the new revision and sync state. [Search and index progress](retrieval.md)
 
-For a resolved discussion, automatic policy can already have adopted both role
-proposals for one question. `job show JOB_ID` lists their IDs and published
-revisions in `result.candidates`. Export them and match the question ID in
-`draft.rationale` and the role output in `draft.source_spans`. For a correction
-to that shared decision, use one atomic patch with all applicable active IDs
-and their current revisions. Check current adoption with `memory show` when a
-newer candidate is awaiting review. [Memory editing](editor.md)
+### Correct a resolved question
+
+Automatic policy can adopt the expert and reviewer decisions for a resolved
+question. In `grill answers JOB_ID`, `correction_groups` lists the two roles'
+current claims, IDs and revisions. A group includes an active working choice
+for the same question and original inputs, including one made before
+`grill resume`. Review the listed decisions. To apply the same user correction
+to all of them, pass that complete group from the answer:
+
+```sh
+group=$(akasha-otsuge grill answers design-42 |
+  jq -ce '.data.correction_groups[] | select(.question_id == "format")')
+akasha-otsuge decision correct TURN_ID --grill-group "$group" \
+  --claim 'Use TSV for operations spreadsheets and JSON for application clients.' \
+  --idempotency-key correct-format-group-42
+```
+
+The daemon checks the named job's immutable publications and the current
+revision of every listed decision before committing one patch and scheduling
+index sync. The receipt lists each target's authority and lifecycle. Manual
+review produces candidates. A newer pending edit, a retired role or a changed
+scope can make a group unavailable. A stale group returns `REVISION_CONFLICT`;
+read the current decisions again before applying a new correction.
+
+This lookup also works for authorized, existing local discussions using their saved
+question graph and role publications. It covers the role decisions of the named
+job and its shared working choice. Other discussions and other questions have
+their own publications. Use the single-ID command for an individual decision.
 
 <!-- Source links for the Linux archive -->
 [source-mvp018]: <benchmarks/results/mvp018/README.md>

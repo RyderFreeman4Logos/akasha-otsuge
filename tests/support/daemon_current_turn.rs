@@ -910,3 +910,429 @@ fn consult_job_original_keeps_the_four_registered_native_anchors() {
         assert_eq!(original["data"]["sources"][0]["end"], TEXT.len());
     }
 }
+
+#[test]
+fn resolved_grill_question_correction_keeps_sibling_roles_in_scope() {
+    let (daemon, plan) = super::grill_tests::fixture_with_source(
+        "max_rounds=1\n[review]\nmode='automatic'",
+        super::review_tests::tool_original,
+    );
+    std::fs::write(daemon.root.join("scenario"), "grill_resolved").unwrap();
+    let file = daemon.root.join("plan.json");
+    std::fs::write(&file, serde_json::to_vec(&plan).unwrap()).unwrap();
+    daemon.cli(&[
+        "grill",
+        "run",
+        file.to_str().unwrap(),
+        "--idempotency-key",
+        "discussion",
+    ]);
+    let answers = daemon.cli(&["grill", "answers", "discussion"]);
+    let job = daemon.cli(&["job", "show", "discussion"])["data"].clone();
+    assert_eq!(job["result"]["stop_reason"], "resolved", "{job}");
+    let refs = job["result"]["candidates"].as_array().unwrap();
+    assert_eq!(refs.len(), 4);
+    let target = |n: usize| refs[n]["memory_id"].as_str().unwrap();
+    let rev = |n: usize| refs[n]["revision"].as_u64().unwrap();
+    for n in 0..4 {
+        let record = daemon.cli(&["memory", "show", target(n)])["data"]["data"].clone();
+        assert_eq!(record["state"], "active", "{record}");
+        assert_eq!(
+            record["revision"]["memory"]["revision"]["commit_seq"],
+            rev(n)
+        );
+    }
+    allow_grill_correction_turn(&daemon);
+    let event = current_event(
+        &daemon,
+        "pi",
+        [
+            "Use hybrid search for offline reports.",
+            "Correct the shared answer to q1.",
+        ],
+    );
+    let captured = native(&daemon, "pi", event);
+    let turn = captured["data"]["invocation_id"].as_str().unwrap();
+    let receipt = daemon.cli(&[
+        "decision",
+        "correct",
+        turn,
+        target(0),
+        "--revision",
+        &rev(0).to_string(),
+        "--claim",
+        "Use hybrid search for offline reports.",
+        "--idempotency-key",
+        "one-role",
+    ])["data"]
+        .clone();
+    assert_eq!(receipt["sync_state"], "succeeded", "{receipt}");
+    let recall = daemon.cli(&[
+        "decision",
+        "recall",
+        "offline reports",
+        "--project",
+        "alpha",
+        "--idempotency-key",
+        "after-single",
+    ]);
+    let result = &recall["data"]["result"];
+    let selected: Vec<_> = ["items", "rules"]
+        .iter()
+        .flat_map(|k| result[*k].as_array().unwrap())
+        .collect();
+    for (n, claim) in [
+        (0, "Use hybrid search for offline reports."),
+        (2, "Use keyword search for offline reports."),
+    ] {
+        assert!(
+            selected
+                .iter()
+                .any(|row| row["memory_id"] == target(n) && row["claim"] == claim),
+            "{result}"
+        );
+    }
+    eprintln!(
+        "resolved automatic q1 retained both roles after single correction; both exact current claims returned by checked recall; unrelated q2 has identical text"
+    );
+    let original = &answers["data"]["correction_groups"][0];
+    assert_eq!(original["targets"].as_array().unwrap().len(), 2);
+    for role in ["expert", "reviewer"] {
+        let error = command_error(
+            &daemon,
+            &[
+                "grill",
+                "choose",
+                "discussion",
+                "q1",
+                role,
+                "--reason",
+                "test",
+                "--idempotency-key",
+                role,
+            ],
+        );
+        assert!(matches!(
+            error.as_str(),
+            "GRILL_CANDIDATE_ALREADY_REVIEWED" | "GRILL_DECISION_ALREADY_ADOPTED"
+        ));
+    }
+
+    let current = daemon.cli(&["grill", "answers", "discussion"]);
+    let group = &current["data"]["correction_groups"][0];
+    assert_eq!(group["question_id"], "q1");
+    assert_eq!(group["targets"][0]["revision"], receipt["revision"]);
+    assert_eq!(group["targets"][1]["revision"], rev(2));
+    let anchor = receipt["revision"].to_string();
+    let group_claim = "Use hybrid search for every offline report.";
+    let correct_group = |g: &Value, key: &str| {
+        let mut cmd = daemon.command();
+        cmd.args([
+            "decision",
+            "correct",
+            turn,
+            target(0),
+            "--revision",
+            &anchor,
+            "--claim",
+            group_claim,
+            "--grill-group",
+            &g.to_string(),
+            "--idempotency-key",
+            key,
+        ]);
+        let out = cmd.output().unwrap();
+        serde_json::from_slice::<Value>(if out.status.success() {
+            &out.stdout
+        } else {
+            &out.stderr
+        })
+        .unwrap()
+    };
+    assert_eq!(
+        correct_group(original, "stale")["error"]["code"],
+        "REVISION_CONFLICT"
+    );
+    let mut other = group.clone();
+    other["targets"][1] = current["data"]["correction_groups"][1]["targets"][1].clone();
+    assert_eq!(
+        correct_group(&other, "other-question")["error"]["code"],
+        "REVISION_CONFLICT"
+    );
+    let applied = correct_group(group, "group-q1");
+    let saved = &applied["data"];
+    assert_eq!(saved["sync_state"], "succeeded", "{applied}");
+    assert_eq!(saved["targets"].as_array().unwrap().len(), 2);
+    for n in 0..4 {
+        let m = daemon.cli(&["memory", "show", target(n)])["data"]["data"]["revision"]["memory"]
+            .clone();
+        assert_eq!(
+            m["revision"]["commit_seq"],
+            if n % 2 == 0 {
+                saved["revision"].clone()
+            } else {
+                json!(rev(n))
+            }
+        );
+        assert_eq!(
+            m["record"]["draft"]["claim"],
+            if n % 2 == 0 {
+                group_claim
+            } else {
+                "Use keyword search for offline reports."
+            }
+        );
+    }
+    let recalled = daemon.cli(&[
+        "decision",
+        "recall",
+        "offline reports",
+        "--project",
+        "alpha",
+        "--idempotency-key",
+        "after-group",
+    ]);
+    let selected: Vec<_> = ["items", "rules"]
+        .iter()
+        .flat_map(|k| recalled["data"]["result"][*k].as_array().unwrap())
+        .collect();
+    for n in [0, 2] {
+        assert!(selected.iter().any(|r| r["memory_id"] == target(n)
+            && r["claim"] == group_claim
+            && r["revision"] == saved["revision"]));
+        let old = daemon.cli(&["memory", "show", target(n), "--at", &rev(n).to_string()]);
+        assert_eq!(
+            old["data"]["data"]["revision"]["memory"]["record"]["draft"]["claim"],
+            "Use keyword search for offline reports."
+        );
+    }
+    assert_eq!(correct_group(group, "group-q1")["data"], *saved);
+    let mut forged = group.clone();
+    forged["targets"][1]["claim"] = json!("different");
+    assert_eq!(
+        correct_group(&forged, "group-q1")["error"]["code"],
+        "IDEMPOTENCY_CONFLICT"
+    );
+    // Even a byte-for-byte copy of a group patch cannot manufacture a group receipt.
+    let fresh =
+        daemon.cli(&["grill", "answers", "discussion"])["data"]["correction_groups"][0].clone();
+    let mut copied = daemon.cli(&["patch", "show", "group-q1"])["data"]["patch"].clone();
+    for edit in copied["changes"].as_array_mut().unwrap() {
+        edit["expected_revision"] = saved["revision"].clone();
+    }
+    let raw = daemon.root.join("copied.json");
+    std::fs::write(&raw, serde_json::to_vec(&copied).unwrap()).unwrap();
+    daemon.cli(&[
+        "memory",
+        "patch",
+        raw.to_str().unwrap(),
+        "--idempotency-key",
+        "raw-copy",
+    ]);
+    assert_eq!(
+        command_error(
+            &daemon,
+            &[
+                "decision",
+                "correct",
+                turn,
+                "--grill-group",
+                &fresh.to_string(),
+                "--claim",
+                group_claim,
+                "--idempotency-key",
+                "raw-copy"
+            ]
+        ),
+        "IDEMPOTENCY_CONFLICT"
+    );
+
+    daemon.cli(&["access", "revoke"]);
+    assert_eq!(
+        correct_group(group, "group-q1")["error"]["code"],
+        "READ_DENIED"
+    );
+}
+
+fn allow_grill_correction_turn(daemon: &Daemon) {
+    let path = daemon.root.join("config.toml");
+    let original = std::fs::read_to_string(&path).unwrap();
+    let updated = original.replace(
+        &format!("read_roots=[{:?}]", daemon.root.join("native-home")),
+        &format!("read_roots=[{:?}]", daemon.root),
+    );
+    assert_ne!(original, updated);
+    std::fs::write(path, updated).unwrap();
+    daemon.cli(&["config", "reload"]);
+}
+
+#[test]
+fn resolved_resume_includes_its_existing_working_choice_in_the_bound_correction() {
+    let (mut daemon, plan) = super::grill_tests::fixture_with_source(
+        "max_rounds=1\n[review]\nmode='automatic'",
+        super::review_tests::tool_original,
+    );
+    let path = daemon.root.join("plan.json");
+    std::fs::write(&path, serde_json::to_vec(&plan).unwrap()).unwrap();
+    daemon.cli(&[
+        "grill",
+        "run",
+        path.to_str().unwrap(),
+        "--idempotency-key",
+        "parent",
+    ]);
+    let parent = daemon.cli(&["grill", "answers", "parent"]);
+    assert!(
+        parent["data"]["correction_groups"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    let chosen = daemon.cli(&[
+        "grill",
+        "choose",
+        "parent",
+        "q1",
+        "expert",
+        "--reason",
+        "test a reversible working decision",
+        "--idempotency-key",
+        "chosen",
+    ]);
+    assert_eq!(chosen["data"]["authority"], "delegated_approved");
+    std::fs::write(daemon.root.join("scenario"), "grill_resolved").unwrap();
+    daemon.cli(&["grill", "resume", "parent", "--idempotency-key", "resolved"]);
+    let answers = daemon.cli(&["grill", "answers", "resolved"]);
+    let group = &answers["data"]["correction_groups"][0];
+    let targets = group["targets"].as_array().unwrap();
+    assert_eq!(targets.len(), 3, "{group}");
+    assert_eq!(targets[2]["role"], "working_choice");
+    assert_eq!(targets[2]["memory_id"], chosen["data"]["memory_id"]);
+    assert_eq!(targets[2]["revision"], chosen["data"]["revision"]);
+    daemon.cli(&["daemon", "stop"]);
+    daemon.wait();
+    daemon.start();
+    assert_eq!(
+        daemon.cli(&["grill", "answers", "resolved"])["data"]["correction_groups"][0],
+        *group
+    );
+    allow_grill_correction_turn(&daemon);
+    let claim = "Use hybrid search for offline reports.";
+    let action = json!({"action":"correct","memory_id":targets[0]["memory_id"],"revision":targets[0]["revision"],"claim":claim,"grill_group":group});
+    let event = native_decision_with_text(
+        &daemon,
+        "pi",
+        &action,
+        [
+            claim,
+            "Apply this to the shared recommendations and the working choice.",
+        ],
+    );
+    let mut forged = event.clone();
+    forged["action"]["grill_group"]["targets"]
+        .as_array_mut()
+        .unwrap()
+        .pop();
+    assert_eq!(
+        native(&daemon, "pi", forged)["error"]["code"],
+        "BINDING_CONFLICT"
+    );
+    let applied = native(&daemon, "pi", event);
+    let receipt = &applied["data"];
+    let turn = receipt["invocation_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{applied}"));
+    let key = receipt["patch_id"].as_str().unwrap();
+    let compact = group.to_string();
+    let args = [
+        "decision",
+        "correct",
+        turn,
+        "--grill-group",
+        &compact,
+        "--claim",
+        claim,
+        "--idempotency-key",
+        key,
+    ];
+    let final_receipt = daemon.cli(&args);
+    assert_eq!(final_receipt["data"]["sync_state"], "succeeded");
+    assert_eq!(
+        final_receipt["data"]["targets"].as_array().unwrap().len(),
+        3
+    );
+    let recall = daemon.cli(&[
+        "decision",
+        "recall",
+        "offline reports",
+        "--project",
+        "alpha",
+        "--idempotency-key",
+        "three-updated",
+    ]);
+    let rows: Vec<_> = ["items", "rules"]
+        .iter()
+        .flat_map(|k| recall["data"]["result"][*k].as_array().unwrap())
+        .collect();
+    for t in targets {
+        assert!(
+            rows.iter().any(|r| r["memory_id"] == t["memory_id"]
+                && r["claim"] == claim
+                && r["revision"] == receipt["revision"]),
+            "{recall}"
+        );
+    }
+    let fresh =
+        daemon.cli(&["grill", "answers", "resolved"])["data"]["correction_groups"][0].clone();
+    let config = daemon.root.join("config.toml");
+    let updated = std::fs::read_to_string(&config)
+        .unwrap()
+        .replace("mode='automatic'", "mode='manual'");
+    std::fs::write(config, updated).unwrap();
+    daemon.cli(&["config", "reload"]);
+    let current = native(
+        &daemon,
+        "hermes",
+        current_event(
+            &daemon,
+            "hermes",
+            ["Propose another correction.", "Keep it in review."],
+        ),
+    );
+    let manual = daemon.cli(&[
+        "decision",
+        "correct",
+        current["data"]["invocation_id"].as_str().unwrap(),
+        "--grill-group",
+        &fresh.to_string(),
+        "--claim",
+        "Review the offline reports before changing search.",
+        "--idempotency-key",
+        "manual-group",
+    ]);
+    assert!(
+        manual["data"]["targets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|t| t["authority"] == "candidate" && t["lifecycle"] == "candidate")
+    );
+    let after = daemon.cli(&["grill", "answers", "resolved"]);
+    assert!(
+        after["data"]["correction_groups"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|g| g["question_id"] != "q1")
+    );
+    for t in targets {
+        let shown = daemon.cli(&["memory", "show", t["memory_id"].as_str().unwrap()]);
+        assert_eq!(
+            shown["data"]["data"]["revision"]["memory"]["revision"]["commit_seq"],
+            receipt["revision"]
+        );
+    }
+    eprintln!(
+        "resolved resume attested two role decisions and the parent's working choice; exact native caller accepted three updated checked-recall rows; manual policy retained all three previous adoptions"
+    );
+}

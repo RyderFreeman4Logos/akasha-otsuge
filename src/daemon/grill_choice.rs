@@ -1,8 +1,20 @@
 use super::*;
 use crate::domain::{
-    Authority, Generator, Ingress, Lifecycle, MemoryKind, MemoryWrite, Origin, Policy,
+    Actor, Authority, Generator, Ingress, Lifecycle, MemoryKind, MemoryWrite, Origin, Policy,
 };
-use crate::grill::{Choice, Role};
+use crate::grill::{Choice, CorrectionGroup, CorrectionTarget, Discussion, Plan, Question, Role};
+
+fn choice_id(plan: &Plan, question: &Question) -> Result<String> {
+    Ok(format!(
+        "grill-choice/{}",
+        hash(&serde_json::to_vec(&(
+            &plan.scope,
+            &plan.sources,
+            &plan.question,
+            question
+        ))?)
+    ))
+}
 
 impl Service {
     pub(in crate::daemon) async fn grill_answers(&self, id: &str) -> Result<Value> {
@@ -16,6 +28,13 @@ impl Service {
             let discussion = self.grill_checkpoint(&job, revision)?;
             result["questions"] = json!(discussion.questions);
             result["sources"] = json!(plan.sources);
+            let mut groups = Vec::new();
+            for question in &discussion.questions {
+                if let Some(group) = self.grill_correction_group(id, &job, &discussion, question)? {
+                    groups.push(group);
+                }
+            }
+            result["correction_groups"] = json!(groups);
             for role in [Role::Expert, Role::Reviewer] {
                 if let Some(step) = discussion.latest(role) {
                     let key = if role == Role::Expert {
@@ -28,6 +47,138 @@ impl Service {
             }
         }
         Ok(result)
+    }
+
+    /// The publisher numbers the checkpoint's expert answers first, then its reviewer
+    /// answers. The original receipt and immutable revision bind each slot to this job.
+    fn grill_correction_group(
+        &self,
+        id: &str,
+        job: &Job,
+        discussion: &Discussion,
+        question: &Question,
+    ) -> Result<Option<CorrectionGroup>> {
+        if !discussion.resolved(&question.id) {
+            return Ok(None);
+        }
+        let plan = job.grill_plan.as_ref().ok_or(Error("JOB_CORRUPT"))?;
+        let candidates = job
+            .result
+            .as_ref()
+            .and_then(|r| r["candidates"].as_array())
+            .ok_or(Error("JOB_CORRUPT"))?;
+        let domain = Domain::new(&self.storage);
+        let mut targets = Vec::new();
+        for (slot, (role, _)) in discussion
+            .published_answers()
+            .enumerate()
+            .filter(|(_, (_, answer))| answer.question == question.id)
+        {
+            let memory_id = format!("grill/{}/{slot}", hash(id.as_bytes()));
+            let entry = candidates.get(slot).ok_or(Error("JOB_CORRUPT"))?;
+            let seq = entry["revision"].as_u64().ok_or(Error("JOB_CORRUPT"))?;
+            if entry["memory_id"].as_str() != Some(&memory_id)
+                || self.storage.receipt(&memory_id)?.map(|r| r.commit_seq) != Some(seq)
+                || !self.storage.locally_written(seq)?
+            {
+                return Err(Error("JOB_CORRUPT"));
+            }
+            let original = domain
+                .revision(&memory_id, seq)?
+                .ok_or(Error("JOB_CORRUPT"))?;
+            if original.record.provenance.origin != Origin::AutoGrill
+                || original.record.provenance.actor != Actor::Agent("auto-grill".into())
+                || original.record.provenance.binding != id
+                || original.record.draft.scope != plan.scope
+            {
+                return Err(Error("JOB_CORRUPT"));
+            }
+            if original.record.draft.kind != MemoryKind::Decision
+                || original.record.authority != Authority::DelegatedApproved
+                || original.record.lifecycle != Lifecycle::Active
+            {
+                return Ok(None);
+            }
+            let label = if role == Role::Expert {
+                "expert"
+            } else {
+                "reviewer"
+            };
+            let Some(target) = current_target(&domain, &plan.scope, label, &memory_id)? else {
+                return Ok(None);
+            };
+            targets.push(target);
+        }
+        if targets.len() != 2 {
+            return Err(Error("JOB_CORRUPT"));
+        }
+        let choice = choice_id(plan, question)?;
+        if let Some(active) = domain.active(&choice)? {
+            // A stable ID alone cannot establish that this record was a chosen decision.
+            let first = self.storage.revision_seqs(
+                &active.revision.key,
+                1,
+                active.revision.commit_seq,
+                None,
+                1,
+            )?;
+            let first = *first.first().ok_or(Error("DOMAIN_CORRUPT"))?;
+            let original = domain
+                .revision(&choice, first)?
+                .ok_or(Error("DOMAIN_CORRUPT"))?;
+            if !self.storage.locally_written(first)?
+                || original.record.provenance.origin != Origin::AutoGrill
+                || original.record.provenance.actor != Actor::Agent("grill-choose".into())
+                || original.record.draft.scope != plan.scope
+            {
+                return Ok(None);
+            }
+            let Some(target) = current_target(&domain, &plan.scope, "working_choice", &choice)?
+            else {
+                return Ok(None);
+            };
+            targets.push(target);
+        }
+        Ok(Some(CorrectionGroup {
+            job_id: id.to_owned(),
+            question_id: question.id.clone(),
+            targets,
+        }))
+    }
+
+    pub(in crate::daemon) fn check_grill_correction(
+        &self,
+        group: &CorrectionGroup,
+        replay: bool,
+    ) -> Result<()> {
+        if !(2..=3).contains(&group.targets.len())
+            || !ipc::identifier(&group.job_id)
+            || !ipc::identifier(&group.question_id)
+        {
+            return Err(Error("INVALID_REQUEST"));
+        }
+        let (revision, job) = self.job(&group.job_id)?;
+        self.require_local_job(&group.job_id)?;
+        self.authorize_job(&job)?;
+        if job.state != "succeeded" || job.grill_plan.is_none() {
+            return Err(Error("GRILL_NOT_COMPLETE"));
+        }
+        // A committed group may have moved on. The patch audit checks the original
+        // group and anchor through a binding a generic memory patch cannot produce.
+        if !replay {
+            let discussion = self.grill_checkpoint(&job, revision)?;
+            let question = discussion
+                .questions
+                .iter()
+                .find(|q| q.id == group.question_id)
+                .ok_or(Error("GRILL_ANSWER_NOT_FOUND"))?;
+            let current =
+                self.grill_correction_group(&group.job_id, &job, &discussion, question)?;
+            if current.as_ref() != Some(group) {
+                return Err(Error("REVISION_CONFLICT"));
+            }
+        }
+        Ok(())
     }
 
     pub(in crate::daemon) async fn choose_grill(
@@ -65,15 +216,7 @@ impl Service {
             .ok_or(Error("GRILL_ANSWER_NOT_FOUND"))?;
         let domain = Domain::new(&self.storage);
         // A resumed discussion inherits its original scope, question graph and inputs.
-        let memory_id = format!(
-            "grill-choice/{}",
-            hash(&serde_json::to_vec(&(
-                &plan.scope,
-                &plan.sources,
-                &plan.question,
-                question
-            ))?)
-        );
+        let memory_id = choice_id(plan, question)?;
         let binding = format!("grill-choice/{}", hash(&serde_json::to_vec(&choice)?));
         if let Some(receipt) = self.storage.receipt(&id)? {
             let saved = domain
@@ -91,12 +234,9 @@ impl Service {
             .as_ref()
             .and_then(|r| r["candidates"].as_array())
             .ok_or(Error("JOB_CORRUPT"))?;
-        let answers = [Role::Expert, Role::Reviewer]
-            .into_iter()
-            .filter_map(|role| discussion.latest(role).map(|step| (role, step)))
-            .flat_map(|(role, step)| step.report.answers.iter().map(move |answer| (role, answer)));
         let mut selected = None;
-        for (index, (role, answer)) in answers
+        for (index, (role, answer)) in discussion
+            .published_answers()
             .enumerate()
             .filter(|(_, (_, a))| a.question == choice.question_id)
         {
@@ -174,4 +314,27 @@ impl Service {
             json!({"memory_id":memory_id,"revision":receipt.commit_seq,"authority":saved.record.authority}),
         )
     }
+}
+
+fn current_target(
+    domain: &Domain<'_>,
+    scope: &crate::domain::Scope,
+    role: &str,
+    id: &str,
+) -> Result<Option<CorrectionTarget>> {
+    let Some(active) = domain.active(id)? else {
+        return Ok(None);
+    };
+    if active.record.draft.scope != *scope
+        || active.record.draft.kind != MemoryKind::Decision
+        || domain.memory(id)?.as_ref().map(|m| &m.revision) != Some(&active.revision)
+    {
+        return Ok(None);
+    }
+    Ok(Some(CorrectionTarget {
+        role: role.to_owned(),
+        memory_id: id.to_owned(),
+        revision: active.revision.commit_seq,
+        claim: active.record.draft.claim,
+    }))
 }

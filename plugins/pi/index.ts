@@ -36,6 +36,12 @@ export default function (pi: ExtensionAPI) {
     memory_id: Type.Optional(Type.String()),
     revision: Type.Optional(Type.Integer({minimum:1})),
     claim: Type.Optional(Type.String()),
+    grill_group: Type.Optional(Type.Object({
+      job_id: Type.String(), question_id: Type.String(),
+      targets: Type.Array(Type.Object({
+        role: Type.String(), memory_id: Type.String(), revision: Type.Integer({minimum:1}), claim: Type.String(),
+      }, {additionalProperties:false}), {minItems:2,maxItems:3}),
+    }, {additionalProperties:false})),
     qualifiers: Type.Optional(Type.Object({
       conditions: Type.Optional(Type.Array(Type.String())),
       assumptions: Type.Optional(Type.Array(Type.String())),

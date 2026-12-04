@@ -53,8 +53,11 @@ async function ensureRegistration($, state, seen = new Set()) {
 
 export function register(on) {
   on('session.start', async ($, e, next) => {
-    await $.tool.register({name:'decision', description:'Recall an existing project decision using action recall with project and query. Use grillme for a new unattended decision, with optional project and query (the design question). Apply a user correction with correct, memory_id, revision and claim. In qualifiers, supply only the conditions or assumptions lists to replace.',
+    await $.tool.register({name:'decision', description:'Recall an existing project decision using action recall with project and query. Use grillme for a new unattended decision, with optional project and query (the design question). Apply a user correction with correct, memory_id, revision and claim. In qualifiers, supply only the conditions or assumptions lists to replace. Pass a complete grill_group from grill answers to correct its listed decisions together.',
       inputSchema:{type:'object',required:['action'],properties:{action:{enum:['recall','grillme','correct']},project:{type:'string'},query:{type:'string'},memory_id:{type:'string'},revision:{type:'integer',minimum:1},claim:{type:'string'},
+        grill_group:{type:'object',required:['job_id','question_id','targets'],properties:{job_id:{type:'string'},question_id:{type:'string'},
+          targets:{type:'array',minItems:2,maxItems:3,items:{type:'object',required:['role','memory_id','revision','claim'],
+            properties:{role:{type:'string'},memory_id:{type:'string'},revision:{type:'integer',minimum:1},claim:{type:'string'}},additionalProperties:false}}},additionalProperties:false},
         qualifiers:{type:'object',properties:{conditions:{type:'array',items:{type:'string'}},assumptions:{type:'array',items:{type:'string'}}},additionalProperties:false}},additionalProperties:false},isDeferred:false});
     await $.tool.register({name:'current_turn', description:'Read the original user text and verified source spans for this native turn.', inputSchema:{type:'object',properties:{},additionalProperties:false},isDeferred:false});
     await $.tool.register({name:'consult',
@@ -108,7 +111,7 @@ export function register(on) {
     if (cwd !== caller.cwd) return {deny: 'BINDING_UNAVAILABLE'};
     await ensureRegistration($, caller);
     if (root !== generation) return {deny: 'BINDING_UNAVAILABLE'};
-    const action=op === 'decision' ? Object.fromEntries(['action','project','query','memory_id','revision','claim','qualifiers'].filter(key=>Object.hasOwn(e,key)).map(key=>[key,e[key]])) : undefined;
+    const action=op === 'decision' ? Object.fromEntries(['action','project','query','memory_id','revision','claim','qualifiers','grill_group'].filter(key=>Object.hasOwn(e,key)).map(key=>[key,e[key]])) : undefined;
     const result = await send($, {op, ...(action ? {action} : {}), ...(op === 'consult' ? {args:{hint:e.hint ?? null}} : {}), call:{
       registration:caller.registration, session_id:caller.session, agent_id:caller.agent || null,
       turn_id:caller.turn, tool_call_id:e.tool_use_id, cursor:caller.cursor, tip:caller.tip}});

@@ -14,7 +14,7 @@ fn fixture(extra: &str) -> (Daemon, Value) {
     })
 }
 
-fn fixture_with_source(
+pub(super) fn fixture_with_source(
     extra: &str,
     seed: impl FnOnce(&Daemon) -> akasha_otsuge::domain::SourceSpan,
 ) -> (Daemon, Value) {
