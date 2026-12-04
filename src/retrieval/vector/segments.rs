@@ -8,6 +8,10 @@ use lance::{
 
 const MAX_SEGMENTS: usize = 4;
 const MAX_FILE_BYTES: u64 = 8 << 20;
+// Largest native fanout measured under the 512 MiB profile; the older 259-segment case stalled.
+const MAX_SPARSE_NATIVE_SEGMENTS: usize = 184;
+// The measured snapshot held 1M live rows and 5.81 GiB of flat index files.
+const MAX_SPARSE_NATIVE_INDEX_BYTES: u64 = 6 << 30;
 
 pub(in crate::retrieval) async fn search(
     dataset: &Dataset,
@@ -32,6 +36,53 @@ pub(in crate::retrieval) async fn search(
     let segments = index.segments();
     if segments.len() < 2 || segments.iter().any(|s| s.fragment_bitmap.is_none()) {
         return Ok(None);
+    }
+    // The native wide FLAT reader can gather sparse matches before decoding vector values.
+    // A configured scope list alone says nothing about how many physical rows a scope owns.
+    if (1024..=1536).contains(&query.len())
+        && (MAX_SEGMENTS + 1..=MAX_SPARSE_NATIVE_SEGMENTS).contains(&segments.len())
+        && index
+            .total_size_bytes()
+            .is_some_and(|bytes| bytes <= MAX_SPARSE_NATIVE_INDEX_BYTES)
+        && !dataset.manifest().uses_stable_row_ids()
+        && !indices
+            .iter()
+            .any(|i| i.name() == lance_index::frag_reuse::FRAG_REUSE_INDEX_NAME)
+        && segments.iter().all(|s| {
+            s.index_details == segments[0].index_details
+                && s.files.as_ref().is_some_and(|files| {
+                    files
+                        .iter()
+                        .any(|f| f.path == "auxiliary.idx" && f.size_bytes > 0)
+                })
+        })
+        && let Ok(scope_id) = dataset.schema().field_id("scope")
+        && let Some(scope_index) = indices.iter().find(|i| {
+            i.field_ids() == [scope_id as u32] && i.index_type().eq_ignore_ascii_case("BTree")
+        })
+        && let Some(rows) = dataset
+            .iter_fragments()
+            .try_fold(0u64, |total, f| total.checked_add(f.num_rows()? as u64))
+        && rows > 0
+        && rows == index.rows_indexed()
+        && rows == scope_index.rows_indexed()
+    {
+        authorize()?;
+        if dataset
+            .unindexed_fragments(index.name())
+            .await
+            .is_ok_and(|tail| tail.is_empty())
+            && dataset
+                .unindexed_fragments(scope_index.name())
+                .await
+                .is_ok_and(|tail| tail.is_empty())
+            && dataset
+                .count_rows(Some(filter.to_owned()))
+                .await
+                .is_ok_and(|matches| (matches as u64) <= rows / 4)
+        {
+            return Ok(None);
+        }
     }
     // An oversized or unmeasured segment runs alone. The byte limit describes stored index
     // files; vector decoding, the query engine and its result buffers have separate costs.
