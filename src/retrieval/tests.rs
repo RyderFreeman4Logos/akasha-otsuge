@@ -2426,7 +2426,11 @@ async fn readable_legacy_lexical_segments_recover_without_publishing_partial_rep
 }
 
 #[cfg(target_os = "linux")]
-async fn watch_body_readers(index: &Index, root: &std::path::Path) -> impl FnOnce() -> usize {
+async fn watch_body_readers(
+    index: &Index,
+    root: &std::path::Path,
+    suffix: &[u8],
+) -> impl FnOnce() -> usize {
     use lance::index::DatasetIndexExt;
     use rustix::fs::inotify::{self, CreateFlags, ReadFlags, WatchFlags};
     use std::collections::HashSet;
@@ -2441,23 +2445,14 @@ async fn watch_body_readers(index: &Index, root: &std::path::Path) -> impl FnOnc
             .join(format!("{}.lance", index.table.name()))
             .join("_indices")
             .join(segment.uuid.to_string());
-        let posting = std::fs::read_dir(directory)
+        let file = std::fs::read_dir(directory)
             .unwrap()
             .map(|f| f.unwrap().path())
-            .find(|f| {
-                f.file_name()
-                    .unwrap()
-                    .as_encoded_bytes()
-                    .ends_with(b"_invert.lance")
-            })
+            .find(|f| f.file_name().unwrap().as_encoded_bytes().ends_with(suffix))
             .unwrap();
         watched.insert(
-            inotify::add_watch(
-                &watches,
-                posting,
-                WatchFlags::OPEN | WatchFlags::CLOSE_NOWRITE,
-            )
-            .unwrap(),
+            inotify::add_watch(&watches, file, WatchFlags::OPEN | WatchFlags::CLOSE_NOWRITE)
+                .unwrap(),
         );
     }
     move || {
@@ -2506,15 +2501,23 @@ async fn cold_scoped_keyword_matches_native_global_bm25_across_segments() {
     let query = "maple spruce";
     for group in 0..6u64 {
         let range = group * 512..(group + 1) * 512;
-        let texts = range.clone().map(|row| match row % 512 {
-            0..=5 => format!(
-                "{} {}",
-                "maple ".repeat(1 + group as usize),
-                "spruce ".repeat(6 - group as usize)
-            ),
-            6..=9 => "spruce".into(),
-            _ if group.is_multiple_of(2) => "maple meadow".into(),
-            _ => "ordinary meadow".into(),
+        let texts = range.clone().map(|row| {
+            let mut text = match row % 512 {
+                0..=5 => format!(
+                    "{} {}",
+                    "maple ".repeat(1 + group as usize),
+                    "spruce ".repeat(6 - group as usize)
+                ),
+                6..=9 => "spruce".into(),
+                _ if group.is_multiple_of(2) => "maple meadow".into(),
+                _ => "ordinary meadow".into(),
+            };
+            // Small dictionaries fit into Lance's cached file footer.
+            for n in 0..8 {
+                text.push(' ');
+                text.push_str(&hash(&(row * 8 + n).to_le_bytes())[..24]);
+            }
+            text
         });
         append_lexical_texts(
             &index,
@@ -2543,7 +2546,9 @@ async fn cold_scoped_keyword_matches_native_global_bm25_across_segments() {
     let key = hash(&serde_json::to_vec(&own).unwrap());
     // Force the bounded path even if a future eligibility change would send this fixture to the scanner.
     #[cfg(target_os = "linux")]
-    let verify_readers = watch_body_readers(&index, &fixture.0).await;
+    let verify_readers = watch_body_readers(&index, &fixture.0, b"_invert.lance").await;
+    #[cfg(target_os = "linux")]
+    let dictionaries = watch_body_readers(&index, &fixture.0, b"_tokens.lance").await;
     let got = keyword::segmented(&index.table, query, &key, 20)
         .await
         .unwrap()
@@ -2554,11 +2559,13 @@ async fn cold_scoped_keyword_matches_native_global_bm25_across_segments() {
         11,
         "six statistics readers and five in-scope scoring readers"
     );
+    #[cfg(target_os = "linux")]
+    assert_eq!(dictionaries(), 6, "read each term dictionary once");
     assert_eq!(index.keyword(query, &own, 20).await.unwrap(), got);
     drop(index);
     let index = Index::open(&config, &store).await.unwrap();
     #[cfg(target_os = "linux")]
-    let verify_readers = watch_body_readers(&index, &fixture.0).await;
+    let verify_readers = watch_body_readers(&index, &fixture.0, b"_invert.lance").await;
     let foreign_hits = index.keyword(query, &foreign, 20).await.unwrap();
     #[cfg(target_os = "linux")]
     assert_eq!(
@@ -2592,7 +2599,7 @@ async fn cold_scoped_keyword_matches_native_global_bm25_across_segments() {
     drop(index);
     let index = Index::open(&config, &store).await.unwrap();
     #[cfg(target_os = "linux")]
-    let verify_readers = watch_body_readers(&index, &fixture.0).await;
+    let verify_readers = watch_body_readers(&index, &fixture.0, b"_invert.lance").await;
     assert_eq!(
         keyword::segmented(&index.table, "unindexedtoken", &key, 5)
             .await
@@ -2603,10 +2610,14 @@ async fn cold_scoped_keyword_matches_native_global_bm25_across_segments() {
     #[cfg(target_os = "linux")]
     verify_readers();
     let range = 3073..3230;
-    let texts = range.clone().map(|n| match n % 5 {
-        0 => "maple spruce spruce spruce".into(),
-        1 => "spruce spruce spruce spruce spruce spruce spruce".into(),
-        _ => "alder".into(),
+    let texts = range.clone().map(|n| {
+        let text = match n % 5 {
+            0 => "maple spruce spruce spruce",
+            1 => "spruce spruce spruce spruce spruce spruce spruce",
+            _ => "alder",
+        };
+        // Vary document length within each group so the top 20 spans distinct native scores.
+        format!("{text}{}", " alder".repeat((n / 5 % 4) as usize))
     });
     append_lexical_texts(&index, range, &own, texts).await;
     append_lexical_texts(
