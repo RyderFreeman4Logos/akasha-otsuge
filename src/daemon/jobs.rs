@@ -46,7 +46,7 @@ enum JobInput {
 }
 
 const MAX_ACTIVE: usize = 256;
-const MAX_RUNNING: usize = 16;
+pub(super) const MAX_RUNNING: usize = 16;
 const MAX_ATTEMPTS: u32 = 3;
 
 #[cfg(test)]
@@ -100,6 +100,7 @@ mod tests {
             reopen_ready: std::sync::atomic::AtomicBool::new(false),
             instance: "new-daemon".into(),
             providers: crate::provider::Client::new().unwrap(),
+            native_read_slots: Arc::new(Semaphore::new(MAX_RUNNING)),
             runner_slots: Arc::new(Semaphore::new(16)),
             notification_slots: Arc::new(Semaphore::new(1)),
             search_index: Mutex::default(),

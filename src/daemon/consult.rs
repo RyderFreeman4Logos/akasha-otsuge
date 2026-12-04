@@ -240,7 +240,7 @@ impl Service {
         }
     }
 
-    async fn consult_result(&self, id: &str, workflow: &Deadline) -> Result<Value> {
+    async fn consult_result(self: &Arc<Self>, id: &str, workflow: &Deadline) -> Result<Value> {
         if self
             .job(id)?
             .1

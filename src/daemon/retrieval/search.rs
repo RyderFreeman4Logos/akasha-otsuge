@@ -2,22 +2,51 @@ use super::*;
 use crate::domain::{Coverage, MemoryState, RecallDraft, RecallStatus, RetrievalMode, Truncation};
 
 impl Service {
-    async fn search_read<T>(
+    async fn search_read<T: Send + 'static>(
         &self,
         id: &str,
         workflow: &Deadline,
-        read: impl Future<Output = crate::storage::Result<T>>,
+        read: impl Future<Output = crate::storage::Result<T>> + Send + 'static,
     ) -> Result<T> {
+        let native = async {
+            let permit = {
+                let _guard = self.admission.lock().await;
+                let max = self
+                    .config
+                    .pin()
+                    .resolved()
+                    .config()
+                    .runtime
+                    .max_concurrent_jobs;
+                if MAX_RUNNING - self.native_read_slots.available_permits() >= max {
+                    return Err(Error("RESOURCE_BUSY"));
+                }
+                let permit = self
+                    .native_read_slots
+                    .clone()
+                    .try_acquire_owned()
+                    .map_err(|_| Error("RESOURCE_BUSY"))?;
+                self.authorize_index_work(id, workflow)?;
+                permit
+            };
+            // Dropping the waiter detaches the owned read. Lance must finish with its
+            // original generation before its slot and native files can be reclaimed.
+            let task = tokio::spawn(async move {
+                let _permit = permit;
+                read.await
+            });
+            Ok(task.await.map_err(|_| Error("JOB_ERROR"))??)
+        };
         tokio::select! {
             biased;
             code = self.model_cancelled(id) => Err(Error(code)),
             _ = tokio::time::sleep(workflow.remaining()) => Err(Error("WORKFLOW_TIMEOUT")),
-            result = read => Ok(result?),
+            result = native => result,
         }
     }
 
     pub(in crate::daemon::jobs) async fn search(
-        &self,
+        self: &Arc<Self>,
         id: &str,
         workflow: &Deadline,
         index: Arc<Index>,
@@ -42,11 +71,13 @@ impl Service {
         if progress.lexical_watermark == 0 {
             return Err(Error("INDEX_NOT_READY"));
         }
-        let keyword = index.keyword(
-            &query,
-            &scope,
-            config.resolved().config().retrieval.max_candidates,
-        );
+        let limit = config.resolved().config().retrieval.max_candidates;
+        let keyword = {
+            let index = index.clone();
+            let query = query.clone();
+            let scope = scope.clone();
+            async move { index.keyword(&query, &scope, limit).await }
+        };
         let lexical = self.search_read(id, workflow, keyword).await?;
         let mut model_calls = Vec::new();
         let mut gaps = Vec::new();
@@ -127,16 +158,18 @@ impl Service {
                     {
                         return Err(Error("PROVIDER_OUTPUT_INVALID"));
                     }
-                    let search = async {
+                    let index = index.clone();
+                    let service = self.clone();
+                    let native_id = id.to_owned();
+                    let native_clock = workflow.clone();
+                    let native_scope = scope.clone();
+                    let search = async move {
                         index
-                            .vector_index(&self.storage, vector_config.resolved())
+                            .vector_index(&service.storage, vector_config.resolved())
                             .await?
-                            .search(
-                                &query_vector,
-                                &scope,
-                                config.resolved().config().retrieval.max_candidates,
-                                || self.authorize_index_work(id, workflow),
-                            )
+                            .search(&query_vector, &native_scope, limit, || {
+                                service.authorize_index_work(&native_id, &native_clock)
+                            })
                             .await
                     };
                     let semantic = self.search_read(id, workflow, search).await?;
@@ -480,45 +513,124 @@ mod tests {
     use super::*;
     use crate::config::deadline::Layer;
     use crate::daemon::jobs::tests::fixture;
-    use std::{future::pending, time::Duration};
+    use std::time::Duration;
+    use tokio::sync::oneshot;
+
+    async fn claim_read(service: &Arc<Service>, id: &str, plan: RetrievalRequest) {
+        service.submit_retrieval(id.into(), plan).await.unwrap();
+        assert!(service.claim(id, 0).await.unwrap());
+    }
 
     #[tokio::test]
-    async fn a_pending_search_read_observes_the_workflow_deadline_and_job_cancellation() {
-        let (_root, service, binding) = fixture("pending-search-read", "").await;
-        let id = "pending-read";
-        service
-            .submit_retrieval(
-                id.into(),
-                RetrievalRequest::Search {
-                    query: "needle".into(),
-                    scope: binding.scope,
-                },
-            )
-            .await
-            .unwrap();
-        assert!(service.claim(id, 0).await.unwrap());
-
-        let short = Deadline::start(Layer::Workflow, Duration::from_millis(30), None).unwrap();
-        let error = tokio::time::timeout(
-            Duration::from_secs(5),
-            service.search_read::<()>(id, &short, pending()),
-        )
-        .await
-        .expect("lexical read outlived its workflow")
-        .unwrap_err();
-        assert_eq!(error.0, "WORKFLOW_TIMEOUT");
-
-        let long = Deadline::start(Layer::Workflow, Duration::from_secs(10), None).unwrap();
-        let (started, reading) = tokio::sync::oneshot::channel();
-        let read = service.search_read(id, &long, async {
+    async fn cancelled_read_keeps_its_generation_and_slot_until_native_completion() {
+        let (_root, service, binding) =
+            fixture("native-read-owner", "[runtime]\nmax_concurrent_jobs=2\n").await;
+        let first = "first-read";
+        let next = "next-read";
+        let plan = RetrievalRequest::Search {
+            query: "needle".into(),
+            scope: binding.scope,
+        };
+        claim_read(&service, first, plan.clone()).await;
+        let clock = Deadline::start(Layer::Workflow, Duration::from_secs(30), None).unwrap();
+        let index = service.retrieval_index(first, &clock).await.unwrap();
+        let (started, reading) = oneshot::channel();
+        let (release, held) = oneshot::channel();
+        let native = async move {
             started.send(()).unwrap();
-            pending::<crate::storage::Result<()>>().await
-        });
+            held.await.unwrap();
+            drop(index);
+            Ok(())
+        };
         let cancel = async {
             reading.await.unwrap();
-            service.cancel_job(id.into()).await.unwrap();
+            service.cancel_job(first.into()).await.unwrap();
         };
-        let (result, ()) = tokio::join!(read, cancel);
+        let (result, ()) = tokio::join!(service.search_read(first, &clock, native), cancel);
         assert_eq!(result.unwrap_err().0, "CANCELLED");
+
+        claim_read(&service, next, plan).await;
+        let config = std::fs::read_to_string(&service.config_path).unwrap();
+        std::fs::write(
+            &service.config_path,
+            config.replace("max_concurrent_jobs=2", "max_concurrent_jobs=1"),
+        )
+        .unwrap();
+        assert_eq!(service.reload().await.unwrap()["status"], "applied");
+        assert_eq!(
+            service
+                .search_read(next, &clock, async { Ok(()) })
+                .await
+                .unwrap_err()
+                .0,
+            "RESOURCE_BUSY"
+        );
+        let rebuild = "rebuild-while-reading";
+        claim_read(&service, rebuild, RetrievalRequest::Rebuild).await;
+        assert_eq!(
+            service
+                .retrieval_result(rebuild, &clock)
+                .await
+                .unwrap_err()
+                .0,
+            "RESOURCE_BUSY"
+        );
+
+        release
+            .send(())
+            .expect("cancellation dropped the native read");
+        drop(
+            service
+                .native_read_slots
+                .acquire_many(MAX_RUNNING as u32)
+                .await
+                .unwrap(),
+        );
+        assert_eq!(
+            service
+                .search_read(next, &clock, async { Ok(42) })
+                .await
+                .unwrap(),
+            42
+        );
+        service.retrieval_result(rebuild, &clock).await.unwrap();
+        service.close(Ok(())).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn deadline_releases_the_client_but_shutdown_drains_the_owned_read() {
+        let (_root, service, binding) = fixture("native-read-shutdown", "").await;
+        let id = "deadline-read";
+        claim_read(
+            &service,
+            id,
+            RetrievalRequest::Search {
+                query: "needle".into(),
+                scope: binding.scope,
+            },
+        )
+        .await;
+        tokio::time::pause();
+        let duration = Duration::from_secs(30);
+        let clock = Deadline::start(Layer::Workflow, duration, None).unwrap();
+        let (started, reading) = oneshot::channel();
+        let (release, held) = oneshot::channel();
+        let native = async move {
+            started.send(()).unwrap();
+            held.await.unwrap();
+            Ok(())
+        };
+        let expire = async {
+            reading.await.unwrap();
+            tokio::time::advance(duration).await;
+        };
+        let (result, ()) = tokio::join!(service.search_read(id, &clock, native), expire);
+        assert_eq!(result.unwrap_err().0, "WORKFLOW_TIMEOUT");
+        tokio::time::resume();
+        let closing = service.close(Ok(()));
+        tokio::pin!(closing);
+        assert!(futures::poll!(&mut closing).is_pending());
+        release.send(()).expect("deadline dropped the native read");
+        closing.await.unwrap();
     }
 }

@@ -143,7 +143,7 @@ impl Service {
         Ok(())
     }
 
-    async fn retrieval_result(&self, id: &str, workflow: &Deadline) -> Result<Value> {
+    async fn retrieval_result(self: &Arc<Self>, id: &str, workflow: &Deadline) -> Result<Value> {
         let (plan, config, target, vector_generation) = {
             let _guard = self.admission.lock().await;
             let (_, job) = self.job(id)?;
