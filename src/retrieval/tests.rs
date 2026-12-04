@@ -1227,7 +1227,7 @@ async fn segmented_keyword_keeps_postings_separate_across_generations() {
     }
     for (index, hit) in [(&published, 7), (&candidate, 513), (&published, 7)] {
         assert_eq!(
-            keyword::segmented(&index.table, "juniper", &key, 2)
+            keyword::segmented(index, "juniper", &key, 2)
                 .await
                 .unwrap(),
             Some(vec![(format!("member-{hit}"), hit)])
@@ -2549,7 +2549,7 @@ async fn cold_scoped_keyword_matches_native_global_bm25_across_segments() {
     let verify_readers = watch_body_readers(&index, &fixture.0, b"_invert.lance").await;
     #[cfg(target_os = "linux")]
     let dictionaries = watch_body_readers(&index, &fixture.0, b"_tokens.lance").await;
-    let got = keyword::segmented(&index.table, query, &key, 20)
+    let got = keyword::segmented(&index, query, &key, 20)
         .await
         .unwrap()
         .unwrap();
@@ -2601,7 +2601,7 @@ async fn cold_scoped_keyword_matches_native_global_bm25_across_segments() {
     #[cfg(target_os = "linux")]
     let verify_readers = watch_body_readers(&index, &fixture.0, b"_invert.lance").await;
     assert_eq!(
-        keyword::segmented(&index.table, "unindexedtoken", &key, 5)
+        keyword::segmented(&index, "unindexedtoken", &key, 5)
             .await
             .unwrap()
             .expect("bounded mixed search"),
@@ -2632,7 +2632,7 @@ async fn cold_scoped_keyword_matches_native_global_bm25_across_segments() {
         .delete("revision = 3073 OR revision = 3081")
         .await
         .unwrap();
-    let mixed = keyword::segmented(&index.table, query, &key, 65)
+    let mixed = keyword::segmented(&index, query, &key, 65)
         .await
         .unwrap()
         .unwrap();
@@ -2704,7 +2704,7 @@ async fn cold_scoped_keyword_matches_native_global_bm25_across_segments() {
             > 0
     );
     assert_eq!(
-        keyword::segmented(&index.table, "unindexedtoken", &key, 5)
+        keyword::segmented(&index, "unindexedtoken", &key, 5)
             .await
             .unwrap()
             .unwrap(),
@@ -2723,7 +2723,7 @@ async fn cold_scoped_keyword_matches_native_global_bm25_across_segments() {
     // A legacy table without scope index details keeps the normal native query path.
     index.table.drop_index("scope_idx").await.unwrap();
     assert!(
-        keyword::segmented(&index.table, "unindexedtoken", &key, 5)
+        keyword::segmented(&index, "unindexedtoken", &key, 5)
             .await
             .unwrap()
             .is_none()

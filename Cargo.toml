@@ -43,7 +43,7 @@ tokio = { version = "1.54.1", features = ["macros", "rt", "test-util"] }
 # Read scoped wide IVF FLAT vectors after applying the native row mask.
 lance = { git = "https://github.com/RyderFreeman4Logos/akasha-otsuge.git", rev = "7162ba2026cdef45697510722c935fbdec84cadd" }
 # Lance 13.0.0 with verified dictionary pages and bounded exact-term BM25 plans.
-lance-index = { git = "https://github.com/RyderFreeman4Logos/akasha-otsuge.git", rev = "793c5e1632d3fbe1f7935896f3e9a1976dbf6409" }
+lance-index = { git = "https://github.com/RyderFreeman4Logos/akasha-otsuge.git", rev = "a49001da8ceeacc37d23eaf573df359128ece37d" }
 
 [workspace]
 members = ["."]

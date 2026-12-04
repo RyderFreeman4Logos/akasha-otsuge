@@ -107,12 +107,12 @@ async fn open_body(store: Arc<LanceIndexStore>, cache: &LanceCache) -> Result<Ar
 }
 
 pub(super) async fn segmented(
-    table: &Table,
+    index: &Index,
     query: &str,
     scope: &str,
     limit: usize,
 ) -> Result<Option<Vec<(String, u64)>>> {
-    let Some(wrapper) = table.dataset() else {
+    let Some(wrapper) = index.table.dataset() else {
         return Ok(None);
     };
     let dataset = wrapper.get().await.map_err(index_error)?;
@@ -182,6 +182,7 @@ pub(super) async fn segmented(
         .file_metadata_cache()
         .with_key_prefix("akasha-segmented-fts")
         .with_key_prefix(dataset.uri());
+    let witnesses = index.owner.fts_witnesses.with_key_prefix(dataset.uri());
     let params = Arc::new(FtsSearchParams::new().with_limit(Some(limit)));
     let mut tokenizer = {
         let (store, _) = body_store(&dataset, &body[0], &cache).await?;
@@ -197,7 +198,8 @@ pub(super) async fn segmented(
     let mut deleted = None;
     let mut matching = Vec::new();
     // Divide one metadata-cache-sized allowance among the daemon's 16 possible readers.
-    let mut remaining = cache.capacity_bytes().unwrap_or(0) / 16;
+    let mut remaining =
+        (cache.capacity_bytes().unwrap_or(0) + witnesses.capacity_bytes().unwrap_or(0)) / 16;
     // BM25 document frequencies and average length come from the whole indexed corpus.
     for segment in &body {
         let (store, segment_cache) = body_store(&dataset, segment, &cache).await?;
@@ -207,9 +209,10 @@ pub(super) async fn segmented(
                 .fragment_bitmap
                 .as_ref()
                 .is_none_or(|ids| ids.iter().any(|id| allowed.get(&id).is_some()));
-        let stats = InvertedIndex::exact_segment_statistics(
+        let stats = InvertedIndex::exact_segment_statistics_with_witness_cache(
             store,
             &segment_cache,
+            &witnesses.with_key_prefix(&segment.uuid.to_string()),
             tokens.clone(),
             &params,
             if in_scope { remaining } else { 0 },
