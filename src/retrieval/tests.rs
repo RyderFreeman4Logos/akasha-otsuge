@@ -2510,6 +2510,10 @@ async fn cold_scoped_keyword_matches_native_global_bm25_across_segments() {
         .unwrap();
     #[cfg(target_os = "linux")]
     verify_readers();
+    assert_eq!(index.keyword(query, &own, 20).await.unwrap(), got);
+    let foreign_hits = index.keyword(query, &foreign, 20).await.unwrap();
+    assert!(!foreign_hits.is_empty() && foreign_hits.iter().all(|r| !got.contains(r)));
+    assert_eq!(index.keyword(query, &own, 2).await.unwrap().len(), 2);
     assert_eq!(got.len(), 20);
     assert_native_bm25(&index, query, &key, &got).await;
     assert!(
@@ -2641,6 +2645,16 @@ async fn cold_scoped_keyword_matches_native_global_bm25_across_segments() {
             .unwrap(),
         vec![("member-3072".into(), 3072)]
     );
+    let previous = index.keyword(query, &own, 20).await.unwrap();
+    let retracted = &previous[0];
+    index
+        .table
+        .delete(&format!("revision = {}", retracted.1))
+        .await
+        .unwrap();
+    let current = index.keyword(query, &own, 20).await.unwrap();
+    assert!(!current.contains(retracted));
+    assert_native_bm25(&index, query, &key, &current).await;
     // A legacy table without scope index details keeps the normal native query path.
     index.table.drop_index("scope_idx").await.unwrap();
     assert!(
