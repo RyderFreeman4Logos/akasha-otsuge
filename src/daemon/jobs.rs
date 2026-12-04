@@ -2387,6 +2387,12 @@ impl Service {
                     self.active()?.1
                 };
                 for id in ids {
+                    // A previous job can finish while the scheduler checks the durable queue.
+                    while let Some(result) = running.try_join_next() {
+                        let (id, result) = result.map_err(|_| Error("JOB_ERROR"))?;
+                        owned.remove(&id);
+                        result?;
+                    }
                     if !owned.contains(&id) && self.claim(&id, owned.len()).await? {
                         owned.insert(id.clone());
                         let service = self.clone();
