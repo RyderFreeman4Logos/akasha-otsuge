@@ -52,6 +52,13 @@ impl CacheKey for VerifiedKey {
 }
 
 impl Verified {
+    fn matches_pages(&self, first: usize, bytes: &[u8]) -> bool {
+        bytes
+            .chunks(PAGE)
+            .enumerate()
+            .all(|(i, page)| self.pages.get(first + i).copied() == Some(self.hash.hash_one(page)))
+    }
+
     async fn qualify(
         store: &LanceIndexStore,
         name: &str,
@@ -66,10 +73,11 @@ impl Verified {
             || map.len() > u32::MAX as usize
             || data[..8] != 3u64.to_le_bytes()
             || data[8..16] != 0u64.to_le_bytes()
-            || raw.verify().is_err()
         {
             return Ok(None);
         }
+        raw.verify()
+            .map_err(|e| Error::index(format!("invalid FST token dictionary checksum: {e}")))?;
         let Some((start, size, file_size)) = store.fst_scalar_buffer(name).await? else {
             return Ok(None);
         };
@@ -143,13 +151,10 @@ impl Window<'_> {
                         .file
                         .submit_single(offset + base as u64..offset + limit as u64, 0)
                         .await?;
-                    if bytes.len() != limit - base
-                        || bytes.chunks(PAGE).enumerate().any(|(i, page)| {
-                            self.dict.pages.get(first + i).copied()
-                                != Some(self.dict.hash.hash_one(page))
-                        })
-                    {
-                        return Ok(None);
+                    if bytes.len() != limit - base || !self.dict.matches_pages(first, &bytes) {
+                        return Err(Error::index(
+                            "FST token dictionary page differs from its verified contents",
+                        ));
                     }
                     self.bytes = bytes;
                     self.base = base;
@@ -205,7 +210,15 @@ pub(super) async fn load_terms(
                 .read_range(0..1, Some(&[TOKEN_FST_BYTES_COL]))
                 .await?;
             let column = batch[TOKEN_FST_BYTES_COL].as_binary::<i64>();
-            let map = fst::Map::new(column.value(0))
+            // The cache probe and read can race with eviction. Check the scalar
+            // actually consumed against the same immutable snapshot as ranged I/O.
+            let data = column.value(0);
+            if data.len() != dict.len || !dict.matches_pages(0, data) {
+                return Err(Error::index(
+                    "resident FST token dictionary differs from its verified contents",
+                ));
+            }
+            let map = fst::Map::new(data)
                 .map_err(|e| Error::index(format!("failed to load fst tokens: {e}")))?;
             let ids: Vec<_> = terms
                 .into_iter()

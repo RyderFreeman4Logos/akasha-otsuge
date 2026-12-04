@@ -1751,6 +1751,24 @@ async fn test_phrase_query_reads_legacy_per_doc_positions() {
     assert_eq!(row_ids, vec![100]);
 }
 
+fn synthetic_dictionary_term(n: u64) -> String {
+    format!(
+        "{:016x}",
+        n.wrapping_mul(0x9e3779b97f4a7c15).rotate_left(27)
+    )
+}
+
+async fn write_large_dictionary_fixture(store: &Arc<LanceIndexStore>) {
+    let words: Vec<_> = (0..131072).map(synthetic_dictionary_term).collect();
+    let docs: Vec<_> = words
+        .iter()
+        .enumerate()
+        .map(|(i, word)| ("common", word.as_str(), i as u64))
+        .collect();
+    write_pair_partition(store, 0, &docs).await;
+    write_test_metadata(store, vec![0], InvertedIndexParams::default()).await;
+}
+
 #[tokio::test]
 async fn exact_segment_statistics_preserves_new_term_df_after_evicting_native_pages() {
     let directory = tempfile::tempdir().unwrap();
@@ -1765,20 +1783,8 @@ async fn exact_segment_statistics_preserves_new_term_df_after_evicting_native_pa
         metadata.clone(),
         lance_file::version::ConcreteFileVersion::V2_2,
     ));
-    let term = |n: u64| {
-        format!(
-            "{:016x}",
-            n.wrapping_mul(0x9e3779b97f4a7c15).rotate_left(27)
-        )
-    };
-    let words: Vec<_> = (0..131072).map(term).collect();
-    let docs: Vec<_> = words
-        .iter()
-        .enumerate()
-        .map(|(i, word)| ("common", word.as_str(), i as u64))
-        .collect();
-    write_pair_partition(&store, 0, &docs).await;
-    write_test_metadata(&store, vec![0], InvertedIndexParams::default()).await;
+    let term = synthetic_dictionary_term;
+    write_large_dictionary_fixture(&store).await;
     let first = Arc::new(Tokens::new(vec![term(7)], DocType::Text));
     let params = FtsSearchParams::new();
     let initial =
@@ -1814,6 +1820,122 @@ async fn exact_segment_statistics_preserves_new_term_df_after_evicting_native_pa
     assert_eq!(&result.deleted_fragments, original.deleted_fragments());
     let full = objects.io_stats_incremental().read_bytes;
     assert!(ranged < full, "ranged={ranged} full={full}");
+}
+
+#[tokio::test]
+async fn exact_statistics_reject_known_dictionary_corruption() {
+    use std::io::{Seek, SeekFrom, Write};
+    let directory = tempfile::tempdir().unwrap();
+    let (objects, path) = ObjectStore::from_uri(directory.path().to_str().unwrap())
+        .await
+        .unwrap();
+    let metadata = Arc::new(LanceCache::with_capacity(32 << 20));
+    let cache = LanceCache::with_capacity(1 << 20);
+    let store = Arc::new(LanceIndexStore::with_format_version(
+        objects,
+        path,
+        metadata.clone(),
+        lance_file::version::ConcreteFileVersion::V2_2,
+    ));
+    write_large_dictionary_fixture(&store).await;
+    let term = synthetic_dictionary_term(7);
+    let terms = Arc::new(Tokens::new(vec![term.clone()], DocType::Text));
+    let params = FtsSearchParams::new();
+    let stats = |cache: LanceCache| {
+        let (store, terms, params) = (store.clone(), terms.clone(), params.clone());
+        async move { InvertedIndex::exact_segment_statistics(store, &cache, terms, &params, 8192).await }
+    };
+    assert_eq!(
+        stats(cache.clone()).await.unwrap().scorer.token_docs[&term],
+        1
+    );
+
+    // Change one checksum byte in the actual singleton scalar. The term graph
+    // remains intact, so an unverified Map::new can still answer the query.
+    let name = "part_0_tokens.lance";
+    let file = directory.path().join(name);
+    let reader = store.open_index_file(name).await.unwrap();
+    let batch = reader
+        .read_range(0..1, Some(&["_token_fst_bytes"]))
+        .await
+        .unwrap();
+    let bytes = batch["_token_fst_bytes"]
+        .as_any()
+        .downcast_ref::<arrow_array::LargeBinaryArray>()
+        .unwrap()
+        .value(0);
+    let contents = std::fs::read(&file).unwrap();
+    assert_eq!(&contents[28..28 + bytes.len()], bytes);
+    // The root page read by this query includes the stored checksum.
+    assert_eq!((bytes.len() - 21) / 8192, (bytes.len() - 1) / 8192);
+    let mut writer = std::fs::OpenOptions::new().write(true).open(file).unwrap();
+    writer
+        .seek(SeekFrom::Start((28 + bytes.len() - 1) as u64))
+        .unwrap();
+    writer.write_all(&[bytes[bytes.len() - 1] ^ 1]).unwrap();
+    drop(writer);
+
+    // An already cached unmodified native scalar is still the valid snapshot.
+    assert_eq!(
+        stats(cache.clone()).await.unwrap().scorer.token_docs[&term],
+        1
+    );
+    metadata.clear().await;
+    let ranged = stats(cache.clone()).await.err().map(|e| e.to_string());
+    metadata.clear().await;
+    let cold = stats(LanceCache::with_capacity(1 << 20))
+        .await
+        .err()
+        .map(|e| e.to_string());
+    // Populate the native constant-page cache from the damaged file. The
+    // residency probe alone cannot prove these bytes match our saved snapshot.
+    metadata.clear().await;
+    let original = InvertedIndex::load(store.clone(), None, &cache)
+        .await
+        .unwrap();
+    assert_eq!(
+        original
+            .bm25_base_scorer(&terms, &params, None)
+            .await
+            .unwrap()
+            .token_docs[&term],
+        1
+    );
+    let resident = stats(cache).await.err().map(|e| e.to_string());
+    assert!(
+        matches!(ranged.as_deref(), Some(e) if e.contains("page differs from its verified contents")),
+        "ranged={ranged:?}, cold={cold:?}, resident={resident:?}"
+    );
+    assert!(
+        matches!(cold.as_deref(), Some(e) if e.contains("invalid FST token dictionary checksum")),
+        "{cold:?}"
+    );
+    assert!(
+        matches!(resident.as_deref(), Some(e) if e.contains("resident FST token dictionary differs")),
+        "{resident:?}"
+    );
+}
+
+#[tokio::test]
+async fn exact_statistics_accepts_valid_older_lance_dictionary_layout() {
+    let store = Arc::new(LanceIndexStore::with_format_version(
+        Arc::new(ObjectStore::memory()),
+        "older".into(),
+        Arc::new(LanceCache::with_capacity(8 << 20)),
+        lance_file::version::ConcreteFileVersion::V2_0,
+    ));
+    write_large_dictionary_fixture(&store).await;
+    let cache = LanceCache::with_capacity(1 << 20);
+    let params = FtsSearchParams::new();
+    for word in [synthetic_dictionary_term(7), synthetic_dictionary_term(13)] {
+        let terms = Arc::new(Tokens::new(vec![word.clone()], DocType::Text));
+        let result =
+            InvertedIndex::exact_segment_statistics(store.clone(), &cache, terms, &params, 0)
+                .await
+                .unwrap();
+        assert_eq!(result.scorer.token_docs[&word], 1);
+        assert_eq!(result.scorer.num_docs, 131072);
+    }
 }
 
 #[tokio::test]
