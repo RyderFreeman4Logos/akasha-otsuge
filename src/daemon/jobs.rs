@@ -167,6 +167,194 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_search_can_first_wait_for_a_slot_without_any_capture() {
+        let (root, service, binding) =
+            fixture("empty-capture-cohort", "[runtime]\nmax_concurrent_jobs=2\n").await;
+        for id in ["running", "waiting"] {
+            service
+                .submit_retrieval(
+                    id.into(),
+                    crate::retrieval::Request::Search {
+                        query: "needle".into(),
+                        scope: binding.scope.clone(),
+                    },
+                )
+                .await
+                .unwrap();
+        }
+        assert!(service.claim("running", 0).await.unwrap());
+        let mut turn = None;
+        let full = BTreeSet::from(["running".to_string(), "other".to_string()]);
+        assert!(
+            service
+                .claim_next(&mut ["waiting".into()], &full, &mut false, &mut turn)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        service
+            .submit("later".into(), binding, root.0.join("file"))
+            .await
+            .unwrap();
+        let mut ids = ["waiting".to_string(), "later".to_string()];
+        let owned = BTreeSet::from(["running".to_string()]);
+        service
+            .admission
+            .lock()
+            .await
+            .choose(&mut ids, &owned, 2, &mut turn);
+        assert_eq!(ids, ["waiting", "later"]);
+        service.storage.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_freed_slot_revisits_an_earlier_mixed_waiter() {
+        let (root, service, binding) =
+            fixture("earlier-mixed-waiter", "[runtime]\nmax_concurrent_jobs=2\n").await;
+        service
+            .submit_retrieval("maintenance".into(), crate::retrieval::Request::Sync)
+            .await
+            .unwrap();
+        service
+            .submit("later".into(), binding, root.0.join("file"))
+            .await
+            .unwrap();
+        let mut turn = None;
+        let mut earlier_waiter = false;
+        let full = BTreeSet::from(["one".into(), "two".into()]);
+        let mut ids = ["maintenance".into(), "later".into()];
+        assert!(
+            service
+                .claim_next(&mut ids, &full, &mut earlier_waiter, &mut turn)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(earlier_waiter);
+        let one = BTreeSet::from(["one".into()]);
+        assert!(
+            service
+                .claim_next(&mut ids[1..], &one, &mut earlier_waiter, &mut turn)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(service.job("later").unwrap().1.started_at_ms.is_none());
+        assert!(service.claim("maintenance", 1).await.unwrap());
+        service.storage.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_unready_capture_does_not_hide_another_eligible_capture() {
+        for expires in [false, true] {
+            let (root, service, binding) =
+                fixture("unready-capture", "[runtime]\nmax_concurrent_jobs=2\n").await;
+            for id in ["running", "waiting"] {
+                service
+                    .submit_retrieval(
+                        id.into(),
+                        crate::retrieval::Request::Search {
+                            query: "needle".into(),
+                            scope: binding.scope.clone(),
+                        },
+                    )
+                    .await
+                    .unwrap();
+            }
+            for id in ["unready", "ready"] {
+                service
+                    .submit(id.into(), binding.clone(), root.0.join("file"))
+                    .await
+                    .unwrap();
+            }
+            assert!(service.claim("running", 0).await.unwrap());
+            let (revision, mut job) = service.job("unready").unwrap();
+            let now = ipc::now_ms().unwrap();
+            if expires {
+                job.queue_deadline_ms = now.saturating_sub(1);
+            } else {
+                job.retry_at_ms = now + 60_000;
+            }
+            service
+                .save_job(&job, Some(revision), vec![])
+                .await
+                .unwrap();
+            let mut ids = ["waiting".into(), "unready".into(), "ready".into()];
+            let owned = BTreeSet::from(["running".into()]);
+            let mut turn = None;
+            let mut earlier = false;
+            assert!(
+                service
+                    .claim_next(&mut ids, &owned, &mut earlier, &mut turn)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            assert_eq!(
+                service
+                    .claim_next(&mut ids[1..], &owned, &mut earlier, &mut turn)
+                    .await
+                    .unwrap()
+                    .as_deref(),
+                Some("ready")
+            );
+            assert!(service.job("waiting").unwrap().1.started_at_ms.is_none());
+            let unready = service.job("unready").unwrap().1;
+            assert_eq!(unready.state, if expires { "failed" } else { "queued" });
+            if expires {
+                assert_eq!(unready.error.as_deref(), Some("QUEUE_TIMEOUT"));
+            }
+            service.storage.close().await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn last_slot_selection_uses_the_cap_after_waiting_for_admission() {
+        let (root, service, binding) =
+            fixture("cap-chooser", "[runtime]\nmax_concurrent_jobs=2\n").await;
+        for id in ["running", "waiting"] {
+            service
+                .submit_retrieval(
+                    id.into(),
+                    crate::retrieval::Request::Search {
+                        query: "needle".into(),
+                        scope: binding.scope.clone(),
+                    },
+                )
+                .await
+                .unwrap();
+        }
+        service
+            .submit("capture".into(), binding, root.0.join("file"))
+            .await
+            .unwrap();
+        assert!(service.claim("running", 0).await.unwrap());
+        let guard = service.admission.lock().await;
+        let mut ids = ["waiting".into(), "capture".into()];
+        let owned = BTreeSet::from(["running".into()]);
+        let mut earlier = false;
+        let mut turn = None;
+        let mut claimant = Box::pin(service.claim_next(&mut ids, &owned, &mut earlier, &mut turn));
+        std::future::poll_fn(|cx| {
+            assert!(std::future::Future::poll(claimant.as_mut(), cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        let config = format!(
+            "[access]\nread_roots=[{:?}]\n[runtime]\nmax_concurrent_jobs=3\n",
+            root.0
+        );
+        service.config.reload(&config, None, |_| Ok(())).unwrap();
+        configuration::save(&service.storage, &service.config.checkpoint().unwrap())
+            .await
+            .unwrap();
+        drop(guard);
+        assert_eq!(claimant.await.unwrap().as_deref(), Some("waiting"));
+        assert!(service.job("capture").unwrap().1.started_at_ms.is_none());
+        service.storage.close().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn a_read_observer_cannot_consume_the_schedulers_pending_wakeup() {
         let (_root, service, binding) = fixture("scheduler-wakeup", "").await;
         service
@@ -1368,6 +1556,8 @@ pub(super) struct Job {
     error: Option<String>,
     result: Option<Value>,
 }
+type CaptureTurn = Option<(String, Arc<MixedQueue>)>;
+
 #[derive(Default)]
 pub(super) struct MixedQueue {
     captures: BTreeSet<String>,
@@ -1388,7 +1578,7 @@ impl MixedQueue {
         ids: &mut [String],
         owned: &BTreeSet<String>,
         cap: usize,
-        turn: &mut Option<(String, Arc<Self>)>,
+        turn: &mut CaptureTurn,
     ) {
         if self.captures.is_empty()
             || cap < 2
@@ -2216,8 +2406,55 @@ impl Service {
         };
         Ok(())
     }
+    #[cfg(test)]
     async fn claim(&self, id: &str, running: usize) -> Result<bool> {
-        let _guard = self.admission.lock().await;
+        let hints = self.admission.lock().await;
+        self.claim_locked(
+            id,
+            running,
+            &hints,
+            &self.config.pin(),
+            &mut false,
+            &mut None,
+        )
+        .await
+    }
+
+    async fn claim_next(
+        &self,
+        ids: &mut [String],
+        owned: &BTreeSet<String>,
+        earlier_waiter: &mut bool,
+        turn: &mut CaptureTurn,
+    ) -> Result<Option<String>> {
+        if owned.contains(&ids[0]) {
+            return Ok(None);
+        }
+        let hints = self.admission.lock().await;
+        let snapshot = self.config.pin();
+        let cap = snapshot
+            .resolved()
+            .config()
+            .runtime
+            .max_concurrent_jobs
+            .min(MAX_RUNNING);
+        hints.choose(ids, owned, cap, turn);
+        let id = std::mem::take(&mut ids[0]);
+        let started = self
+            .claim_locked(&id, owned.len(), &hints, &snapshot, earlier_waiter, turn)
+            .await?;
+        Ok(started.then_some(id))
+    }
+
+    async fn claim_locked(
+        &self,
+        id: &str,
+        running: usize,
+        hints: &Arc<MixedQueue>,
+        snapshot: &crate::config::Snapshot<()>,
+        earlier_waiter: &mut bool,
+        turn: &mut CaptureTurn,
+    ) -> Result<bool> {
         self.require_local_job(id)?;
         let (revision, mut job) = self.job(id)?;
         if job.state != "queued" {
@@ -2239,10 +2476,23 @@ impl Service {
             self.finish_job(job, revision, state, Some(reason)).await?;
             return Ok(false);
         }
-        let snapshot = self.config.pin();
         let runtime = &snapshot.resolved().config().runtime;
-        if running >= runtime.max_concurrent_jobs.min(MAX_RUNNING)
-            || runtime.paused
+        let cap = runtime.max_concurrent_jobs.min(MAX_RUNNING);
+        if running >= cap {
+            if cap >= 2 && turn.is_none() && job.is_search() {
+                // No capture may be active when the oldest search first waits.
+                *turn = Some((id.to_owned(), Arc::clone(hints)));
+            }
+            *earlier_waiter |= cap >= 2 && !hints.captures.is_empty();
+            return Ok(false);
+        }
+        if cap >= 2 && *earlier_waiter {
+            // Revisit the earlier job if a worker finished or the cap increased
+            // after its claim. The rest of this scan still processes expirations.
+            self.scheduler_wake.notify_one();
+            return Ok(false);
+        }
+        if runtime.paused
             || self.storage_reopen_required()
             || self.stopping.load(std::sync::atomic::Ordering::Acquire)
             || now < job.retry_at_ms
@@ -2506,35 +2756,25 @@ impl Service {
                 }
                 self.advance_incidents().await?;
                 }
-                let (mut ids, mixed) = {
-                    let hints = self.admission.lock().await;
-                    let mixed = if hints.captures.is_empty() {
-                        None
-                    } else {
-                        let cap = self.config.pin().resolved().config().runtime.max_concurrent_jobs.min(MAX_RUNNING);
-                        (cap >= 2).then(|| (Arc::clone(&hints), cap))
-                    };
-                    (self.active()?.1, mixed)
+                let mut ids = {
+                    let mut hints = self.admission.lock().await;
+                    let ids = self.active()?.1;
+                    if !hints.captures.is_empty() && !ids.iter().any(|id| hints.captures.contains(id)) {
+                        *hints = Arc::default();
+                    }
+                    ids
                 };
-                if mixed.is_none() || capture_turn.as_ref().is_some_and(|(protected, _)| !ids.contains(protected)) {
+                if capture_turn.as_ref().is_some_and(|(protected, _)| !ids.contains(protected)) {
                     capture_turn = None;
                 }
+                let mut earlier_waiter = false;
                 for index in 0..ids.len() {
-                    // A previous job can finish while the scheduler checks the durable queue.
-                    // During a capture turn, revisit the oldest unclaimed capture
-                    // on a fresh pass before using capacity released partway through.
-                    if index == 0 || capture_turn.is_none() {
-                        while let Some(result) = running.try_join_next() {
-                            let (id, result) = result.map_err(|_| Error("JOB_ERROR"))?;
-                            owned.remove(&id);
-                            result?;
-                        }
+                    while let Some(result) = running.try_join_next() {
+                        let (id, result) = result.map_err(|_| Error("JOB_ERROR"))?;
+                        owned.remove(&id);
+                        result?;
                     }
-                    if let Some((hints, cap)) = &mixed {
-                        hints.choose(&mut ids[index..], &owned, *cap, &mut capture_turn);
-                    }
-                    let id = std::mem::take(&mut ids[index]);
-                    if !owned.contains(&id) && self.claim(&id, owned.len()).await? {
+                    if let Some(id) = self.claim_next(&mut ids[index..], &owned, &mut earlier_waiter, &mut capture_turn).await? {
                         if capture_turn.as_ref().is_some_and(|(protected, _)| protected == &id) {
                             capture_turn = None;
                         }
