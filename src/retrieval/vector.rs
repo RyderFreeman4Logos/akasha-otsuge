@@ -644,20 +644,24 @@ impl VectorIndex {
         authorize: impl Fn() -> Result<()>,
     ) -> Result<Vec<(String, u64)>> {
         let filter = format!("scope = '{}'", hash(&serde_json::to_vec(scope)?));
-        if self.group_search
-            && let Some(native) = self.table.dataset()
-        {
+        let snapshot;
+        let table = if self.group_search && self.table.dataset().is_some() {
             authorize()?;
+            // Classify and execute on one version even if an append or restore publishes a new one.
+            snapshot = self.table.query_snapshot().await.map_err(index_error)?;
+            let native = snapshot.dataset().ok_or_else(|| error("INDEX_MISSING"))?;
             let dataset = native.get().await.map_err(index_error)?;
             if let Some(rows) =
                 segments::search(&dataset, vector, &filter, limit, &authorize).await?
             {
                 return Ok(rows);
             }
-        }
+            &snapshot
+        } else {
+            &self.table
+        };
         authorize()?;
-        let stream = self
-            .table
+        let stream = table
             .query()
             .only_if(filter)
             .select(Select::Columns(vec!["id".into(), "revision".into()]))

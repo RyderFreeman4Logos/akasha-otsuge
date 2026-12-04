@@ -1570,6 +1570,171 @@ async fn maintenance_keeps_the_writer_generation_when_a_reader_replaces_the_cach
 }
 
 #[tokio::test]
+async fn constrained_wide_ann_routes_only_fully_indexed_sparse_scopes() {
+    use arrow_array::{FixedSizeListArray, types::Float32Type};
+    use lancedb::{
+        DistanceType,
+        index::vector::IvfFlatIndexBuilder,
+        table::{OptimizeAction, OptimizeOptions},
+    };
+
+    const DIM: usize = 1024;
+    const WAVE: usize = 64;
+    const ROWS: usize = 8 * WAVE;
+    let mut other = scope();
+    other.project = Some("beta".into());
+    let first = hash(&serde_json::to_vec(&scope()).unwrap());
+    let second = hash(&serde_json::to_vec(&other).unwrap());
+    let mut query = vec![0.; DIM];
+    query[0] = 1.;
+
+    for all_one_scope in [true, false] {
+        let f = Fixture::new();
+        let cfg = resolve(
+            &format!("[runtime]\nmemory_budget_mib=512\n[retrieval]\nembedding='model'\n[models.model]\nkind='embedding'\nendpoint='http://127.0.0.1:1/v1'\nmodel='m'\ndimension={DIM}\nlocal=true"),
+            None, "", &Paths {data_dir:f.0.join("data"),socket_path:f.0.join("socket")}).unwrap();
+        let storage = Storage::open(&cfg).await.unwrap();
+        let owner = Index::open(&cfg, &storage).await.unwrap();
+        let index = owner.vector_index(&storage, &cfg).await.unwrap();
+        let table = &index.table;
+        let schema = table.schema().await.unwrap();
+        let in_first = |i: usize| all_one_scope || i.is_multiple_of(8);
+        let batch = |range: std::ops::Range<usize>| {
+            let ids = StringArray::from_iter_values(range.clone().map(|i| format!("r{i:04}")));
+            let vectors = range.clone().map(|i| {
+                let mut values = vec![Some(0.0); DIM];
+                values[0] = Some(1.0);
+                values[1] = Some(2.0 - i as f32 / ROWS as f32);
+                Some(values)
+            });
+            RecordBatch::try_new(
+                schema.clone(),
+                vec![
+                    Arc::new(ids.clone()),
+                    Arc::new(ids),
+                    Arc::new(UInt64Array::from_iter_values(
+                        range.clone().map(|i| i as u64 + 1),
+                    )),
+                    Arc::new(StringArray::from_iter_values(
+                        range.map(|i| if in_first(i) { &first } else { &second }),
+                    )),
+                    Arc::new(
+                        FixedSizeListArray::from_iter_primitive::<Float32Type, _, _>(
+                            vectors, DIM as i32,
+                        ),
+                    ),
+                ],
+            )
+            .unwrap()
+        };
+        for wave in 0..8 {
+            table
+                .add(batch(wave * WAVE..(wave + 1) * WAVE))
+                .execute()
+                .await
+                .unwrap();
+            if wave == 0 {
+                table
+                    .create_index(&["scope"], NativeIndex::BTree(BTreeIndexBuilder::default()))
+                    .execute()
+                    .await
+                    .unwrap();
+                table
+                    .create_index(
+                        &["vector"],
+                        NativeIndex::IvfFlat(
+                            IvfFlatIndexBuilder::default()
+                                .distance_type(DistanceType::Cosine)
+                                .num_partitions(1),
+                        ),
+                    )
+                    .execute()
+                    .await
+                    .unwrap();
+            } else {
+                table
+                    .optimize(OptimizeAction::Index(OptimizeOptions::append()))
+                    .await
+                    .unwrap();
+            }
+        }
+        let pinned = table.query_snapshot().await.unwrap();
+        let old = pinned.dataset().unwrap().get().await.unwrap();
+        let version = old.version().version;
+        let oracle = |n: usize, first_scope: bool| {
+            (0..n)
+                .rev()
+                .filter(|&i| in_first(i) == first_scope)
+                .take(8)
+                .map(|i| (format!("r{i:04}"), i as u64 + 1))
+                .collect::<Vec<_>>()
+        };
+        for (is_first, requested, key) in [(true, scope(), &first), (false, other.clone(), &second)]
+        {
+            let filter = format!("scope = '{key}'");
+            let grouped = vector::segments::search(&old, &query, &filter, 8, &|| Ok(()))
+                .await
+                .unwrap();
+            let sparse = (0..ROWS).filter(|&i| in_first(i) == is_first).count() <= ROWS / 4;
+            assert_eq!(
+                grouped.is_none(),
+                sparse,
+                "unexpected route for sparse={sparse}, all_one={all_one_scope}"
+            );
+            assert_eq!(
+                index
+                    .search(&query, &requested, 8, || Ok(()))
+                    .await
+                    .unwrap(),
+                oracle(ROWS, is_first)
+            );
+        }
+        if all_one_scope {
+            continue;
+        }
+        let calls = std::cell::Cell::new(0);
+        let stopped = index
+            .search(&query, &scope(), 8, || {
+                calls.set(calls.get() + 1);
+                if calls.get() == 3 {
+                    Err(error("CANCELLED"))
+                } else {
+                    Ok(())
+                }
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(stopped.code, "CANCELLED");
+        table.add(batch(ROWS..ROWS + 1)).execute().await.unwrap();
+        let filter = format!("scope = '{first}'");
+        let current = table.dataset().unwrap().get().await.unwrap();
+        assert_eq!(
+            vector::segments::search(&current, &query, &filter, 8, &|| Ok(()))
+                .await
+                .unwrap()
+                .unwrap(),
+            oracle(ROWS + 1, true)
+        );
+        assert_eq!(
+            index.search(&query, &scope(), 8, || Ok(())).await.unwrap(),
+            oracle(ROWS + 1, true)
+        );
+        assert!(
+            vector::segments::search(&old, &query, &filter, 8, &|| Ok(()))
+                .await
+                .unwrap()
+                .is_none()
+        );
+        table.checkout(version).await.unwrap();
+        table.restore().await.unwrap();
+        assert_eq!(
+            index.search(&query, &scope(), 8, || Ok(())).await.unwrap(),
+            oracle(ROWS, true)
+        );
+    }
+}
+
+#[tokio::test]
 async fn segmented_ann_preserves_unindexed_rows_and_snapshot_during_native_updates() {
     use arrow_array::{FixedSizeListArray, types::Float32Type};
     use lancedb::{
