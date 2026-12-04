@@ -52,6 +52,7 @@ class WorkloadMonitor(unittest.IsolatedAsyncioTestCase):
         )
         self.events = self.root / "memory.events"
         self.events.write_text("oom_kill 0\nhigh 3\n")
+        self.read_roots = [self.output / "transcripts"]
         self.execute = AsyncMock(return_value={"status": "error", "code": "RESOURCE_BUSY"})
 
     def test_slow_sample_skips_only_closed_windows(self):
@@ -71,7 +72,12 @@ class WorkloadMonitor(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn(request_id, seen)
             seen.add(request_id)
             if command["op"] == "config_show":
-                return {"config": {"paths": {"data_dir": str(self.data)}}}
+                return {
+                    "config": {
+                        "paths": {"data_dir": str(self.data)},
+                        "access": {"read_roots": [str(root) for root in self.read_roots]},
+                    }
+                }
             if command["op"] == "status":
                 if request_id == f"test/metrics/{tick}":
                     self.events.write_text(f"oom_kill {oom}\nhigh 7\n")
@@ -114,10 +120,14 @@ class WorkloadMonitor(unittest.IsolatedAsyncioTestCase):
                 },
             }
 
+        def workload(root, *_):
+            (root / "transcripts").mkdir()
+            return self.execute
+
         with (
             patch.object(runner, "REPO", self.root),
             patch.object(runner.NativeOperations, "request", request),
-            patch.object(runner, "NativeWorkload", return_value=self.execute),
+            patch.object(runner, "NativeWorkload", side_effect=workload),
             patch.object(runner.shutil, "disk_usage") as disk,
             patch.object(runner.resource, "getrusage") as usage,
         ):
@@ -212,6 +222,24 @@ class WorkloadMonitor(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(OperationError, "RESOURCE_BUSY"):
             await self.run_fixture("RESOURCE_BUSY", tick=-1)
         self.execute.assert_not_awaited()
+
+    async def test_outside_transcript_root_stops_before_first_offer(self):
+        self.read_roots = [self.output.parent / "native-workload-sibling" / "transcripts"]
+        with self.assertRaisesRegex(ValueError, "access.read_roots"):
+            await self.run_fixture("RESOURCE_BUSY")
+        self.execute.assert_not_awaited()
+        self.assertEqual(list(records(self.output / "requests.jsonl")), [])
+        self.assertEqual(json.loads((self.output / "state.json").read_text())["phase"], "failed")
+
+    def test_transcript_roots_follow_daemon_directory_links(self):
+        transcripts = self.output / "transcripts"
+        transcripts.mkdir(parents=True)
+        alias = self.root / "inputs"
+        alias.symlink_to(self.output)
+        missing = self.root / "absent" / ".."
+        runner.check_transcript_directory(self.pid, transcripts, [missing, alias])
+        with self.assertRaisesRegex(ValueError, "access.read_roots"):
+            runner.check_transcript_directory(self.pid, transcripts, [missing, self.data])
 
     async def test_refuses_low_data_volume_before_opening_output(self):
         def available(path):
