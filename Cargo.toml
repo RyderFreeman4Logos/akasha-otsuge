@@ -39,6 +39,10 @@ futures = "0.3"
 [dev-dependencies]
 tokio = { version = "1.54.1", features = ["macros", "rt", "test-util"] }
 
+[patch.crates-io]
+# Lance 13.0.0 with verified dictionary pages and bounded exact-term BM25 plans.
+lance-index = { git = "https://github.com/RyderFreeman4Logos/akasha-otsuge.git", rev = "0e69f89eb4bcf62ae3e4486640e88b190f279c68" }
+
 [workspace]
 members = ["."]
 resolver = "3"

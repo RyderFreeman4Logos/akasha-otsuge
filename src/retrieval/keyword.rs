@@ -82,21 +82,24 @@ fn uncovered(dataset: &Dataset, column: &str, segments: &[IndexMetadata]) -> Opt
 // The regular scalar-index cache keeps the store-bound FTS object, including its open
 // files. Load the same native format from this snapshot without caching the reader.
 // Eligibility below rules out fragment-reuse remapping and element-level documents.
-async fn open_body(
+async fn body_store(
     dataset: &Dataset,
     segment: &IndexMetadata,
     cache: &LanceCache,
-) -> Result<Arc<InvertedIndex>> {
+) -> Result<(Arc<LanceIndexStore>, LanceCache)> {
     let store = LanceIndexStore::from_dataset_for_existing(dataset, segment)
         .await
         .map_err(index_error)?;
-    let index = InvertedIndex::load(
+    Ok((
         Arc::new(store),
-        None,
-        &cache.with_key_prefix(&segment.uuid.to_string()),
-    )
-    .await
-    .map_err(index_error)?;
+        cache.with_key_prefix(&segment.uuid.to_string()),
+    ))
+}
+
+async fn open_body(store: Arc<LanceIndexStore>, cache: &LanceCache) -> Result<Arc<InvertedIndex>> {
+    let index = InvertedIndex::load(store, None, cache)
+        .await
+        .map_err(index_error)?;
     if index.params().get_document_granularity() != DocumentGranularity::Row {
         return Err(error("INDEX_CORRUPT"));
     }
@@ -104,12 +107,12 @@ async fn open_body(
 }
 
 pub(super) async fn segmented(
-    table: &Table,
+    index: &Index,
     query: &str,
     scope: &str,
     limit: usize,
 ) -> Result<Option<Vec<(String, u64)>>> {
-    let Some(wrapper) = table.dataset() else {
+    let Some(wrapper) = index.table.dataset() else {
         return Ok(None);
     };
     let dataset = wrapper.get().await.map_err(index_error)?;
@@ -179,38 +182,56 @@ pub(super) async fn segmented(
         .file_metadata_cache()
         .with_key_prefix("akasha-segmented-fts")
         .with_key_prefix(dataset.uri());
+    let witnesses = index.owner.fts_witnesses.with_key_prefix(dataset.uri());
     let params = Arc::new(FtsSearchParams::new().with_limit(Some(limit)));
-    let mut tokens = None;
-    let mut tail_tokenizer = None;
+    let mut tokenizer = {
+        let (store, _) = body_store(&dataset, &body[0], &cache).await?;
+        InvertedIndex::load_params(store.as_ref())
+            .await
+            .map_err(index_error)?
+            .build()
+            .map_err(index_error)?
+    };
+    let tail_tokenizer = (!missing_body.is_empty()).then(|| tokenizer.clone());
+    let tokens = Arc::new(try_collect_query_tokens(query, &mut tokenizer).map_err(index_error)?);
     let mut global = MemBM25Scorer::new(0, 0, Default::default());
     let mut deleted = None;
     let mut matching = Vec::new();
+    // Divide one metadata-cache-sized allowance among the daemon's 16 possible readers.
+    let mut remaining =
+        (cache.capacity_bytes().unwrap_or(0) + witnesses.capacity_bytes().unwrap_or(0)) / 16;
     // BM25 document frequencies and average length come from the whole indexed corpus.
     for segment in &body {
-        let index = open_body(&dataset, segment, &cache).await?;
-        if tail_tokenizer.is_none() && !missing_body.is_empty() {
-            tail_tokenizer = Some(index.tokenizer());
-        }
-        let tokens = match &mut tokens {
-            Some(tokens) => tokens,
-            empty => empty.insert(Arc::new(
-                try_collect_query_tokens(query, &mut index.tokenizer()).map_err(index_error)?,
-            )),
-        };
-        let stats = index
-            .bm25_base_scorer(tokens, &params, None)
-            .await
-            .map_err(index_error)?;
+        let (store, segment_cache) = body_store(&dataset, segment, &cache).await?;
         // Stable row IDs do not encode their physical fragment.
-        if stats.token_docs.values().any(|df| *df > 0)
-            && (dataset.manifest().uses_stable_row_ids()
-                || segment
-                    .fragment_bitmap
-                    .as_ref()
-                    .is_none_or(|ids| ids.iter().any(|id| allowed.get(&id).is_some())))
-        {
-            matching.push(segment);
+        let in_scope = dataset.manifest().uses_stable_row_ids()
+            || segment
+                .fragment_bitmap
+                .as_ref()
+                .is_none_or(|ids| ids.iter().any(|id| allowed.get(&id).is_some()));
+        let stats = InvertedIndex::exact_segment_statistics_with_witness_cache(
+            store,
+            &segment_cache,
+            &witnesses.with_key_prefix(&segment.uuid.to_string()),
+            tokens.clone(),
+            &params,
+            if in_scope { remaining } else { 0 },
+        )
+        .await
+        .map_err(index_error)?;
+        if stats.document_granularity != DocumentGranularity::Row {
+            return Err(error("INDEX_CORRUPT"));
         }
+        if !stats.deleted_fragments.is_empty() {
+            *deleted.get_or_insert_with(Default::default) |= &stats.deleted_fragments;
+        }
+        if in_scope && stats.scorer.token_docs.values().any(|df| *df > 0) {
+            if let Some(plan) = &stats.plan {
+                remaining -= plan.size_bytes();
+            }
+            matching.push((segment, stats.plan));
+        }
+        let stats = stats.scorer;
         global.total_tokens = global
             .total_tokens
             .checked_add(stats.total_tokens)
@@ -225,12 +246,7 @@ pub(super) async fn segmented(
                 .checked_add(df)
                 .ok_or_else(|| error("INDEX_CORRUPT"))?;
         }
-        let retired = index.deleted_fragments();
-        if !retired.is_empty() {
-            *deleted.get_or_insert_with(Default::default) |= retired;
-        }
     }
-    let tokens = tokens.ok_or_else(|| error("INDEX_CORRUPT"))?;
     let mut filter = DatasetPreFilter::new(
         dataset.clone(),
         &body,
@@ -242,19 +258,33 @@ pub(super) async fn segmented(
     let filter = Arc::new(filter);
     filter.wait_for_ready().await.map_err(index_error)?;
     let mut best = Vec::new();
-    for segment in matching {
-        let index = open_body(&dataset, segment, &cache).await?;
-        let docs = index
-            .bm25_search_documents(
-                tokens.clone(),
+    for (segment, plan) in matching {
+        let (store, segment_cache) = body_store(&dataset, segment, &cache).await?;
+        let docs = if let Some(plan) = plan {
+            plan.search_documents(
+                store,
+                &segment_cache,
                 params.clone(),
                 Operator::Or,
                 filter.clone(),
                 Arc::new(NoOpMetricsCollector),
-                Some(&global),
+                &global,
             )
             .await
-            .map_err(index_error)?;
+        } else {
+            open_body(store, &segment_cache)
+                .await?
+                .bm25_search_documents(
+                    tokens.clone(),
+                    params.clone(),
+                    Operator::Or,
+                    filter.clone(),
+                    Arc::new(NoOpMetricsCollector),
+                    Some(&global),
+                )
+                .await
+        }
+        .map_err(index_error)?;
         best.extend(docs);
         best.sort_by_key(|doc| std::cmp::Reverse(doc.score));
         best.truncate(limit);

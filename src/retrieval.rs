@@ -15,6 +15,7 @@ pub(crate) use vector::{activate_vector, active_vector};
 use arrow_array::{Array, RecordBatch, RecordBatchIterator, StringArray, UInt64Array};
 use arrow_schema::{DataType, Field, Schema};
 use futures::TryStreamExt;
+use lance::cache::{LanceCache, QuickCacheBackend};
 use lancedb::{
     Connection, ObjectStoreRegistry, Session, Table,
     index::{
@@ -213,6 +214,7 @@ fn table_name(generation: &str) -> String {
 pub(crate) struct IndexOwner {
     budget_mib: u32,
     connection: Connection,
+    fts_witnesses: LanceCache,
 }
 
 #[derive(Default)]
@@ -305,9 +307,14 @@ impl IndexOwner {
         let root = config.config().paths.data_dir.join("search");
         crate::daemon::private_dir(&root).map_err(|e| error(e.0))?;
         let bytes = config.config().runtime.memory_budget_mib as usize * 1024 * 1024;
+        let metadata_bytes = bytes / 64;
+        // Keep small page hashes available when decoded dictionaries cycle through metadata.
+        let witness_bytes = (metadata_bytes / 4).min(2 << 20);
+        let fts_witnesses =
+            LanceCache::with_backend(Arc::new(QuickCacheBackend::with_capacity(witness_bytes)));
         let session = Session::new(
             bytes / 32,
-            bytes / 64,
+            metadata_bytes - witness_bytes,
             Arc::new(ObjectStoreRegistry::default()),
         )
         .with_spill_store(Arc::new(
@@ -321,6 +328,7 @@ impl IndexOwner {
         Ok(Self {
             budget_mib: config.config().runtime.memory_budget_mib,
             connection,
+            fts_witnesses,
         })
     }
 }
@@ -1050,7 +1058,7 @@ impl Index {
             return Err(error("INVALID_SEARCH_BUDGET"));
         }
         let scope_key = hash(&serde_json::to_vec(scope)?);
-        if let Some(rows) = keyword::segmented(&self.table, query, &scope_key, limit).await? {
+        if let Some(rows) = keyword::segmented(self, query, &scope_key, limit).await? {
             return Ok(rows);
         }
         let filter = format!("scope = '{scope_key}'");
