@@ -1227,7 +1227,7 @@ async fn segmented_keyword_keeps_postings_separate_across_generations() {
     }
     for (index, hit) in [(&published, 7), (&candidate, 513), (&published, 7)] {
         assert_eq!(
-            keyword::segmented(&index, "juniper", &key, 2)
+            keyword::segmented(index, "juniper", &key, 2)
                 .await
                 .unwrap(),
             Some(vec![(format!("member-{hit}"), hit)])
