@@ -195,9 +195,14 @@ if scenario in ('research', 'code_policy') or scenario.startswith(('delegate_', 
             rejected = tool('context_list', {'cursor':None,'limit':limit})
             assert rejected['kind'] == 'error' and rejected['value']['code'] == 'INVALID_ARGUMENT'
     if scenario == 'conclusion_pagination':
-        query = next(t for t in request['params']['dynamicTools'] if t['name'] == 'context_search')['inputSchema']['properties']['query']
+        properties = {t['name']: t['inputSchema']['properties'] for t in request['params']['dynamicTools']}
+        for name in ('context_list', 'context_search'):
+            limit = properties[name]['limit']
+            assert (limit['minimum'], limit['maximum']) == (1, 16)
+            assert '1 to 16' in limit['description']
+        query = properties['context_search']['query']
         assert (query['minLength'], query['maxLength']) == (1, 512)
-        assert 'non-whitespace' in query['description']
+        assert '1 to 512' in query['description'] and 'non-whitespace' in query['description']
         for term in ('你\n\t📚', '😀' * 512):
             response = tool('context_search', {'query': term, 'limit': 1})
             assert response['kind'] == 'page', response
