@@ -268,6 +268,8 @@ pub enum Command {
         claim: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         qualifiers: Option<crate::adapter::DecisionQualifiers>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        grill_group: Option<crate::grill::CorrectionGroup>,
         idempotency_key: String,
     },
     GrillRun {

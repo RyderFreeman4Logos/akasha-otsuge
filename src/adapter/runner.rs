@@ -263,15 +263,21 @@ pub enum CallerDecision {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         query: Option<String>,
     },
-    Correct {
-        memory_id: String,
-        revision: u64,
-        claim: String,
-        // Older recorded actions have no qualifiers in their authenticated digest.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        qualifiers: Option<DecisionQualifiers>,
-    },
+    Correct(DecisionCorrection),
 }
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct DecisionCorrection {
+    pub memory_id: String,
+    pub revision: u64,
+    pub claim: String,
+    // Omitted fields preserve the exact bytes of previously authenticated actions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub qualifiers: Option<DecisionQualifiers>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grill_group: Option<crate::grill::CorrectionGroup>,
+}
+
 impl CallerDecision {
     pub(crate) fn key(invocation: &str) -> String {
         format!(
@@ -716,6 +722,10 @@ mod decision_tests {
             ("claim", json!("Use CSV")),
             ("memory_id", json!("other")),
             ("qualifiers", json!({"conditions":[]})),
+            (
+                "grill_group",
+                json!({"job_id":"discussion","question_id":"q1","targets":[]}),
+            ),
         ] {
             let mut changed = args.clone();
             changed[key] = value;

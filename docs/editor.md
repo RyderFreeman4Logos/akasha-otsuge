@@ -50,6 +50,8 @@ akasha-otsuge decision correct TURN_ID MEMORY_ID --revision 42 \
 
 The daemon appends the original correction as evidence, checks the expected revision and current grant, and enqueues index sync. The command waits for sync and reports the resulting revision, authority, and sync state. The review policy applies to the edit. To change conditions or assumptions, pass the complete replacement list for each changed field, for example `--qualifiers '{"conditions":["Operations spreadsheet only"]}'`. The native decision tool accepts the same `qualifiers` object. Omitted lists retain their values. An empty list clears that field. Use a full patch to change the validity period. A stale revision returns `REVISION_CONFLICT`. If index sync could not start, the command reports the committed revision, `sync_state: not_queued` and the scheduling error. Repeat the same input and key when capacity returns. A follow-up read error includes the last known sync state. Repeating the correction can replace one failed or stale sync job. If both attempts fail, the receipt reports `sync_recovery: new_index_sync`. Run `akasha-otsuge index sync --idempotency-key NEW_KEY` with a fresh key and follow that job to completion.
 
+For a shared Grill correction, the decision tool accepts the complete `grill_group` from `grill answers` together with a listed `memory_id` and its `revision`. Each target keeps its own evidence and qualifiers unless the correction replaces those qualifiers. The CLI can take the group directly. [Correct a resolved question](grill.md#correct-a-resolved-question)
+
 ### Use the corrected decision in later work
 
 ```sh

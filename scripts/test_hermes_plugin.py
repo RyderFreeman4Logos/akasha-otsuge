@@ -202,7 +202,10 @@ class HermesPlugin(unittest.TestCase):
 
     def test_decision_waits_for_the_approved_tool_handler(self):
         action={'action':'correct','claim':'Use TSV','memory_id':'choice','revision':7,
-                'qualifiers':{'conditions':['Spreadsheet only']}}
+                'qualifiers':{'conditions':['Spreadsheet only']},
+                'grill_group':{'job_id':'discussion','question_id':'format','targets':[
+                    {'role':'expert','memory_id':'choice','revision':7,'claim':'Use CSV.'},
+                    {'role':'reviewer','memory_id':'peer','revision':8,'claim':'Use CSV.'}]}}
         self.assertIsNone(self.bind(tool_name='akasha_decision',args=action))
         self.assertEqual(self.server.requests,[])
         handle=self.ctx.tools['akasha_decision']['handler']

@@ -93,6 +93,11 @@ if scenario.startswith('grill'):
             conditions=['offline'], assumptions=[], unresolved=['No representative evaluation.'],
             sources=[dict(source=0, start=0, end=len(payload['evidence'][0]['text'].encode()))] if q['id']=='q1' else [], resolved=False)
             for q in payload['questions']])
+    if scenario == 'grill_resolved' and stage['role'] != 'interviewer':
+        for answer in report['answers']:
+            answer.update(claim='Use keyword search for offline reports.', unresolved=[],
+                          sources=[dict(source=0, start=0, end=len(payload['evidence'][0]['text'].encode()))],
+                          resolved=True)
     output = json.dumps(report)
     send({'method':'turn/completed','params':{'threadId':'thread','turn':{
         'id':'turn','status':'completed','error':None,'items':[{

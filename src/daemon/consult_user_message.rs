@@ -42,22 +42,17 @@ impl Service {
                 self.start_bound_grill(invocation, project, query, key)
                     .await
             }
-            crate::adapter::CallerDecision::Correct {
-                memory_id,
-                revision,
-                claim,
-                qualifiers,
-            } => {
+            crate::adapter::CallerDecision::Correct(correction) => {
                 let mut receipt = self
-                    .correct_decision(
-                        invocation.to_owned(),
-                        memory_id.clone(),
-                        revision,
-                        claim.clone(),
-                        qualifiers.clone(),
-                        key.clone(),
-                    )
+                    .correct_decision(invocation.to_owned(), correction.clone(), key.clone())
                     .await?;
+                let crate::adapter::DecisionCorrection {
+                    memory_id,
+                    revision,
+                    claim,
+                    qualifiers,
+                    grill_group,
+                } = correction;
                 if let Some(sync) = receipt["sync_job_id"]
                     .as_str()
                     .filter(|_| receipt.get("sync_error").is_none())
@@ -100,6 +95,9 @@ impl Service {
                     if let Some(qualifiers) = qualifiers {
                         command
                             .extend(["--qualifiers".into(), serde_json::to_string(&qualifiers)?]);
+                    }
+                    if let Some(group) = grill_group {
+                        command.extend(["--grill-group".into(), serde_json::to_string(&group)?]);
                     }
                     command.extend(["--idempotency-key".into(), key]);
                     receipt["resume_command"] = json!(command);

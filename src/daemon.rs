@@ -254,14 +254,18 @@ impl Service {
                 expected_revision,
                 claim,
                 qualifiers,
+                grill_group,
                 idempotency_key,
             } => {
                 self.correct_decision(
                     invocation_id,
-                    memory_id,
-                    expected_revision,
-                    claim,
-                    qualifiers,
+                    crate::adapter::DecisionCorrection {
+                        memory_id,
+                        revision: expected_revision,
+                        claim,
+                        qualifiers,
+                        grill_group,
+                    },
                     idempotency_key,
                 )
                 .await

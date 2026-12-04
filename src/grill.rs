@@ -27,6 +27,23 @@ pub struct Choice {
     pub reason: String,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CorrectionGroup {
+    pub job_id: String,
+    pub question_id: String,
+    pub targets: Vec<CorrectionTarget>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CorrectionTarget {
+    pub role: String,
+    pub memory_id: String,
+    pub revision: u64,
+    pub claim: String,
+}
+
 impl Plan {
     pub(crate) fn sources(
         &self,
@@ -286,6 +303,14 @@ impl Discussion {
             .chain(self.baseline.iter().rev())
             .find(|s| s.stage.role == role)
     }
+    /// Slots in the immutable candidate list follow the publication order in drafts().
+    pub(crate) fn published_answers(&self) -> impl Iterator<Item = (Role, &Answer)> {
+        [Role::Expert, Role::Reviewer]
+            .into_iter()
+            .filter_map(|role| self.latest(role).map(|step| (role, step)))
+            .flat_map(|(role, step)| step.report.answers.iter().map(move |answer| (role, answer)))
+    }
+
     pub fn next(&self) -> Stage {
         if self.questions.is_empty() {
             return Stage {
@@ -337,7 +362,7 @@ impl Discussion {
         }
         Ok(prompt)
     }
-    fn resolved(&self, id: &str) -> bool {
+    pub(crate) fn resolved(&self, id: &str) -> bool {
         let answers: Vec<_> = [Role::Expert, Role::Reviewer]
             .into_iter()
             .filter_map(|role| self.latest(role))
