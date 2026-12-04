@@ -63,7 +63,7 @@ impl ResearchConclusion {
             "required":["event_id","revision","content_sha256","start","end"],"additionalProperties":false});
         json!({"type":"object","properties":{
             "status":{"type":"string","enum":["found","no_hit","incomplete"],
-                "description":"Use found for relevant evidence you read. Use no_hit after an authorized search found no relevant evidence. Use incomplete when missing evidence, a failed read, a budget limit or an unresolved conflict prevents answering the scoped retrieval request."},
+                "description":"Use found for relevant evidence you read. Use no_hit after an authorized search found no relevant evidence. Use incomplete when missing evidence, a failed read, a budget limit or an unresolved conflict prevents answering the scoped retrieval request. For incomplete, include at least one gap or conflict explaining what remains unresolved."},
             "answer":{"type":"string",
                 "description":"Explain what the retrieved evidence supports. Include caveats about applying a recorded decision or verifying it in a live system here. Preserve uncertainty about implementation and measurements."},"sources":{"type":"array","items":source,"maxItems":64},
             "memories":{"type":"array","maxItems":32,"items":{"type":"object","properties":{
@@ -74,5 +74,32 @@ impl ResearchConclusion {
             "gaps":{"type":"array","items":{"type":"string"},"maxItems":32,
                 "description":"List coverage failures that leave requested evidence unresolved. Every gap makes publication incomplete. Keep gaps empty when the requested evidence was retrieved and only its real-world application remains unverified. Preserve genuine permission, history, source and budget gaps."}},
             "required":["status","answer","sources","memories","conditions","conflicts","gaps"],"additionalProperties":false})
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_incomplete_conclusion_must_name_a_gap_or_a_conflict() {
+        let mut conclusion = json!({
+            "status":"incomplete", "answer":"The requested evidence is missing.",
+            "sources":[], "memories":[], "conditions":[], "gaps":[], "conflicts":[]
+        });
+        assert_eq!(
+            ResearchConclusion::parse(&conclusion.to_string())
+                .unwrap_err()
+                .code,
+            ErrorCode::ProtocolInvalid
+        );
+        for (gaps, conflicts) in [
+            (json!(["missing_original"]), json!([])),
+            (json!([]), json!(["The two sources disagree."])),
+        ] {
+            conclusion["gaps"] = gaps;
+            conclusion["conflicts"] = conflicts;
+            ResearchConclusion::parse(&conclusion.to_string()).unwrap();
+        }
     }
 }

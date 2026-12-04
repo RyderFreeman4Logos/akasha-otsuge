@@ -448,6 +448,7 @@ if scenario.startswith('conclusion_') or 'status' in turn_request['params']['out
         memories=seen_memories, conditions=[], conflicts=[], gaps=[] if seen_sources or seen_memories else ['no_evidence'])
     if scenario in ('conclusion_applicability', 'conclusion_context_gap'):
         fields = turn_request['params']['outputSchema']['properties']
+        assert 'For incomplete, include at least one gap or conflict' in fields['status']['description']
         assert 'Every gap makes publication incomplete' in fields['gaps']['description']
         assert 'caveats about applying a recorded decision' in fields['answer']['description']
         conclusion['answer'] = 'The evidence records the decision. Its implementation has not been verified.'

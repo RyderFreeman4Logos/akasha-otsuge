@@ -112,6 +112,8 @@ pub struct ContextText {
     pub start: usize,
     pub end: usize,
     pub total_bytes: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub min_bytes_to_advance: Option<usize>,
     pub sha256: String,
     pub truncated: bool,
     pub sources: Vec<crate::domain::SourceSpan>,
@@ -428,6 +430,11 @@ impl<'a> CapturedContext<'a> {
                 start,
                 end,
                 total_bytes: text.len(),
+                min_bytes_to_advance: if end == start {
+                    text[start..].chars().next().map(char::len_utf8)
+                } else {
+                    None
+                },
                 sha256: event.event.text_sha256,
                 truncated: end < text.len(),
                 sources,

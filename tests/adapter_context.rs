@@ -620,22 +620,41 @@ async fn context_reports_missing_history_and_search_never_reads_future_messages(
         ErrorCode::InvalidArgument,
         "do not split UTF-8"
     );
-    let result = context
-        .execute(
-            &permit,
-            ContextRequest::Read {
-                handle,
-                start: 0,
-                max_bytes: 9,
-            },
-        )
-        .await
-        .unwrap();
-    let ContextResponse::Text(text) = result else {
-        panic!("expected text")
-    };
-    assert_eq!(text.text, "retained ");
-    assert!(text.truncated);
+    let original = "retained 中文 original";
+    for (start, max_bytes, expected, min_bytes_to_advance) in [
+        (0, 9, "retained ", None),
+        (9, 1, "", Some(3)),
+        (9, 2, "", Some(3)),
+        (9, 3, "中", None),
+        (original.len(), 1, "", None),
+    ] {
+        let result = context
+            .execute(
+                &permit,
+                ContextRequest::Read {
+                    handle: handle.clone(),
+                    start,
+                    max_bytes,
+                },
+            )
+            .await
+            .unwrap();
+        let ContextResponse::Text(text) = result else {
+            panic!("expected text")
+        };
+        assert_eq!(text.text, expected);
+        assert_eq!(text.end, start + expected.len());
+        assert_eq!(text.truncated, text.end < original.len());
+        let wire = serde_json::to_value(&text).unwrap();
+        assert_eq!(
+            wire.get("min_bytes_to_advance")
+                .map(|v| v.as_u64().unwrap()),
+            min_bytes_to_advance
+        );
+        if expected.is_empty() {
+            assert!(text.sources.is_empty());
+        }
+    }
     store.close().await.unwrap();
 }
 
