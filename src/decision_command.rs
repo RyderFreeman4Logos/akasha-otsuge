@@ -25,7 +25,7 @@ pub(super) async fn finish(
         .as_str()
         .ok_or(Error("PROTOCOL_INVALID"))?
         .to_owned();
-    if checked {
+    if checked || grill {
         response["data"] = json!({"job_id":id});
     }
     let read = ipc::wait_job(timeout, || {
@@ -52,15 +52,15 @@ pub(super) async fn finish(
         }
     })
     .await;
+    if let Ok(reply) = &read
+        && matches!(
+            reply["error"]["code"].as_str(),
+            Some("READ_DENIED" | "SCOPE_DENIED")
+        )
+    {
+        return Ok(reply.clone());
+    }
     if id_field == "sync_job_id" {
-        if let Ok(reply) = &read
-            && matches!(
-                reply["error"]["code"].as_str(),
-                Some("READ_DENIED" | "SCOPE_DENIED")
-            )
-        {
-            return Ok(reply.clone());
-        }
         ipc::update_correction_sync(&mut response["data"], read);
         if let Some(code) = response["data"].get("sync_error") {
             response["error"] = json!({"code":code});
