@@ -8,7 +8,7 @@ use lance_core::cache::{CacheKey, CacheKeySchema, KeyBuilder};
 use lance_io::scheduler::FileScheduler;
 use std::hash::{BuildHasher, RandomState};
 
-use crate::scalar::lance_format::{DetachedIndexBinding, LanceIndexStore};
+use crate::scalar::lance_format::{DetachedIndexBinding, FstScalarBuffer, LanceIndexStore};
 
 const PAGE: usize = 8192;
 // For sub-MiB scalars the native decoded-page cache and complete read are
@@ -63,6 +63,7 @@ impl Verified {
         store: &LanceIndexStore,
         name: &str,
         tokens: &TokenSet,
+        layout: Option<FstScalarBuffer>,
     ) -> Result<Option<Self>> {
         let TokenMap::Fst(map) = &tokens.tokens else {
             return Ok(None);
@@ -78,7 +79,7 @@ impl Verified {
         }
         raw.verify()
             .map_err(|e| Error::index(format!("invalid FST token dictionary checksum: {e}")))?;
-        let Some((start, size, file_size)) = store.fst_scalar_buffer(name).await? else {
+        let Some((start, size, file_size)) = layout else {
             return Ok(None);
         };
         if size != 28 + data.len() as u64 {
@@ -245,10 +246,14 @@ pub(super) async fn load_terms(
         }
     }
 
-    let reader = store.open_index_file(&name).await?;
+    let (reader, layout) = if let Some(lance) = lance {
+        lance.open_native_file(&name, true).await?
+    } else {
+        (store.open_index_file(&name).await?, None)
+    };
     let tokens = TokenSet::load(reader, TokenSetFormat::Fst).await?;
     if let Some(lance) = lance
-        && let Some(dict) = Verified::qualify(lance, &name, &tokens).await?
+        && let Some(dict) = Verified::qualify(lance, &name, &tokens, layout).await?
     {
         cache.insert_with_key(&VerifiedKey, Arc::new(dict)).await;
         let ids: Vec<_> = terms.into_iter().map(|term| tokens.get(term)).collect();

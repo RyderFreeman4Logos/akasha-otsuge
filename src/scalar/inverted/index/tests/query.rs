@@ -1835,6 +1835,33 @@ async fn exact_segment_statistics_preserves_new_term_df_after_evicting_native_pa
 }
 
 #[tokio::test]
+async fn exact_statistics_qualifies_with_file_metadata_cache_disabled() {
+    let metadata = Arc::new(LanceCache::no_cache());
+    let witnesses = LanceCache::with_capacity(64 << 10);
+    let store = Arc::new(LanceIndexStore::with_format_version(
+        Arc::new(ObjectStore::memory()),
+        "uncached-fst".into(),
+        metadata.clone(),
+        lance_file::version::ConcreteFileVersion::V2_2,
+    ));
+    write_large_dictionary_fixture(&store).await;
+    let word = synthetic_dictionary_term(7);
+    let tokens = Arc::new(Tokens::new(vec![word.clone()], DocType::Text));
+    let result = InvertedIndex::exact_segment_statistics_with_witness_cache(
+        store,
+        &metadata,
+        &witnesses,
+        tokens,
+        &FtsSearchParams::new(),
+        0,
+    )
+    .await
+    .unwrap();
+    assert_eq!(result.scorer.token_docs[&word], 1);
+    assert_eq!(witnesses.size().await, 1);
+}
+
+#[tokio::test]
 async fn exact_statistics_reject_known_dictionary_corruption() {
     use std::io::{Seek, SeekFrom, Write};
     let directory = tempfile::tempdir().unwrap();

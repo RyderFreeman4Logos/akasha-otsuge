@@ -112,6 +112,9 @@ impl DetachedIndexBinding {
     }
 }
 
+/// Start and length of the scalar buffer plus its enclosing file length.
+pub(crate) type FstScalarBuffer = (u64, u64, u64);
+
 impl LanceIndexStore {
     pub(crate) fn detached_binding(&self) -> DetachedIndexBinding {
         DetachedIndexBinding {
@@ -120,57 +123,129 @@ impl LanceIndexStore {
         }
     }
 
+    /// Capture the scalar layout from the same reader before erasing its concrete
+    /// type. A data-page read can evict its footer from the shared metadata cache.
+    pub(crate) async fn open_native_file(
+        &self,
+        name: &str,
+        inspect_fst: bool,
+    ) -> Result<(Arc<dyn IndexReader>, Option<FstScalarBuffer>)> {
+        let wrap_current = |reader: CurrentFileReader| {
+            let layout = if inspect_fst {
+                Self::fst_scalar_buffer(reader.metadata())
+            } else {
+                None
+            };
+            (
+                Arc::new(CurrentIndexReader(reader)) as Arc<dyn IndexReader>,
+                layout,
+            )
+        };
+        let path = self.index_file_path(name)?;
+        // Use cached file size if available, otherwise unknown (requires HEAD call)
+        let cached_size = self
+            .file_sizes
+            .get(name)
+            .map(|&size| CachedFileSize::new(size))
+            .unwrap_or_else(CachedFileSize::unknown);
+        let file_scheduler = self
+            .scheduler
+            .open_file_with_priority(&path, self.io_priority, &cached_size)
+            .await?;
+        let options = FileReaderOptions::default();
+        let metadata_key = IndexFileMetadataKey { path: &path };
+
+        // Fast path: the file's metadata was decoded by an earlier open of this
+        // same (immutable) file. Build the reader from it directly so that no
+        // footer/schema/column-metadata bytes are fetched again.
+        if let Some(metadata) = self.metadata_cache.get_with_key(&metadata_key).await {
+            let io = Arc::new(
+                LanceEncodingsIo::new(file_scheduler).with_read_chunk_size(options.read_chunk_size),
+            );
+            let reader = CurrentFileReader::try_open_with_file_metadata(
+                io,
+                path,
+                None,
+                Arc::<DecoderPlugins>::default(),
+                metadata,
+                &self.metadata_cache,
+                options,
+            )
+            .await?;
+            return Ok(wrap_current(reader));
+        }
+
+        match versions::open_self_described_reader(
+            file_scheduler,
+            Arc::<DecoderPlugins>::default(),
+            &self.metadata_cache,
+            options,
+        )
+        .await?
+        {
+            OpenedFileReader::V1 { .. } => {
+                // Legacy files are not cached; they are opened through the v1
+                // reader which has its own (manifest-based) metadata handling.
+                let reader = V1FileReader::try_new_self_described(
+                    &self.object_store,
+                    &path,
+                    Some(&self.metadata_cache),
+                )
+                .await?;
+                Ok((Arc::new(V1IndexReader(reader)), None))
+            }
+            OpenedFileReader::Current(reader) => {
+                self.metadata_cache
+                    .insert_with_key(&metadata_key, reader.metadata().clone())
+                    .await;
+                Ok(wrap_current(reader))
+            }
+        }
+    }
+
     /// Resolve a token sidecar in this immutable index directory. Only the
     /// singleton, non-null, uncompressed v2.2 LargeBinary layout is eligible.
-    pub(crate) async fn fst_scalar_buffer(&self, name: &str) -> Result<Option<(u64, u64, u64)>> {
+    fn fst_scalar_buffer(meta: &CachedFileMetadata) -> Option<FstScalarBuffer> {
         use lance_encoding::decoder::PageEncoding;
         use lance_encoding::format::pb21::{ConstantLayout, RepDefLayer, page_layout::Layout};
-        let path = self.index_file_path(name)?;
-        let Some(meta) = self
-            .metadata_cache
-            .get_with_key(&IndexFileMetadataKey { path: &path })
-            .await
-        else {
-            return Ok(None);
-        };
         if meta.version != ConcreteFileVersion::V2_2
             || meta.num_rows != 1
             || meta.column_infos.len() != 3
             || meta.file_schema.fields.len() != 3
         {
-            return Ok(None);
+            return None;
         }
         let field = &meta.file_schema.fields[0];
         if field.name != "_token_fst_bytes"
             || field.nullable
             || field.data_type() != arrow_schema::DataType::LargeBinary
         {
-            return Ok(None);
+            return None;
         }
         let col = &meta.column_infos[0];
         let [page] = col.page_infos.as_ref() else {
-            return Ok(None);
+            return None;
         };
         let PageEncoding::Structural(enc) = &page.encoding else {
-            return Ok(None);
+            return None;
         };
         let expected = Layout::ConstantLayout(ConstantLayout {
             layers: vec![RepDefLayer::RepdefAllValidItem as i32],
             ..Default::default()
         });
         if page.num_rows != 1 || enc.layout.as_ref() != Some(&expected) {
-            return Ok(None);
+            return None;
         }
         let &[(start, size)] = page.buffer_offsets_and_sizes.as_ref() else {
-            return Ok(None);
+            return None;
         };
         if start
             .checked_add(size)
             .is_none_or(|end| end > meta.file_size_bytes)
         {
-            return Ok(None);
+            return None;
         }
-        Ok(Some((start, size, meta.file_size_bytes)))
+        Some((start, size, meta.file_size_bytes))
     }
 
     /// A decoded constant page already holds the complete singleton scalar.
@@ -684,66 +759,7 @@ impl IndexStore for LanceIndexStore {
     }
 
     async fn open_index_file(&self, name: &str) -> Result<Arc<dyn IndexReader>> {
-        let path = self.index_file_path(name)?;
-        // Use cached file size if available, otherwise unknown (requires HEAD call)
-        let cached_size = self
-            .file_sizes
-            .get(name)
-            .map(|&size| CachedFileSize::new(size))
-            .unwrap_or_else(CachedFileSize::unknown);
-        let file_scheduler = self
-            .scheduler
-            .open_file_with_priority(&path, self.io_priority, &cached_size)
-            .await?;
-        let options = FileReaderOptions::default();
-        let metadata_key = IndexFileMetadataKey { path: &path };
-
-        // Fast path: the file's metadata was decoded by an earlier open of this
-        // same (immutable) file. Build the reader from it directly so that no
-        // footer/schema/column-metadata bytes are fetched again.
-        if let Some(metadata) = self.metadata_cache.get_with_key(&metadata_key).await {
-            let io = Arc::new(
-                LanceEncodingsIo::new(file_scheduler).with_read_chunk_size(options.read_chunk_size),
-            );
-            let reader = CurrentFileReader::try_open_with_file_metadata(
-                io,
-                path,
-                None,
-                Arc::<DecoderPlugins>::default(),
-                metadata,
-                &self.metadata_cache,
-                options,
-            )
-            .await?;
-            return Ok(Arc::new(CurrentIndexReader(reader)));
-        }
-
-        match versions::open_self_described_reader(
-            file_scheduler,
-            Arc::<DecoderPlugins>::default(),
-            &self.metadata_cache,
-            options,
-        )
-        .await?
-        {
-            OpenedFileReader::V1 { .. } => {
-                // Legacy files are not cached; they are opened through the v1
-                // reader which has its own (manifest-based) metadata handling.
-                let reader = V1FileReader::try_new_self_described(
-                    &self.object_store,
-                    &path,
-                    Some(&self.metadata_cache),
-                )
-                .await?;
-                Ok(Arc::new(V1IndexReader(reader)))
-            }
-            OpenedFileReader::Current(reader) => {
-                self.metadata_cache
-                    .insert_with_key(&metadata_key, reader.metadata().clone())
-                    .await;
-                Ok(Arc::new(CurrentIndexReader(reader)))
-            }
-        }
+        Ok(self.open_native_file(name, false).await?.0)
     }
 
     async fn copy_index_file(&self, name: &str, dest_store: &dyn IndexStore) -> Result<IndexFile> {
