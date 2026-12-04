@@ -3292,7 +3292,7 @@ dependencies = [
 [[package]]
 name = "lance-index"
 version = "13.0.0"
-source = "git+https://github.com/RyderFreeman4Logos/akasha-otsuge.git?rev=a49001da8ceeacc37d23eaf573df359128ece37d#a49001da8ceeacc37d23eaf573df359128ece37d"
+source = "git+https://github.com/RyderFreeman4Logos/akasha-otsuge.git?rev=0e69f89eb4bcf62ae3e4486640e88b190f279c68#0e69f89eb4bcf62ae3e4486640e88b190f279c68"
 dependencies = [
  "arc-swap",
  "arrow",
