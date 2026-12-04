@@ -131,7 +131,9 @@ mod tests {
         });
         let mut turn = None;
         let mut ids = ["waiting".to_string(), "first".to_string()];
-        admitted.choose(&mut ids, &occupied, 2, &mut turn);
+        admitted
+            .choose(&mut ids, &occupied, 2, &mut turn, || unreachable!())
+            .unwrap();
         assert_eq!(ids, ["first", "waiting"]);
 
         let arrivals = Arc::new(MixedQueue {
@@ -143,15 +145,21 @@ mod tests {
             "later".to_string(),
             "newest".to_string(),
         ];
-        arrivals.choose(&mut ids, &occupied, 2, &mut turn);
+        arrivals
+            .choose(&mut ids, &occupied, 2, &mut turn, || unreachable!())
+            .unwrap();
         assert_eq!(ids, ["waiting", "later", "newest"]);
 
         let mut turn = None;
         let full = names(&["running", "first"]);
         let mut ids = ["waiting".to_string(), "first".to_string()];
-        admitted.choose(&mut ids, &full, 2, &mut turn);
+        admitted
+            .choose(&mut ids, &full, 2, &mut turn, || unreachable!())
+            .unwrap();
         let mut ids = ["waiting".to_string(), "later".to_string()];
-        arrivals.choose(&mut ids, &occupied, 2, &mut turn);
+        arrivals
+            .choose(&mut ids, &occupied, 2, &mut turn, || unreachable!())
+            .unwrap();
         assert_eq!(ids, ["waiting", "later"]);
 
         let mut ids = [
@@ -159,10 +167,23 @@ mod tests {
             "maintenance".to_string(),
             "first".to_string(),
         ];
-        admitted.choose(&mut ids, &occupied, 2, &mut None);
+        admitted
+            .choose(&mut ids, &occupied, 2, &mut None, || {
+                Ok(vec!["maintenance".into()])
+            })
+            .unwrap();
+        assert_eq!(ids, ["waiting", "maintenance", "first"]);
+        // Freeze the search's cohort on a full queue without reading the active
+        // list to decide a promotion that cannot run yet.
+        let full = names(&["running", "other"]);
+        admitted
+            .choose(&mut ids, &full, 2, &mut None, || unreachable!())
+            .unwrap();
         assert_eq!(ids, ["waiting", "maintenance", "first"]);
         let mut ids = ["waiting".to_string(), "first".to_string()];
-        admitted.choose(&mut ids, &occupied, 1, &mut None);
+        admitted
+            .choose(&mut ids, &occupied, 1, &mut None, || unreachable!())
+            .unwrap();
         assert_eq!(ids, ["waiting", "first"]);
     }
 
@@ -202,7 +223,8 @@ mod tests {
             .admission
             .lock()
             .await
-            .choose(&mut ids, &owned, 2, &mut turn);
+            .choose(&mut ids, &owned, 2, &mut turn, || unreachable!())
+            .unwrap();
         assert_eq!(ids, ["waiting", "later"]);
         service.storage.close().await.unwrap();
     }
@@ -352,6 +374,73 @@ mod tests {
         assert_eq!(claimant.await.unwrap().as_deref(), Some("waiting"));
         assert!(service.job("capture").unwrap().1.started_at_ms.is_none());
         service.storage.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_removed_job_in_a_scan_does_not_hide_an_eligible_capture() {
+        for (capture, refresh) in [(true, true), (false, true), (false, false)] {
+            let (root, service, binding) =
+                fixture("removed-scan-job", "[runtime]\nmax_concurrent_jobs=2\n").await;
+            for id in ["running", "waiting"] {
+                service
+                    .submit_retrieval(
+                        id.into(),
+                        crate::retrieval::Request::Search {
+                            query: "needle".into(),
+                            scope: binding.scope.clone(),
+                        },
+                    )
+                    .await
+                    .unwrap();
+            }
+            if capture {
+                service
+                    .submit("removed".into(), binding.clone(), root.0.join("file"))
+                    .await
+                    .unwrap();
+            } else {
+                service
+                    .submit_retrieval("removed".into(), crate::retrieval::Request::Sync)
+                    .await
+                    .unwrap();
+            }
+            service
+                .submit("ready".into(), binding.clone(), root.0.join("file"))
+                .await
+                .unwrap();
+            assert!(service.claim("running", 0).await.unwrap());
+            let mut ids = service.active().unwrap().1;
+            assert_eq!(ids, ["running", "waiting", "removed", "ready"]);
+            let mut turn = None;
+            let full = BTreeSet::from(["running".into(), "finishing".into()]);
+            assert!(
+                service
+                    .claim_next(&mut ids.clone()[1..], &full, &mut false, &mut turn)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(turn.as_ref().is_some_and(|(search, _)| search == "waiting"));
+            service.cancel_job("removed".into()).await.unwrap();
+            if refresh {
+                service
+                    .submit("later".into(), binding, root.0.join("file"))
+                    .await
+                    .unwrap();
+            }
+            let one = BTreeSet::from(["running".into()]);
+            assert_eq!(
+                service
+                    .claim_next(&mut ids[1..], &one, &mut false, &mut turn)
+                    .await
+                    .unwrap()
+                    .as_deref(),
+                Some("ready")
+            );
+            assert!(service.job("waiting").unwrap().1.started_at_ms.is_none());
+            assert_eq!(service.job("removed").unwrap().1.state, "cancelled");
+            service.storage.close().await.unwrap();
+        }
     }
 
     #[tokio::test]
@@ -1579,7 +1668,8 @@ impl MixedQueue {
         owned: &BTreeSet<String>,
         cap: usize,
         turn: &mut CaptureTurn,
-    ) {
+        active_ids: impl FnOnce() -> Result<Vec<String>>,
+    ) -> Result<()> {
         if self.captures.is_empty()
             || cap < 2
             || owned.len() + 1 < cap
@@ -1587,30 +1677,40 @@ impl MixedQueue {
             || !self.searches.contains(&ids[0])
             || turn.as_ref().is_some_and(|(search, _)| search != &ids[0])
         {
-            return;
+            return Ok(());
         }
         // Freeze the eligible arrivals even if every slot is still occupied. A
         // worker may finish after this search has been inspected in the scan.
         let (_, cohort) = turn.get_or_insert_with(|| (ids[0].clone(), Arc::clone(self)));
-        if owned.is_disjoint(&self.searches) || !owned.is_disjoint(&self.captures) {
-            return;
+        if owned.len() >= cap
+            || owned.is_disjoint(&self.searches)
+            || !owned.is_disjoint(&self.captures)
+        {
+            return Ok(());
         }
         // An ordinary search is already running. Let one waiting capture use the
         // last slot, without passing an older model, maintenance, or other job.
-        for next in 1..ids.len() {
-            if owned.contains(&ids[next]) {
-                continue;
-            }
-            if self.captures.contains(&ids[next]) {
-                if cohort.captures.contains(&ids[next]) {
-                    ids[..=next].rotate_right(1);
+        let Some(next) =
+            (1..ids.len()).find(|&i| !owned.contains(&ids[i]) && self.captures.contains(&ids[i]))
+        else {
+            return Ok(());
+        };
+        if cohort.captures.contains(&ids[next]) {
+            let mut others = ids[1..next]
+                .iter()
+                .filter(|id| !owned.contains(*id) && !self.searches.contains(*id));
+            if let Some(first) = others.next() {
+                // A cancellation followed by admission can remove an id from
+                // the hints after this scan copied its queue. Only live jobs
+                // before this capture can block its turn.
+                let active = active_ids()?;
+                if active.contains(first) || others.any(|id| active.contains(id)) {
+                    return Ok(());
                 }
-                return;
             }
-            if !self.searches.contains(&ids[next]) {
-                return;
-            }
+            ids[..=next].rotate_right(1);
         }
+        Ok(())
     }
 }
 
@@ -2438,7 +2538,7 @@ impl Service {
             .runtime
             .max_concurrent_jobs
             .min(MAX_RUNNING);
-        hints.choose(ids, owned, cap, turn);
+        hints.choose(ids, owned, cap, turn, || Ok(self.active()?.1))?;
         let id = std::mem::take(&mut ids[0]);
         let started = self
             .claim_locked(&id, owned.len(), &hints, &snapshot, earlier_waiter, turn)
