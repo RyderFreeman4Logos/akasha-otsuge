@@ -19,24 +19,30 @@ pub async fn wait_job<F: Future<Output = Result<Value>> + Send>(
 ) -> Result<Value> {
     let deadline = tokio::time::Instant::now() + timeout;
     let mut delay = Duration::from_millis(100);
-    loop {
-        let mut response = read().await?;
-        if response.get("error").is_some() {
-            return Ok(response);
-        }
-        match response["data"]["state"].as_str() {
-            Some("succeeded" | "failed" | "cancelled") => return Ok(response),
-            Some("queued" | "running") => (),
-            _ => return Err(Error("PROTOCOL_INVALID")),
+    let mut last_pending = json!({});
+    while let Ok(result) = tokio::time::timeout_at(deadline, read()).await {
+        match result {
+            Ok(response) => match (response.get("error"), response["data"]["state"].as_str()) {
+                (Some(error), _) if error["code"] == "RESOURCE_BUSY" => (),
+                (Some(_), _) | (None, Some("succeeded" | "failed" | "cancelled")) => {
+                    return Ok(response);
+                }
+                (None, Some("queued" | "running")) => last_pending = response,
+                _ => return Err(Error("PROTOCOL_INVALID")),
+            },
+            // A follow-up read can be repeated after its own transport deadline.
+            Err(Error("IPC_TIMEOUT" | "RESOURCE_BUSY")) => (),
+            Err(error) => return Err(error),
         }
         let now = tokio::time::Instant::now();
-        if now >= deadline {
-            response["error"] = json!({"code":"WAIT_TIMEOUT"});
-            return Ok(response);
-        }
         tokio::time::sleep_until(deadline.min(now + delay)).await;
+        if tokio::time::Instant::now() >= deadline {
+            break;
+        }
         delay = (delay * 2).min(Duration::from_secs(2));
     }
+    last_pending["error"] = json!({"code":"WAIT_TIMEOUT"});
+    Ok(last_pending)
 }
 
 /// Project a grant-checked search onto the fields used by decision clients.

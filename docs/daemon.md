@@ -68,7 +68,8 @@ available. A queued job whose running record is too large stays queued until
 space returns or its original queue deadline expires. If a running job cannot
 save its result under pressure, it can finish with `RESOURCE_BUSY`. Its
 recovery, cancellation and terminal records can use the headroom. Inspect the
-job state before resubmission. These
+job state before resubmission. When a followed decision or Grill job records
+this terminal failure, the CLI exits with status 1 and reports the job error. These
 checks measure available blocks at admission. A native indexing window,
 table maintenance or another writer can still exhaust the volume later.
 

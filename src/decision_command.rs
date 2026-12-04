@@ -25,7 +25,7 @@ pub(super) async fn finish(
         .as_str()
         .ok_or(Error("PROTOCOL_INVALID"))?
         .to_owned();
-    if checked {
+    if checked || grill {
         response["data"] = json!({"job_id":id});
     }
     let read = ipc::wait_job(timeout, || {
@@ -52,15 +52,15 @@ pub(super) async fn finish(
         }
     })
     .await;
+    if let Ok(reply) = &read
+        && matches!(
+            reply["error"]["code"].as_str(),
+            Some("READ_DENIED" | "SCOPE_DENIED")
+        )
+    {
+        return Ok(reply.clone());
+    }
     if id_field == "sync_job_id" {
-        if let Ok(reply) = &read
-            && matches!(
-                reply["error"]["code"].as_str(),
-                Some("READ_DENIED" | "SCOPE_DENIED")
-            )
-        {
-            return Ok(reply.clone());
-        }
         ipc::update_correction_sync(&mut response["data"], read);
         if let Some(code) = response["data"].get("sync_error") {
             response["error"] = json!({"code":code});
@@ -99,6 +99,24 @@ pub(super) async fn finish(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn busy_exit_distinguishes_admission_from_a_terminal_job() {
+        let busy = json!({"code":"RESOURCE_BUSY"});
+        assert_eq!(response_exit_code(&json!({"error":busy})), 4);
+        assert_eq!(
+            response_exit_code(&json!({"data":{"sync_state":"not_queued"},"error":busy})),
+            4
+        );
+        for field in ["state", "sync_state"] {
+            for state in ["failed", "cancelled"] {
+                assert_eq!(
+                    response_exit_code(&json!({"data":{(field):state},"error":busy})),
+                    1
+                );
+            }
+        }
+    }
 
     #[test]
     fn correction_follow_errors_preserve_the_receipt_and_last_known_state() {
