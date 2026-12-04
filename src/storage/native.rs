@@ -9,6 +9,8 @@ type CloseResult = std::result::Result<(), surrealkv::Error>;
 
 pub(super) struct PinnedTree {
     tree: Arc<Tree>,
+    #[cfg(test)]
+    pub(super) runtime: tokio::runtime::Handle,
     pub(super) root: Root,
     close: mpsc::Sender<oneshot::Sender<CloseResult>>,
 }
@@ -48,7 +50,10 @@ impl PinnedTree {
                             return;
                         }
                     };
-                    if initialized.send(Ok(tree.clone())).is_ok() {
+                    let opened = tree.clone();
+                    #[cfg(test)]
+                    let opened = (opened, tokio::runtime::Handle::current());
+                    if initialized.send(Ok(opened)).is_ok() {
                         while let Some(reply) = requests.recv().await {
                             let _ = reply.send(tree.close().await);
                         }
@@ -64,8 +69,12 @@ impl PinnedTree {
         let tree = ready
             .recv()
             .map_err(|_| StorageError::new("STORAGE_OPEN_FAILED"))??;
+        #[cfg(test)]
+        let (tree, runtime) = tree;
         Ok(Arc::new(Self {
             tree,
+            #[cfg(test)]
+            runtime,
             root: root.clone(),
             close,
         }))
