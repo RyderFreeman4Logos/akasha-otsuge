@@ -46,7 +46,7 @@ enum JobInput {
 }
 
 const MAX_ACTIVE: usize = 256;
-const MAX_RUNNING: usize = 16;
+pub(super) const MAX_RUNNING: usize = 16;
 const MAX_ATTEMPTS: u32 = 3;
 
 #[cfg(test)]
@@ -94,11 +94,13 @@ mod tests {
             operations: Mutex::new(JoinSet::new()),
             last_config: Mutex::new(None),
             stop: Notify::new(),
-            work: Notify::new(),
+            scheduler_wake: Notify::new(),
+            job_changed: Notify::new(),
             stopping: std::sync::atomic::AtomicBool::new(false),
             reopen_ready: std::sync::atomic::AtomicBool::new(false),
             instance: "new-daemon".into(),
             providers: crate::provider::Client::new().unwrap(),
+            native_index_slots: Arc::new(Semaphore::new(MAX_RUNNING)),
             runner_slots: Arc::new(Semaphore::new(16)),
             notification_slots: Arc::new(Semaphore::new(1)),
             search_index: Mutex::default(),
@@ -117,6 +119,28 @@ mod tests {
             "scope":scope,"stream":"stream","coverage":"available_payloads"
         })).unwrap();
         (service, binding)
+    }
+
+    #[tokio::test]
+    async fn a_read_observer_cannot_consume_the_schedulers_pending_wakeup() {
+        let (_root, service, binding) = fixture("scheduler-wakeup", "").await;
+        service
+            .submit_retrieval(
+                "observed".into(),
+                crate::retrieval::Request::Search {
+                    query: "needle".into(),
+                    scope: binding.scope,
+                },
+            )
+            .await
+            .unwrap();
+        // Submission signalled work before the scheduler began waiting.
+        use futures::FutureExt;
+        assert!(service.model_cancelled("observed").now_or_never().is_none());
+        assert!(
+            service.scheduler_wake.notified().now_or_never().is_some(),
+            "scheduler wake was lost"
+        );
     }
 
     #[tokio::test]
@@ -2382,7 +2406,7 @@ impl Service {
             tokio::select! {
                 Some(result)=notifications.join_next(),if !notifications.is_empty()=>{result.map_err(|_|Error("JOB_ERROR"))??;},
                 Some(result)=running.join_next(),if !running.is_empty()=>{let (id,result)=result.map_err(|_|Error("JOB_ERROR"))?;owned.remove(&id);result?;},
-                _=self.work.notified()=>{},
+                _=self.scheduler_wake.notified()=>{},
                 _=tick.tick()=>{},
             }
         }

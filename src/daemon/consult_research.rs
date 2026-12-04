@@ -64,7 +64,7 @@ pub(super) struct ResearchSelection {
 }
 
 pub(super) struct Research<'a> {
-    service: &'a Service,
+    service: &'a Arc<Service>,
     id: &'a str,
     invocation: Invocation,
     config: Arc<crate::config::Snapshot<()>>,
@@ -98,7 +98,7 @@ pub(super) struct Research<'a> {
 
 impl<'a> Research<'a> {
     pub fn new(
-        service: &'a Service,
+        service: &'a Arc<Service>,
         id: &'a str,
         invocation: Invocation,
         config: Arc<crate::config::Snapshot<()>>,

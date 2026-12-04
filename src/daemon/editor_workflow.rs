@@ -178,7 +178,11 @@ impl Service {
                 .is_some_and(|r| r.get("editor_checkpoint").is_some())
     }
 
-    pub(super) async fn editor_result(&self, id: &str, workflow: &Deadline) -> Result<Value> {
+    pub(super) async fn editor_result(
+        self: &Arc<Self>,
+        id: &str,
+        workflow: &Deadline,
+    ) -> Result<Value> {
         let (initial_revision, original, plan, config, invocation) = {
             let _guard = self.admission.lock().await;
             let (revision, job) = self.job(id)?;

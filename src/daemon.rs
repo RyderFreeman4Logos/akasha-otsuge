@@ -125,11 +125,13 @@ struct Service {
     operations: Mutex<JoinSet<()>>,
     last_config: Mutex<Option<(String, serde_json::Value)>>,
     stop: Notify,
-    work: Notify,
+    scheduler_wake: Notify,
+    job_changed: Notify,
     stopping: std::sync::atomic::AtomicBool,
     reopen_ready: std::sync::atomic::AtomicBool,
     instance: String,
     providers: crate::provider::Client,
+    native_index_slots: Arc<Semaphore>,
     runner_slots: Arc<Semaphore>,
     notification_slots: Arc<Semaphore>,
     search_index: Mutex<crate::retrieval::IndexCache>,
@@ -142,8 +144,8 @@ struct Service {
 }
 impl Service {
     fn wake_jobs(&self) {
-        self.work.notify_waiters();
-        self.work.notify_one();
+        self.job_changed.notify_waiters();
+        self.scheduler_wake.notify_one();
     }
     async fn operation(
         &self,
@@ -183,6 +185,12 @@ impl Service {
                     .get_or_insert(Error("JOB_ERROR"));
             }
         }
+        // Cancelled clients may already have left their native reads to finish.
+        let _drained = self
+            .native_index_slots
+            .acquire_many(jobs::MAX_RUNNING as u32)
+            .await
+            .expect("the native index semaphore stays open");
         self.search_index.lock().await.published.take();
         if let Err(error) = self.storage.close().await {
             first_error.lock().unwrap().get_or_insert(error.into());
@@ -785,11 +793,13 @@ async fn open_service(
         operations: Mutex::new(JoinSet::new()),
         last_config: Mutex::new(last_config),
         stop: Notify::new(),
-        work: Notify::new(),
+        scheduler_wake: Notify::new(),
+        job_changed: Notify::new(),
         stopping: std::sync::atomic::AtomicBool::new(false),
         reopen_ready: std::sync::atomic::AtomicBool::new(false),
         instance,
         providers,
+        native_index_slots: Arc::new(Semaphore::new(jobs::MAX_RUNNING)),
         runner_slots: Arc::new(Semaphore::new(16)),
         notification_slots: Arc::new(Semaphore::new(1)),
         search_index: Mutex::default(),

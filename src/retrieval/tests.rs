@@ -1201,6 +1201,43 @@ async fn candidate_manifest_detects_missing_data_and_truncated_index_files() {
 }
 
 #[tokio::test]
+async fn segmented_keyword_keeps_postings_separate_across_generations() {
+    let fixture = Fixture::new();
+    let config = fixture.config();
+    let store = Storage::open(&config).await.unwrap();
+    let published = Index::open(&config, &store).await.unwrap();
+    let pending = Index::start_rebuild(&store, "replacement", 1, &|| Ok(()))
+        .await
+        .unwrap();
+    let candidate = Index::open_generation(published.owner.clone(), pending, true)
+        .await
+        .unwrap();
+    let scope = scope();
+    let key = hash(&serde_json::to_vec(&scope).unwrap());
+    for (index, hit) in [(&published, 7), (&candidate, 513)] {
+        for range in [0..512, 512..1024] {
+            let text = range
+                .clone()
+                .map(|row| if row == hit { "juniper" } else { "alder" }.into());
+            append_lexical_texts(index, range, &scope, text).await;
+        }
+        lexical::ensure_indexes(&index.table, 1, true, true, &|| Ok(()))
+            .await
+            .unwrap();
+    }
+    for (index, hit) in [(&published, 7), (&candidate, 513), (&published, 7)] {
+        assert_eq!(
+            keyword::segmented(&index.table, "juniper", &key, 2)
+                .await
+                .unwrap(),
+            Some(vec![(format!("member-{hit}"), hit)])
+        );
+    }
+    drop((candidate, published));
+    store.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn published_and_candidate_share_one_native_session_across_budget_changes() {
     let fixture = Fixture::new();
     let config = fixture.config();
@@ -2389,7 +2426,7 @@ async fn readable_legacy_lexical_segments_recover_without_publishing_partial_rep
 }
 
 #[cfg(target_os = "linux")]
-async fn watch_body_readers(index: &Index, root: &std::path::Path) -> impl FnOnce() {
+async fn watch_body_readers(index: &Index, root: &std::path::Path) -> impl FnOnce() -> usize {
     use lance::index::DatasetIndexExt;
     use rustix::fs::inotify::{self, CreateFlags, ReadFlags, WatchFlags};
     use std::collections::HashSet;
@@ -2428,9 +2465,11 @@ async fn watch_body_readers(index: &Index, root: &std::path::Path) -> impl FnOnc
         let mut reader = inotify::Reader::new(&watches, &mut buf);
         let mut live = HashSet::new();
         let mut visited = HashSet::new();
+        let mut opens = 0;
         loop {
             match reader.next() {
                 Ok(e) if e.events().contains(ReadFlags::OPEN) => {
+                    opens += 1;
                     live.insert(e.wd());
                     visited.insert(e.wd());
                     assert_eq!(
@@ -2449,6 +2488,7 @@ async fn watch_body_readers(index: &Index, root: &std::path::Path) -> impl FnOnc
         }
         assert!(live.is_empty(), "cold query retained FTS segment readers");
         assert_eq!(visited, watched, "cold query skipped an FTS segment");
+        opens
     }
 }
 
@@ -2509,7 +2549,25 @@ async fn cold_scoped_keyword_matches_native_global_bm25_across_segments() {
         .unwrap()
         .unwrap();
     #[cfg(target_os = "linux")]
-    verify_readers();
+    assert_eq!(
+        verify_readers(),
+        11,
+        "six statistics readers and five in-scope scoring readers"
+    );
+    assert_eq!(index.keyword(query, &own, 20).await.unwrap(), got);
+    drop(index);
+    let index = Index::open(&config, &store).await.unwrap();
+    #[cfg(target_os = "linux")]
+    let verify_readers = watch_body_readers(&index, &fixture.0).await;
+    let foreign_hits = index.keyword(query, &foreign, 20).await.unwrap();
+    #[cfg(target_os = "linux")]
+    assert_eq!(
+        verify_readers(),
+        7,
+        "six statistics readers and one in-scope scoring reader"
+    );
+    assert!(!foreign_hits.is_empty() && foreign_hits.iter().all(|r| !got.contains(r)));
+    assert_eq!(index.keyword(query, &own, 2).await.unwrap().len(), 2);
     assert_eq!(got.len(), 20);
     assert_native_bm25(&index, query, &key, &got).await;
     assert!(
@@ -2641,6 +2699,16 @@ async fn cold_scoped_keyword_matches_native_global_bm25_across_segments() {
             .unwrap(),
         vec![("member-3072".into(), 3072)]
     );
+    let previous = index.keyword(query, &own, 20).await.unwrap();
+    let retracted = &previous[0];
+    index
+        .table
+        .delete(&format!("revision = {}", retracted.1))
+        .await
+        .unwrap();
+    let current = index.keyword(query, &own, 20).await.unwrap();
+    assert!(!current.contains(retracted));
+    assert_native_bm25(&index, query, &key, &current).await;
     // A legacy table without scope index details keeps the normal native query path.
     index.table.drop_index("scope_idx").await.unwrap();
     assert!(

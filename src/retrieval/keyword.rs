@@ -172,12 +172,19 @@ pub(super) async fn segmented(
         return Ok(Some(Vec::new()));
     }
 
-    let cache = LanceCache::no_cache();
+    // Share detached posting metadata and row IDs within the session's existing byte budget.
+    // Store-bound FTS readers still close after each segment.
+    let cache = dataset
+        .session()
+        .file_metadata_cache()
+        .with_key_prefix("akasha-segmented-fts")
+        .with_key_prefix(dataset.uri());
     let params = Arc::new(FtsSearchParams::new().with_limit(Some(limit)));
     let mut tokens = None;
     let mut tail_tokenizer = None;
     let mut global = MemBM25Scorer::new(0, 0, Default::default());
     let mut deleted = None;
+    let mut matching = Vec::new();
     // BM25 document frequencies and average length come from the whole indexed corpus.
     for segment in &body {
         let index = open_body(&dataset, segment, &cache).await?;
@@ -194,6 +201,16 @@ pub(super) async fn segmented(
             .bm25_base_scorer(tokens, &params, None)
             .await
             .map_err(index_error)?;
+        // Stable row IDs do not encode their physical fragment.
+        if stats.token_docs.values().any(|df| *df > 0)
+            && (dataset.manifest().uses_stable_row_ids()
+                || segment
+                    .fragment_bitmap
+                    .as_ref()
+                    .is_none_or(|ids| ids.iter().any(|id| allowed.get(&id).is_some())))
+        {
+            matching.push(segment);
+        }
         global.total_tokens = global
             .total_tokens
             .checked_add(stats.total_tokens)
@@ -225,7 +242,7 @@ pub(super) async fn segmented(
     let filter = Arc::new(filter);
     filter.wait_for_ready().await.map_err(index_error)?;
     let mut best = Vec::new();
-    for segment in &body {
+    for segment in matching {
         let index = open_body(&dataset, segment, &cache).await?;
         let docs = index
             .bm25_search_documents(

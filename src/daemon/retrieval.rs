@@ -114,6 +114,24 @@ impl Service {
         code.map_or(Ok(()), |code| Err(crate::storage::StorageError::new(code)))
     }
 
+    async fn native_index_slot(
+        &self,
+        id: &str,
+        workflow: &Deadline,
+    ) -> Result<tokio::sync::OwnedSemaphorePermit> {
+        let _guard = self.admission.lock().await;
+        self.authorize_index_work(id, workflow)?;
+        let config = self.config.pin();
+        let max = config.resolved().config().runtime.max_concurrent_jobs;
+        if MAX_RUNNING - self.native_index_slots.available_permits() >= max {
+            return Err(Error("RESOURCE_BUSY"));
+        }
+        self.native_index_slots
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| Error("RESOURCE_BUSY"))
+    }
+
     async fn finish_rebuild(
         &self,
         id: &str,
@@ -143,7 +161,7 @@ impl Service {
         Ok(())
     }
 
-    async fn retrieval_result(&self, id: &str, workflow: &Deadline) -> Result<Value> {
+    async fn retrieval_result(self: &Arc<Self>, id: &str, workflow: &Deadline) -> Result<Value> {
         let (plan, config, target, vector_generation) = {
             let _guard = self.admission.lock().await;
             let (_, job) = self.job(id)?;
@@ -159,19 +177,22 @@ impl Service {
                 job.retrieval_vector_config_generation,
             )
         };
-        let builder = if matches!(plan, RetrievalRequest::Sync | RetrievalRequest::Rebuild) {
+        let _maintenance = if matches!(plan, RetrievalRequest::Sync | RetrievalRequest::Rebuild) {
+            let acquire = async {
+                let builder = self.index_builder.lock().await;
+                let slot = self.native_index_slot(id, workflow).await?;
+                self.storage
+                    .check_index_space(&config.resolved().config().paths.data_dir)?;
+                Ok::<_, Error>((builder, slot))
+            };
             Some(tokio::select! {
-                guard=self.index_builder.lock()=>guard,
+                guards=acquire=>guards?,
                 code=self.model_cancelled(id)=>return Err(Error(code)),
                 _=tokio::time::sleep(workflow.remaining())=>return Err(Error("WORKFLOW_TIMEOUT")),
             })
         } else {
             None
         };
-        if builder.is_some() {
-            self.storage
-                .check_index_space(&config.resolved().config().paths.data_dir)?;
-        }
         let pending = match &plan {
             RetrievalRequest::Rebuild => {
                 let mut owned = self
