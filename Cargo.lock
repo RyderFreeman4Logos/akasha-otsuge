@@ -2987,8 +2987,7 @@ dependencies = [
 [[package]]
 name = "lance"
 version = "13.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0e8dc0a0759fa0fcdbb970eec48ade5d02dbbd255147ff1f7b06d402d2f86b97"
+source = "git+https://github.com/RyderFreeman4Logos/akasha-otsuge.git?rev=06baac605e540acb39955a7d6781838f1ce4af70#06baac605e540acb39955a7d6781838f1ce4af70"
 dependencies = [
  "arc-swap",
  "arrow",
