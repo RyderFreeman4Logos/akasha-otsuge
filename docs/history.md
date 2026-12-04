@@ -36,6 +36,9 @@ State's limit bounds examined memberships, not just emitted active rows. Future
 or retired memberships can produce an empty page **with a next cursor**; only a
 missing next cursor indicates the end of that range. Oversized first items return
 `RESULT_TOO_LARGE`, and callers needing a complete result must consume all pages.
+The store can skip contiguous membership keys that an earlier page already
+proved have no active members at the same scope and commit point. It retains
+up to 128 such ranges in memory for one query. Reopening the store clears them.
 Cursors bind operation, memory/scope and commit range; they survive restart and
 later writes. They are query positions, not authentication capabilities.
 

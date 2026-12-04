@@ -1,11 +1,9 @@
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use tokio::sync::Mutex;
 
 use super::{Result, Storage, StorageError, layout};
 use crate::config::ResolvedConfig;
@@ -212,7 +210,7 @@ impl Storage {
         }
         let store = Self {
             tree: Self::open_tree(config, &root)?,
-            writer: Arc::new(Mutex::new(())),
+            writer: Default::default(),
             root: root.path(),
             budget_mib: config.config().runtime.memory_budget_mib,
         };
@@ -226,7 +224,7 @@ impl Storage {
         detach_links(&store.root.join("kv"))?;
         let store = Self {
             tree: Self::open_tree(config, &store.tree.root)?,
-            writer: Arc::new(Mutex::new(())),
+            writer: Default::default(),
             root: store.root,
             budget_mib: config.config().runtime.memory_budget_mib,
         };

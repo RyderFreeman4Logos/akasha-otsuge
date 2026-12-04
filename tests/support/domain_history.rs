@@ -1353,3 +1353,194 @@ async fn current_receipt_rechecks_wall_clock_validity_but_history_remains_readab
     domain.prepare_recall(&reader(), &historical).await.unwrap();
     store.close().await.unwrap();
 }
+
+#[tokio::test]
+async fn sparse_state_reuses_empty_pages_at_one_read_point() {
+    async fn scan(
+        domain: &Domain<'_>,
+        at: u64,
+        mut cursor: Option<StateCursor>,
+    ) -> (Vec<(String, u64)>, usize, usize, Option<StateCursor>) {
+        let mut rows = Vec::new();
+        let mut pages = 0;
+        let mut examined = 0;
+        let mut first_next = None;
+        loop {
+            let page = domain
+                .state(&reader(), &scope(), at, cursor.as_ref(), budget(4))
+                .await
+                .unwrap();
+            assert_eq!(page.read_seq, at);
+            assert!(page.data.items.len() <= page.data.examined && page.data.examined <= 4);
+            assert!(page.data.examined > 0 || page.data.next.is_none());
+            examined += page.data.examined;
+            pages += 1;
+            for item in page.data.items {
+                let revision = item.memory.revision;
+                assert_eq!(item.memory.record.draft.scope, scope());
+                assert_eq!(item.memory.record.lifecycle, Lifecycle::Active);
+                rows.push((revision.key.id, revision.commit_seq));
+            }
+            if pages == 1 {
+                first_next = page.data.next.clone();
+            }
+            if page.data.next.is_none() {
+                break;
+            }
+            assert_ne!(page.data.next, cursor);
+            cursor = page.data.next;
+        }
+        (rows, pages, examined, first_next)
+    }
+
+    let fixture = Fixture::new();
+    let store = fixture.open().await;
+    let domain = Domain::new(&store);
+    let permission = grant(&domain).await;
+    let mut expected = Vec::new();
+    for name in ["then-a", "then-b", "then-retired"] {
+        let request = fact(&domain, name, name).await;
+        domain
+            .propose(
+                &request,
+                &agent(Origin::Extraction),
+                &policy(ReviewMode::Automatic),
+            )
+            .await
+            .unwrap();
+        if name != "then-retired" {
+            expected.push((name.to_string(), store.sequence().unwrap()));
+        }
+    }
+    let at = review_action(
+        &domain,
+        "then-retired",
+        ReviewAction::Reject,
+        "historical-retirement",
+    )
+    .await;
+    for index in 0..120 {
+        let name = format!("later-{index:03}");
+        let req = fact(&domain, &name, &name).await;
+        domain
+            .propose(
+                &req,
+                &agent(Origin::Extraction),
+                &policy(ReviewMode::Automatic),
+            )
+            .await
+            .unwrap();
+    }
+    use sha2::{Digest, Sha256};
+    expected.sort_by_key(|(name, _)| Sha256::digest(name.as_bytes()));
+    let (cold, cold_pages, cold_keys, old_cursor) = scan(&domain, at, None).await;
+    assert_eq!(cold, expected);
+    assert_eq!((cold_pages, cold_keys), (31, 123));
+    let cursor = old_cursor.unwrap();
+
+    let (warm, warm_pages, warm_keys, _) = scan(&domain, at, None).await;
+    assert_eq!(warm, expected);
+    eprintln!(
+        "sparse state cold pages={cold_pages} keys={cold_keys}, warm pages={warm_pages} keys={warm_keys}"
+    );
+    assert!(warm_pages <= 4 && warm_keys <= 12);
+    let continued = scan(&domain, at, Some(cursor.clone())).await.0;
+    // The first cold page contained only future keys. Insert another ID strictly
+    // inside that particular proven range while the store and its cache stay open.
+    let new_id = "after-cache-015";
+    let position = serde_json::to_value(&cursor).unwrap();
+    let upper = position["after"]
+        .as_str()
+        .unwrap()
+        .rsplit('/')
+        .next()
+        .unwrap();
+    let upper_byte = u8::from_str_radix(&upper[..2], 16).unwrap();
+    assert!(Sha256::digest(new_id.as_bytes())[0] < upper_byte);
+    assert!(
+        expected
+            .iter()
+            .all(|(id, _)| Sha256::digest(id.as_bytes())[0] > upper_byte)
+    );
+
+    // A malformed cursor sorts inside the proven prefix but still fails admission.
+    let mut forged = position.clone();
+    forged["after"] = json!(position["after"].as_str().unwrap().trim_end_matches(upper));
+    let forged: StateCursor = serde_json::from_value(forged).unwrap();
+    assert_eq!(
+        domain
+            .state(&reader(), &scope(), at, Some(&forged), budget(4))
+            .await
+            .unwrap_err()
+            .code,
+        "INVALID_CURSOR"
+    );
+    for future in [store.sequence().unwrap() + 1, u64::MAX] {
+        assert_eq!(
+            domain
+                .state(&reader(), &scope(), future, None, budget(4))
+                .await
+                .unwrap_err()
+                .code,
+            "INVALID_READ_POINT"
+        );
+    }
+    let later = fact(&domain, new_id, new_id).await;
+    domain
+        .propose(
+            &later,
+            &agent(Origin::Extraction),
+            &policy(ReviewMode::Automatic),
+        )
+        .await
+        .unwrap();
+    let after_insert = scan(&domain, at, None).await;
+    assert_eq!(after_insert.0, expected);
+    assert_eq!((after_insert.1, after_insert.2), (warm_pages, warm_keys));
+    let backup = fixture.0.join("state-checkpoint");
+    store.checkpoint(&backup).await.unwrap();
+    store.close().await.unwrap();
+
+    let reopened = fixture.open().await;
+    let domain = Domain::new(&reopened);
+    assert_eq!(scan(&domain, at, Some(cursor.clone())).await.0, continued);
+    let now = reopened.sequence().unwrap();
+    let current = scan(&domain, now, None).await.0;
+    assert_eq!(current.len(), 123);
+    assert!(
+        current
+            .iter()
+            .any(|(id, revision)| id == new_id && *revision == now)
+    );
+    assert_eq!(scan(&domain, at, None).await.0, expected);
+    domain
+        .set_read_grant("revoke", "reader", None, Some(permission), 3)
+        .await
+        .unwrap();
+    assert_eq!(
+        domain
+            .state(&reader(), &scope(), at, None, budget(4))
+            .await
+            .unwrap_err()
+            .code,
+        "READ_DENIED"
+    );
+    reopened.close().await.unwrap();
+    let config = resolve(
+        "",
+        None,
+        "",
+        &Paths {
+            data_dir: fixture.0.join("restored"),
+            socket_path: fixture.0.join("restored.sock"),
+        },
+    )
+    .unwrap();
+    let restored = Storage::restore(&config, &backup).await.unwrap();
+    let domain = Domain::new(&restored);
+    let (restored_rows, pages, keys, _) = scan(&domain, at, None).await;
+    assert_eq!(restored_rows, expected);
+    assert_eq!((pages, keys), (31, 124));
+    assert_eq!(scan(&domain, at, Some(cursor)).await.0, continued);
+    restored.close().await.unwrap();
+}
