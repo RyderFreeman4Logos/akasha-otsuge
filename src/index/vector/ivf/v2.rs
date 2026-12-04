@@ -1242,12 +1242,14 @@ impl<S: IvfSubIndex + 'static, Q: Quantization> IVFIndex<S, Q> {
             }
             Ok::<_, Error>(())
         };
-        let entry = if let Some(projection) = &self.flat_row_ids {
+        // These two capabilities are known before the mask is ready. Full reads can
+        // overlap filter initialization whenever a sparse gather is inapplicable.
+        let entry = if let Some(projection) = &self.flat_row_ids
+            && !pre_filter.is_empty()
+            && !pre_filter.needs_partition_row_ids()
+        {
             wait.await?;
-            if !pre_filter.is_empty()
-                && !pre_filter.needs_partition_row_ids()
-                && let Some(allow) = pre_filter.mask().allow_list()
-            {
+            if let Some(allow) = pre_filter.mask().allow_list() {
                 if let Some(full) = self
                     .index_cache
                     .get_with_key(&IVFPartitionKey::<S, Q>::new(id))
