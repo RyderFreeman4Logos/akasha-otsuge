@@ -100,6 +100,7 @@ use crate::{prefilter::PreFilter, scalar::inverted::iter::take_fst_keys};
 use std::str::FromStr;
 
 mod cache;
+mod detached;
 mod doc_set;
 mod flat_search;
 mod format;
@@ -116,6 +117,7 @@ mod search_candidates;
 mod token_set;
 
 pub use cache::*;
+pub use detached::DetachedExactSearch;
 pub use doc_set::*;
 pub use flat_search::*;
 pub use format::*;

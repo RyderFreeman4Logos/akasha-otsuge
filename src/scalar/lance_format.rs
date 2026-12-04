@@ -95,7 +95,35 @@ impl DeepSizeOf for LanceIndexStore {
     }
 }
 
+pub(crate) struct DetachedIndexBinding {
+    objects: std::sync::Weak<ObjectStore>,
+    directory: Path,
+}
+
+impl DetachedIndexBinding {
+    pub(crate) fn matches(&self, store: &dyn IndexStore) -> bool {
+        store
+            .as_any()
+            .downcast_ref::<LanceIndexStore>()
+            .is_some_and(|other| {
+                self.objects.ptr_eq(&Arc::downgrade(&other.object_store))
+                    && self.directory == other.index_dir
+            })
+    }
+}
+
 impl LanceIndexStore {
+    pub(crate) fn detached_binding(&self) -> DetachedIndexBinding {
+        DetachedIndexBinding {
+            objects: Arc::downgrade(&self.object_store),
+            directory: self.index_dir.clone(),
+        }
+    }
+
+    pub(crate) fn binding_bytes(&self) -> usize {
+        self.index_dir.as_ref().len()
+    }
+
     /// Create a new index store at the given directory
     pub fn new(
         object_store: Arc<ObjectStore>,

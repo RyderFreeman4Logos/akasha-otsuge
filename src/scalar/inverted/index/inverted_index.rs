@@ -439,6 +439,15 @@ impl InvertedIndex {
     where
         Self: Sized,
     {
+        Self::load_for_search(store, frag_reuse_index, index_cache, None).await
+    }
+
+    pub(super) async fn load_for_search(
+        store: Arc<dyn IndexStore>,
+        frag_reuse_index: Option<Arc<dyn RowIdRemapper>>,
+        index_cache: &LanceCache,
+        detached: Option<&DetachedExactSearch>,
+    ) -> Result<Arc<Self>> {
         // for new index format, there is a metadata file and multiple partitions,
         // each partition is a separate index containing tokens, inverted list and docs.
         // for old index format, there is no metadata file, and it's just like a single partition
@@ -479,6 +488,9 @@ impl InvertedIndex {
                     RoaringBitmap::new()
                 };
 
+                if let Some(plan) = detached {
+                    plan.check_partitions(&partitions, token_set_format, format_version)?;
+                }
                 let format = token_set_format;
                 let partitions = partitions.into_iter().enumerate().map(|(priority, id)| {
                     let store = store.with_io_priority(priority as u64);
@@ -487,7 +499,17 @@ impl InvertedIndex {
                         index_cache.with_key_prefix(format!("part-{}", id).as_str());
                     let token_set_format = format;
                     async move {
-                        Result::Ok(Arc::new(
+                        let partition = if let Some(plan) = detached {
+                            InvertedPartition::open_postings_and_documents(
+                                store,
+                                id,
+                                None,
+                                &index_cache_for_part,
+                                token_set_format,
+                                plan.partition_terms(id)?,
+                            )
+                            .await?
+                        } else {
                             InvertedPartition::load(
                                 store,
                                 id,
@@ -495,8 +517,9 @@ impl InvertedIndex {
                                 &index_cache_for_part,
                                 token_set_format,
                             )
-                            .await?,
-                        ))
+                            .await?
+                        };
+                        Result::Ok(Arc::new(partition))
                     }
                 });
                 let partitions = stream::iter(partitions)
@@ -536,6 +559,7 @@ impl InvertedIndex {
                     deleted_fragments,
                 }))
             }
+            Err(e) if detached.is_some() => Err(e),
             Err(_) => {
                 // old index format
                 Self::load_legacy_index(store, frag_reuse_index, index_cache).await

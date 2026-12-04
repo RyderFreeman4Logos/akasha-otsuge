@@ -1436,6 +1436,10 @@ impl DeepSizeOf for PartitionDocuments {
 }
 
 impl PartitionDocuments {
+    pub(super) fn has_remapping(&self) -> bool {
+        self.remapper.is_some() || self.batch_remapper.is_some()
+    }
+
     pub(crate) fn try_new(
         store: Arc<dyn IndexStore>,
         path: String,

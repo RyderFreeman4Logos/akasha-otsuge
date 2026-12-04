@@ -858,6 +858,25 @@ impl InvertedPartition {
     ) -> Result<Self> {
         let token_file = store.open_index_file(&token_file_path(id)).await?;
         let tokens = TokenSet::load(token_file, token_set_format).await?;
+        Self::open_postings_and_documents(
+            store,
+            id,
+            frag_reuse_index,
+            index_cache,
+            token_set_format,
+            tokens,
+        )
+        .await
+    }
+
+    pub(super) async fn open_postings_and_documents(
+        store: Arc<dyn IndexStore>,
+        id: u64,
+        frag_reuse_index: Option<Arc<dyn RowIdRemapper>>,
+        index_cache: &LanceCache,
+        token_set_format: TokenSetFormat,
+        tokens: TokenSet,
+    ) -> Result<Self> {
         let invert_list_file = store.open_index_file(&posting_file_path(id)).await?;
         let mut inverted_list = PostingListReader::try_new(invert_list_file, index_cache).await?;
         let docs_path = doc_file_path(id);

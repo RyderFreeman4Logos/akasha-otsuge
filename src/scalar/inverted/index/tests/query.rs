@@ -1750,3 +1750,99 @@ async fn test_phrase_query_reads_legacy_per_doc_positions() {
 
     assert_eq!(row_ids, vec![100]);
 }
+
+#[tokio::test]
+async fn detached_exact_search_reopens_only_the_captured_immutable_segment() {
+    let objects = Arc::new(ObjectStore::memory());
+    let cache = Arc::new(LanceCache::no_cache());
+    let store = Arc::new(LanceIndexStore::new(
+        objects.clone(),
+        "exact".into(),
+        cache.clone(),
+    ));
+    let foreign = Arc::new(LanceIndexStore::new(
+        objects,
+        "foreign".into(),
+        cache.clone(),
+    ));
+    write_pair_partition(&store, 0, &[("alpha", "beta", 2), ("beta", "gamma", 9)]).await;
+    write_pair_partition(
+        &store,
+        7,
+        &[("gamma", "alpha", 21), ("delta", "epsilon", 33)],
+    )
+    .await;
+    write_test_metadata(&store, vec![7, 0], InvertedIndexParams::default()).await;
+    let tokens = Arc::new(Tokens::new(
+        vec!["alpha".into(), "alpha".into(), "missing".into()],
+        DocType::Text,
+    ));
+    let params = Arc::new(FtsSearchParams::new().with_limit(Some(10)));
+    let index = InvertedIndex::load(store.clone(), None, &cache)
+        .await
+        .unwrap();
+    let global = index
+        .bm25_base_scorer(&tokens, &params, None)
+        .await
+        .unwrap();
+    let plan = index.detach_exact_search(tokens.clone(), 8192).unwrap();
+    assert!(
+        index
+            .detach_exact_search(tokens.clone(), plan.size_bytes() - 1)
+            .is_none()
+    );
+    assert!(
+        index
+            .detach_exact_search(tokens.clone(), plan.size_bytes())
+            .is_some()
+    );
+    let oracle = index
+        .bm25_search_documents(
+            tokens,
+            params.clone(),
+            Operator::Or,
+            Arc::new(NoFilter),
+            Arc::new(NoOpMetricsCollector),
+            Some(&global),
+        )
+        .await
+        .unwrap();
+    drop(index);
+    let search = |store: Arc<LanceIndexStore>, params| {
+        plan.search_documents(
+            store,
+            &cache,
+            params,
+            Operator::Or,
+            Arc::new(NoFilter),
+            Arc::new(NoOpMetricsCollector),
+            &global,
+        )
+    };
+    assert!(search(foreign, params.clone()).await.is_err());
+    assert!(
+        search(
+            store.clone(),
+            Arc::new(FtsSearchParams::new().with_fuzziness(Some(1)))
+        )
+        .await
+        .is_err()
+    );
+    let found = search(store.clone(), params.clone()).await.unwrap();
+    let sorted = |docs: Vec<ScoredDoc>| {
+        let mut result = docs
+            .into_iter()
+            .map(|d| (d.row_id, d.score.0.to_bits()))
+            .collect::<Vec<_>>();
+        result.sort();
+        result
+    };
+    let actual = sorted(found);
+    assert_eq!(actual.iter().map(|p| p.0).collect::<Vec<_>>(), [2, 21]);
+    assert_eq!(actual, sorted(oracle));
+    store
+        .delete_index_file(&posting_file_path(7))
+        .await
+        .unwrap();
+    assert!(search(store, params).await.is_err());
+}

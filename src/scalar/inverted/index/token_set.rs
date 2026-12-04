@@ -70,6 +70,20 @@ pub struct TokenSet {
 }
 
 impl TokenSet {
+    // This map is used only by a private exact search with these same terms. Original
+    // posting IDs are retained without serializing a sparse on-disk token dictionary.
+    pub(super) fn exact_terms(terms: &Tokens, ids: &[Option<u32>]) -> Self {
+        let tokens = terms
+            .into_iter()
+            .zip(ids)
+            .filter_map(|(term, id)| id.map(|id| (term.clone(), id)))
+            .collect();
+        Self {
+            tokens: TokenMap::HashMap(tokens),
+            ..Self::default()
+        }
+    }
+
     pub fn into_mut(self) -> Self {
         let tokens = match self.tokens {
             TokenMap::HashMap(map) => map,
