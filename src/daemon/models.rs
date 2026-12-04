@@ -114,7 +114,7 @@ impl Service {
 
     pub(super) async fn model_cancelled(&self, id: &str) -> &'static str {
         loop {
-            let changed = self.work.notified();
+            let changed = self.job_changed.notified();
             tokio::pin!(changed);
             changed.as_mut().enable();
             {

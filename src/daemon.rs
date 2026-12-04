@@ -125,7 +125,8 @@ struct Service {
     operations: Mutex<JoinSet<()>>,
     last_config: Mutex<Option<(String, serde_json::Value)>>,
     stop: Notify,
-    work: Notify,
+    scheduler_wake: Notify,
+    job_changed: Notify,
     stopping: std::sync::atomic::AtomicBool,
     reopen_ready: std::sync::atomic::AtomicBool,
     instance: String,
@@ -142,8 +143,8 @@ struct Service {
 }
 impl Service {
     fn wake_jobs(&self) {
-        self.work.notify_waiters();
-        self.work.notify_one();
+        self.job_changed.notify_waiters();
+        self.scheduler_wake.notify_one();
     }
     async fn operation(
         &self,
@@ -785,7 +786,8 @@ async fn open_service(
         operations: Mutex::new(JoinSet::new()),
         last_config: Mutex::new(last_config),
         stop: Notify::new(),
-        work: Notify::new(),
+        scheduler_wake: Notify::new(),
+        job_changed: Notify::new(),
         stopping: std::sync::atomic::AtomicBool::new(false),
         reopen_ready: std::sync::atomic::AtomicBool::new(false),
         instance,
