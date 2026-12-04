@@ -121,7 +121,7 @@ struct Service {
     config: crate::config::ConfigManager<()>,
     config_path: PathBuf,
     profile: Option<String>,
-    admission: Mutex<Arc<jobs::MixedQueue>>,
+    admission: Mutex<jobs::JobAdmission>,
     operations: Mutex<JoinSet<()>>,
     last_config: Mutex<Option<(String, serde_json::Value)>>,
     stop: Notify,

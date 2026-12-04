@@ -216,20 +216,22 @@ mod tests {
                     .set_fixture_sample(Some((512 * 1024 * 1024, 0)));
                 assert!(!service.memory_available().await);
             }
-            let mut turn = None;
             let mut ids = service.active().unwrap().1;
             let claimed = service
-                .claim_next(&mut ids, 1, &occupied, &mut false, &mut turn)
+                .claim_next(&mut ids, 1, &occupied, &mut false)
                 .await
                 .unwrap();
             if running < cap && !pressure {
                 assert_eq!(claimed.as_deref(), Some("waiting"));
-                assert!(turn.is_none());
+                assert!(service.admission.lock().await.turn.is_none());
                 service.storage.close().await.unwrap();
                 continue;
             }
             assert!(claimed.is_none());
-            assert_eq!(turn.is_some(), running + 1 >= cap);
+            assert_eq!(
+                service.admission.lock().await.turn.is_some(),
+                running + 1 >= cap
+            );
             assert!(service.job("waiting").unwrap().1.started_at_ms.is_none());
 
             service.resources.set_fixture_sample(Some((1024 * 1024, 0)));
@@ -240,11 +242,103 @@ mod tests {
             let mut ids = service.active().unwrap().1;
             assert_eq!(
                 service
-                    .claim_next(&mut ids, 1, &owned, &mut false, &mut turn)
+                    .claim_next(&mut ids, 1, &owned, &mut false)
                     .await
                     .unwrap()
                     .as_deref(),
                 Some("waiting")
+            );
+            assert!(service.job("later").unwrap().1.started_at_ms.is_none());
+            service.storage.close().await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn retiring_the_oldest_search_releases_its_turn_within_the_scan() {
+        for cancelled in [true, false] {
+            let (root, service, binding) =
+                fixture("retired-search", "[runtime]\nmax_concurrent_jobs=2\n").await;
+            for id in ["running", "finishing", "oldest", "successor"] {
+                service
+                    .submit_retrieval(
+                        id.into(),
+                        crate::retrieval::Request::Search {
+                            query: "needle".into(),
+                            scope: binding.scope.clone(),
+                        },
+                    )
+                    .await
+                    .unwrap();
+            }
+            assert!(service.claim("running", 0).await.unwrap());
+            assert!(service.claim("finishing", 1).await.unwrap());
+            let full = BTreeSet::from(["running".into(), "finishing".into()]);
+            let mut ids = service.active().unwrap().1;
+            let mut earlier = false;
+            assert!(
+                service
+                    .claim_next(&mut ids, 2, &full, &mut earlier)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            assert_eq!(
+                service.admission.lock().await.turn.as_ref().unwrap().0,
+                "oldest"
+            );
+            if cancelled {
+                service.cancel_job("oldest".into()).await.unwrap();
+            } else {
+                let (revision, mut old) = service.job("oldest").unwrap();
+                old.queue_deadline_ms = ipc::now_ms().unwrap().saturating_sub(1);
+                service
+                    .save_job(&old, Some(revision), vec![])
+                    .await
+                    .unwrap();
+                assert!(
+                    service
+                        .claim_next(&mut ids, 2, &full, &mut earlier)
+                        .await
+                        .unwrap()
+                        .is_none()
+                );
+                assert_eq!(
+                    service.job("oldest").unwrap().1.error.as_deref(),
+                    Some("QUEUE_TIMEOUT")
+                );
+            }
+            assert_eq!(
+                service.active().unwrap().1,
+                ["running", "finishing", "successor"]
+            );
+            assert!(
+                service
+                    .claim_next(&mut ids, 3, &full, &mut earlier)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            service
+                .submit("later".into(), binding, root.0.join("file"))
+                .await
+                .unwrap();
+            {
+                let _guard = service.admission.lock().await;
+                let (revision, job) = service.job("finishing").unwrap();
+                service
+                    .finish_job(job, revision, "succeeded", None)
+                    .await
+                    .unwrap();
+            }
+            let owned = BTreeSet::from(["running".into()]);
+            let mut ids = service.active().unwrap().1;
+            assert_eq!(
+                service
+                    .claim_next(&mut ids, 1, &owned, &mut false)
+                    .await
+                    .unwrap()
+                    .as_deref(),
+                Some("successor")
             );
             assert!(service.job("later").unwrap().1.started_at_ms.is_none());
             service.storage.close().await.unwrap();
@@ -263,13 +357,12 @@ mod tests {
             .submit("later".into(), binding, root.0.join("file"))
             .await
             .unwrap();
-        let mut turn = None;
         let mut earlier_waiter = false;
         let full = BTreeSet::from(["one".into(), "two".into()]);
         let mut ids = ["maintenance".into(), "later".into()];
         assert!(
             service
-                .claim_next(&mut ids, 0, &full, &mut earlier_waiter, &mut turn)
+                .claim_next(&mut ids, 0, &full, &mut earlier_waiter)
                 .await
                 .unwrap()
                 .is_none()
@@ -278,7 +371,7 @@ mod tests {
         let one = BTreeSet::from(["one".into()]);
         assert!(
             service
-                .claim_next(&mut ids, 1, &one, &mut earlier_waiter, &mut turn)
+                .claim_next(&mut ids, 1, &one, &mut earlier_waiter)
                 .await
                 .unwrap()
                 .is_none()
@@ -325,18 +418,17 @@ mod tests {
                 .unwrap();
             let mut ids = ["waiting".into(), "unready".into(), "ready".into()];
             let owned = BTreeSet::from(["running".into()]);
-            let mut turn = None;
             let mut earlier = false;
             assert!(
                 service
-                    .claim_next(&mut ids, 0, &owned, &mut earlier, &mut turn)
+                    .claim_next(&mut ids, 0, &owned, &mut earlier)
                     .await
                     .unwrap()
                     .is_none()
             );
             assert_eq!(
                 service
-                    .claim_next(&mut ids, 1, &owned, &mut earlier, &mut turn)
+                    .claim_next(&mut ids, 1, &owned, &mut earlier)
                     .await
                     .unwrap()
                     .as_deref(),
@@ -377,9 +469,7 @@ mod tests {
         let mut ids = ["waiting".into(), "capture".into()];
         let owned = BTreeSet::from(["running".into()]);
         let mut earlier = false;
-        let mut turn = None;
-        let mut claimant =
-            Box::pin(service.claim_next(&mut ids, 0, &owned, &mut earlier, &mut turn));
+        let mut claimant = Box::pin(service.claim_next(&mut ids, 0, &owned, &mut earlier));
         std::future::poll_fn(|cx| {
             assert!(std::future::Future::poll(claimant.as_mut(), cx).is_pending());
             std::task::Poll::Ready(())
@@ -434,16 +524,23 @@ mod tests {
             assert!(service.claim("running", 0).await.unwrap());
             let mut ids = service.active().unwrap().1;
             assert_eq!(ids, ["running", "waiting", "removed", "ready"]);
-            let mut turn = None;
             let full = BTreeSet::from(["running".into(), "finishing".into()]);
             assert!(
                 service
-                    .claim_next(&mut ids.clone(), 1, &full, &mut false, &mut turn)
+                    .claim_next(&mut ids.clone(), 1, &full, &mut false)
                     .await
                     .unwrap()
                     .is_none()
             );
-            assert!(turn.as_ref().is_some_and(|(search, _)| search == "waiting"));
+            assert!(
+                service
+                    .admission
+                    .lock()
+                    .await
+                    .turn
+                    .as_ref()
+                    .is_some_and(|(search, _)| search == "waiting")
+            );
             service.cancel_job("removed".into()).await.unwrap();
             if refresh {
                 service
@@ -454,7 +551,7 @@ mod tests {
             let one = BTreeSet::from(["running".into()]);
             assert_eq!(
                 service
-                    .claim_next(&mut ids, 1, &one, &mut false, &mut turn)
+                    .claim_next(&mut ids, 1, &one, &mut false)
                     .await
                     .unwrap()
                     .as_deref(),
@@ -491,11 +588,10 @@ mod tests {
         assert!(service.claim("running", 0).await.unwrap());
         let owned = BTreeSet::from(["running".into()]);
         let mut ids = service.active().unwrap().1;
-        let mut turn = None;
         let mut earlier = false;
         assert!(
             service
-                .claim_next(&mut ids, 1, &owned, &mut earlier, &mut turn)
+                .claim_next(&mut ids, 1, &owned, &mut earlier)
                 .await
                 .unwrap()
                 .is_none()
@@ -510,7 +606,7 @@ mod tests {
 
         assert!(
             service
-                .claim_next(&mut ids, 2, &owned, &mut earlier, &mut turn)
+                .claim_next(&mut ids, 2, &owned, &mut earlier)
                 .await
                 .unwrap()
                 .is_none()
@@ -519,7 +615,7 @@ mod tests {
         let mut fresh = service.active().unwrap().1;
         assert_eq!(
             service
-                .claim_next(&mut fresh, 1, &owned, &mut false, &mut turn)
+                .claim_next(&mut fresh, 1, &owned, &mut false)
                 .await
                 .unwrap()
                 .as_deref(),
@@ -557,7 +653,6 @@ mod tests {
             let owned = BTreeSet::from(["running".into()]);
             let mut ids = service.active().unwrap().1;
             assert_eq!(ids, ["running", "older", "waiting", "capture"]);
-            let mut turn = None;
             let mut earlier = false;
             service
                 .resources
@@ -565,7 +660,7 @@ mod tests {
             assert!(!service.memory_available().await);
             assert!(
                 service
-                    .claim_next(&mut ids, 1, &owned, &mut earlier, &mut turn)
+                    .claim_next(&mut ids, 1, &owned, &mut earlier)
                     .await
                     .unwrap()
                     .is_none()
@@ -579,7 +674,7 @@ mod tests {
             let expected = if cancel { "capture" } else { "waiting" };
             assert_eq!(
                 service
-                    .claim_next(&mut ids, 2, &owned, &mut earlier, &mut turn)
+                    .claim_next(&mut ids, 2, &owned, &mut earlier)
                     .await
                     .unwrap()
                     .as_deref(),
@@ -1794,7 +1889,25 @@ pub(super) struct Job {
 type CaptureTurn = Option<(String, Arc<MixedQueue>)>;
 
 #[derive(Default)]
-pub(super) struct MixedQueue {
+pub(super) struct JobAdmission {
+    kinds: Arc<MixedQueue>,
+    turn: CaptureTurn,
+}
+
+impl JobAdmission {
+    fn release_turn(&mut self, id: &str) {
+        if self
+            .turn
+            .as_ref()
+            .is_some_and(|(protected, _)| protected == id)
+        {
+            self.turn = None;
+        }
+    }
+}
+
+#[derive(Default)]
+struct MixedQueue {
     captures: BTreeSet<String>,
     searches: BTreeSet<String>,
 }
@@ -2146,7 +2259,7 @@ impl Service {
             };
         let service = self.clone();
         self.operation(async move {
-            let mut hints = service.admission.lock().await;
+            let mut admission = service.admission.lock().await;
             if !ipc::identifier(&id) {
                 return Err(Error("INVALID_REQUEST"));
             }
@@ -2207,7 +2320,7 @@ impl Service {
             let (previous, mut ids) = service.active()?;
             // The admission scan already reads every active job. Only retain kinds
             // while captures are present. Claims still read the current durable row.
-            let mixed = binding.is_some() || !hints.captures.is_empty();
+            let mixed = binding.is_some() || !admission.kinds.captures.is_empty();
             let mut kinds = MixedQueue::default();
             let mut queued = 0;
             let mut reserved_bytes = 0;
@@ -2401,7 +2514,7 @@ impl Service {
                 .await?;
             if mixed {
                 kinds.observe(&job);
-                *hints = if kinds.captures.is_empty() {
+                admission.kinds = if kinds.captures.is_empty() {
                     Arc::default()
                 } else {
                     Arc::new(kinds)
@@ -2547,7 +2660,7 @@ impl Service {
     pub(super) async fn cancel_job(self: &Arc<Self>, id: String) -> Result<Value> {
         let service = self.clone();
         self.operation(async move {
-            let _guard = service.admission.lock().await;
+            let mut admission = service.admission.lock().await;
             let (revision, mut job) = service.job(&id)?;
             service.authorize_job(&job)?;
             if !job.terminal() && !job.cancel_requested {
@@ -2556,6 +2669,7 @@ impl Service {
                     service
                         .finish_job(job, revision, "cancelled", Some("CANCELLED"))
                         .await?;
+                    admission.release_turn(&id);
                     job = service.job(&id)?.1;
                 } else {
                     service.save_job(&job, Some(revision), vec![]).await?;
@@ -2603,7 +2717,7 @@ impl Service {
         Ok(())
     }
     pub(super) async fn recover(&self) -> Result<()> {
-        let mut hints = self.admission.lock().await;
+        let mut admission = self.admission.lock().await;
         let mut kinds = MixedQueue::default();
         for id in self.active()?.1 {
             self.require_local_job(&id)?;
@@ -2650,7 +2764,8 @@ impl Service {
             }
             kinds.observe(&job);
         }
-        *hints = if kinds.captures.is_empty() {
+        admission.turn = None;
+        admission.kinds = if kinds.captures.is_empty() {
             Arc::default()
         } else {
             Arc::new(kinds)
@@ -2659,16 +2774,9 @@ impl Service {
     }
     #[cfg(test)]
     async fn claim(&self, id: &str, running: usize) -> Result<bool> {
-        let hints = self.admission.lock().await;
-        self.claim_locked(
-            id,
-            running,
-            &hints,
-            &self.config.pin(),
-            &mut false,
-            &mut None,
-        )
-        .await
+        let mut admission = self.admission.lock().await;
+        self.claim_locked(id, running, &mut admission, &self.config.pin(), &mut false)
+            .await
     }
 
     async fn claim_next(
@@ -2677,12 +2785,11 @@ impl Service {
         index: usize,
         owned: &BTreeSet<String>,
         earlier_waiter: &mut bool,
-        turn: &mut CaptureTurn,
     ) -> Result<Option<String>> {
         if owned.contains(&ids[index]) {
             return Ok(None);
         }
-        let hints = self.admission.lock().await;
+        let mut admission = self.admission.lock().await;
         let snapshot = self.config.pin();
         let cap = snapshot
             .resolved()
@@ -2690,15 +2797,15 @@ impl Service {
             .runtime
             .max_concurrent_jobs
             .min(MAX_RUNNING);
-        hints.choose(ids, index, owned, cap, turn, || Ok(self.active()?.1))?;
+        let JobAdmission { kinds, turn } = &mut *admission;
+        kinds.choose(ids, index, owned, cap, turn, || Ok(self.active()?.1))?;
         let started = self
             .claim_locked(
                 &ids[index],
                 owned.len(),
-                &hints,
+                &mut admission,
                 &snapshot,
                 earlier_waiter,
-                turn,
             )
             .await?;
         // Keep an unclaimed id in the scan so a later promotion still sees it.
@@ -2709,14 +2816,14 @@ impl Service {
         &self,
         id: &str,
         running: usize,
-        hints: &Arc<MixedQueue>,
+        admission: &mut JobAdmission,
         snapshot: &crate::config::Snapshot<()>,
         earlier_waiter: &mut bool,
-        turn: &mut CaptureTurn,
     ) -> Result<bool> {
         self.require_local_job(id)?;
         let (revision, mut job) = self.job(id)?;
         if job.state != "queued" {
+            admission.release_turn(id);
             return Ok(false);
         }
         let now = ipc::now_ms()?;
@@ -2733,10 +2840,12 @@ impl Service {
         };
         if let Some((state, reason)) = reason {
             self.finish_job(job, revision, state, Some(reason)).await?;
+            admission.release_turn(id);
             return Ok(false);
         }
         let runtime = &snapshot.resolved().config().runtime;
         let cap = runtime.max_concurrent_jobs.min(MAX_RUNNING);
+        let JobAdmission { kinds: hints, turn } = admission;
         let last_slot_search = cap >= 2 && running + 1 >= cap && turn.is_none() && job.is_search();
         let mut decline = || {
             // A temporarily ineligible search can first wait with a free last
@@ -2786,7 +2895,10 @@ impl Service {
         job.lease_owner = Some(self.instance.clone());
         job.lease_until_ms = Some(now.saturating_add(30_000));
         match self.save_job(&job, Some(revision), vec![]).await {
-            Ok(()) => Ok(true),
+            Ok(()) => {
+                admission.release_turn(id);
+                Ok(true)
+            }
             Err(Error("RESOURCE_BUSY")) => decline(),
             Err(error) => Err(error),
         }
@@ -3003,7 +3115,6 @@ impl Service {
     pub(super) async fn jobs(self: Arc<Self>) -> Result<()> {
         let mut running = JoinSet::new();
         let mut owned = BTreeSet::new();
-        let mut capture_turn = None;
         let mut notification_after = None;
         let mut notification_scan = 0;
         let mut notifications = JoinSet::new();
@@ -3022,16 +3133,16 @@ impl Service {
                 self.advance_incidents().await?;
                 }
                 let mut ids = {
-                    let mut hints = self.admission.lock().await;
+                    let mut admission = self.admission.lock().await;
                     let ids = self.active()?.1;
-                    if !hints.captures.is_empty() && !ids.iter().any(|id| hints.captures.contains(id)) {
-                        *hints = Arc::default();
+                    if !admission.kinds.captures.is_empty() && !ids.iter().any(|id| admission.kinds.captures.contains(id)) {
+                        admission.kinds = Arc::default();
+                    }
+                    if admission.turn.as_ref().is_some_and(|(protected, _)| !ids.contains(protected)) {
+                        admission.turn = None;
                     }
                     ids
                 };
-                if capture_turn.as_ref().is_some_and(|(protected, _)| !ids.contains(protected)) {
-                    capture_turn = None;
-                }
                 let mut earlier_waiter = false;
                 for index in 0..ids.len() {
                     while let Some(result) = running.try_join_next() {
@@ -3039,10 +3150,7 @@ impl Service {
                         owned.remove(&id);
                         result?;
                     }
-                    if let Some(id) = self.claim_next(&mut ids, index, &owned, &mut earlier_waiter, &mut capture_turn).await? {
-                        if capture_turn.as_ref().is_some_and(|(protected, _)| protected == &id) {
-                            capture_turn = None;
-                        }
+                    if let Some(id) = self.claim_next(&mut ids, index, &owned, &mut earlier_waiter).await? {
                         owned.insert(id.clone());
                         let service = self.clone();
                         running.spawn(async move {
