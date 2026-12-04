@@ -78,8 +78,10 @@ duplicate original writes. The runner records each offer, admitted request,
 outcome and resource sample. If the process stops early, keep its journals
 and reconcile uncertain effects before starting a fresh interval.
 
-Each client keeps its durable retrieval job ID in the journal. If observation
-fails after submission, that client stops dispatching requests. The final report
+Each client keeps its durable retrieval job ID in the journal. After submission
+is acknowledged, a busy `job_show` is polled again for the same job within the
+original completion deadline. If observation fails, that client stops dispatching
+requests. The final report
 lists operations still in flight at the interval boundary and retains their
 eventual outcomes and latency. Each pair of dispatched corrections must share
 one target and base revision and produce one committed revision and one

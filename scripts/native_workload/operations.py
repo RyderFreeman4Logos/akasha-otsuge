@@ -66,9 +66,14 @@ class NativeOperations:
                         break
                     await asyncio.sleep(0.05)
                     polls += 1
-                    job = await self.request(
-                        dict(op="job_show", id=identity), identity + "/observe/" + str(polls)
-                    )
+                    try:
+                        job = await self.request(
+                            dict(op="job_show", id=identity), identity + "/observe/" + str(polls)
+                        )
+                    except OperationError as error:
+                        # The job was acknowledged. Its read-only observation can wait for capacity.
+                        if error.code != "RESOURCE_BUSY":
+                            raise
         except (OperationError, TransportError) as error:
             if not submitted and not getattr(error, "effect_may_have_started", False):
                 raise
