@@ -346,6 +346,87 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_capture_admitted_after_the_scan_is_visible_for_the_last_slot() {
+        for maintenance in [false, true] {
+            let (root, service, binding) =
+                fixture("capture-after-scan", "[runtime]\nmax_concurrent_jobs=2\n").await;
+            for id in ["running", "waiting"] {
+                service
+                    .submit_retrieval(
+                        id.into(),
+                        crate::retrieval::Request::Search {
+                            query: "needle".into(),
+                            scope: binding.scope.clone(),
+                        },
+                    )
+                    .await
+                    .unwrap();
+            }
+            assert!(service.claim("running", 0).await.unwrap());
+            let owned = BTreeSet::from(["running".into()]);
+            let mut scan = service.active().unwrap().1;
+            if maintenance {
+                service
+                    .submit_retrieval("earlier".into(), crate::retrieval::Request::Sync)
+                    .await
+                    .unwrap();
+            }
+            service
+                .submit("fresh".into(), binding.clone(), root.0.join("file"))
+                .await
+                .unwrap();
+            let mut blocked = false;
+            assert!(
+                service
+                    .claim_next(&mut scan, 1, &owned, &mut blocked)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(blocked);
+            assert!(service.job("waiting").unwrap().1.started_at_ms.is_none());
+            let mut scan = service.active().unwrap().1;
+            service
+                .submit("later".into(), binding.clone(), root.0.join("file"))
+                .await
+                .unwrap();
+            let first = service
+                .claim_next(&mut scan, 1, &owned, &mut false)
+                .await
+                .unwrap();
+            if maintenance {
+                assert_eq!(first.as_deref(), Some("waiting"));
+                assert!(service.job("fresh").unwrap().1.started_at_ms.is_none());
+            } else {
+                assert_eq!(first.as_deref(), Some("fresh"));
+                {
+                    let _guard = service.admission.lock().await;
+                    let (revision, job) = service.job("fresh").unwrap();
+                    service
+                        .finish_job(job, revision, "succeeded", None)
+                        .await
+                        .unwrap();
+                }
+                let mut scan = service.active().unwrap().1;
+                service
+                    .submit("newest".into(), binding, root.0.join("file"))
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    service
+                        .claim_next(&mut scan, 1, &owned, &mut false)
+                        .await
+                        .unwrap()
+                        .as_deref(),
+                    Some("waiting")
+                );
+            }
+            assert!(service.job("later").unwrap().1.started_at_ms.is_none());
+            service.storage.close().await.unwrap();
+        }
+    }
+
+    #[tokio::test]
     async fn a_freed_slot_revisits_an_earlier_mixed_waiter() {
         let (root, service, binding) =
             fixture("earlier-mixed-waiter", "[runtime]\nmax_concurrent_jobs=2\n").await;
@@ -1892,6 +1973,7 @@ type CaptureTurn = Option<(String, Arc<MixedQueue>)>;
 pub(super) struct JobAdmission {
     kinds: Arc<MixedQueue>,
     turn: CaptureTurn,
+    capture_since_scan: bool,
 }
 
 impl JobAdmission {
@@ -1921,6 +2003,7 @@ impl MixedQueue {
         }
     }
 
+    // Return true on the first opportunity to share the last slot with a capture.
     fn choose(
         self: &Arc<Self>,
         scan: &mut [String],
@@ -1929,7 +2012,7 @@ impl MixedQueue {
         cap: usize,
         turn: &mut CaptureTurn,
         active_ids: impl FnOnce() -> Result<Vec<String>>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let (inspected, ids) = scan.split_at_mut(index);
         if self.captures.is_empty()
             || cap < 2
@@ -1938,23 +2021,24 @@ impl MixedQueue {
             || !self.searches.contains(&ids[0])
             || turn.as_ref().is_some_and(|(search, _)| search != &ids[0])
         {
-            return Ok(());
+            return Ok(false);
         }
         // Freeze the eligible arrivals even if every slot is still occupied. A
         // worker may finish after this search has been inspected in the scan.
+        let first_turn = turn.is_none();
         let (_, cohort) = turn.get_or_insert_with(|| (ids[0].clone(), Arc::clone(self)));
         if owned.len() >= cap
             || owned.is_disjoint(&self.searches)
             || !owned.is_disjoint(&self.captures)
         {
-            return Ok(());
+            return Ok(false);
         }
         // An ordinary search is already running. Let one waiting capture use the
         // last slot, without passing an older model, maintenance, or other job.
         let Some(next) =
             (1..ids.len()).find(|&i| !owned.contains(&ids[i]) && self.captures.contains(&ids[i]))
         else {
-            return Ok(());
+            return Ok(first_turn);
         };
         if cohort.captures.contains(&ids[next]) {
             let mut others = inspected.iter().chain(&ids[1..next]).filter(|id| {
@@ -1969,12 +2053,12 @@ impl MixedQueue {
                 // before this capture can block its turn.
                 let active = active_ids()?;
                 if active.contains(first) || others.any(|id| active.contains(id)) {
-                    return Ok(());
+                    return Ok(false);
                 }
             }
             ids[..=next].rotate_right(1);
         }
-        Ok(())
+        Ok(first_turn)
     }
 }
 
@@ -2513,6 +2597,7 @@ impl Service {
                 )
                 .await?;
             if mixed {
+                admission.capture_since_scan |= job.binding.is_some();
                 kinds.observe(&job);
                 admission.kinds = if kinds.captures.is_empty() {
                     Arc::default()
@@ -2765,6 +2850,7 @@ impl Service {
             kinds.observe(&job);
         }
         admission.turn = None;
+        admission.capture_since_scan = false;
         admission.kinds = if kinds.captures.is_empty() {
             Arc::default()
         } else {
@@ -2797,8 +2883,19 @@ impl Service {
             .runtime
             .max_concurrent_jobs
             .min(MAX_RUNNING);
-        let JobAdmission { kinds, turn } = &mut *admission;
-        kinds.choose(ids, index, owned, cap, turn, || Ok(self.active()?.1))?;
+        let JobAdmission {
+            kinds,
+            turn,
+            capture_since_scan,
+        } = &mut *admission;
+        if kinds.choose(ids, index, owned, cap, turn, || Ok(self.active()?.1))?
+            && *capture_since_scan
+            && ids.iter().filter(|id| kinds.captures.contains(*id)).count() < kinds.captures.len()
+        {
+            // Revisit this frozen set once with the full queue, including any older
+            // maintenance jobs submitted before the capture missing from this scan.
+            *earlier_waiter = true;
+        }
         let started = self
             .claim_locked(
                 &ids[index],
@@ -2845,7 +2942,9 @@ impl Service {
         }
         let runtime = &snapshot.resolved().config().runtime;
         let cap = runtime.max_concurrent_jobs.min(MAX_RUNNING);
-        let JobAdmission { kinds: hints, turn } = admission;
+        let JobAdmission {
+            kinds: hints, turn, ..
+        } = admission;
         let last_slot_search = cap >= 2 && running + 1 >= cap && turn.is_none() && job.is_search();
         let mut decline = || {
             // A temporarily ineligible search can first wait with a free last
@@ -3135,6 +3234,7 @@ impl Service {
                 let mut ids = {
                     let mut admission = self.admission.lock().await;
                     let ids = self.active()?.1;
+                    admission.capture_since_scan = false;
                     if !admission.kinds.captures.is_empty() && !ids.iter().any(|id| admission.kinds.captures.contains(id)) {
                         admission.kinds = Arc::default();
                     }
