@@ -439,7 +439,7 @@ impl InvertedIndex {
     where
         Self: Sized,
     {
-        Self::load_for_search(store, frag_reuse_index, index_cache, None).await
+        Self::load_for_search(store, frag_reuse_index, index_cache, None, None).await
     }
 
     pub(super) async fn load_for_search(
@@ -447,6 +447,7 @@ impl InvertedIndex {
         frag_reuse_index: Option<Arc<dyn RowIdRemapper>>,
         index_cache: &LanceCache,
         detached: Option<&DetachedExactSearch>,
+        stats_terms: Option<&Tokens>,
     ) -> Result<Arc<Self>> {
         // for new index format, there is a metadata file and multiple partitions,
         // each partition is a separate index containing tokens, inverted list and docs.
@@ -507,6 +508,25 @@ impl InvertedIndex {
                                 &index_cache_for_part,
                                 token_set_format,
                                 plan.partition_terms(id)?,
+                            )
+                            .await?
+                        } else if let Some(terms) =
+                            stats_terms.filter(|_| format == TokenSetFormat::Fst)
+                        {
+                            let tokens = super::sparse::load_terms(
+                                store.as_ref(),
+                                id,
+                                terms,
+                                &index_cache_for_part,
+                            )
+                            .await?;
+                            InvertedPartition::open_postings_and_documents(
+                                store,
+                                id,
+                                frag_reuse_index_clone,
+                                &index_cache_for_part,
+                                format,
+                                tokens,
                             )
                             .await?
                         } else {

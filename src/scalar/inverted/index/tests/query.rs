@@ -1752,6 +1752,71 @@ async fn test_phrase_query_reads_legacy_per_doc_positions() {
 }
 
 #[tokio::test]
+async fn exact_segment_statistics_preserves_new_term_df_after_evicting_native_pages() {
+    let directory = tempfile::tempdir().unwrap();
+    let (objects, path) = ObjectStore::from_uri(directory.path().to_str().unwrap())
+        .await
+        .unwrap();
+    let metadata = Arc::new(LanceCache::with_capacity(4 << 20));
+    let cache = LanceCache::with_capacity(1 << 20);
+    let store = Arc::new(LanceIndexStore::with_format_version(
+        objects.clone(),
+        path,
+        metadata.clone(),
+        lance_file::version::ConcreteFileVersion::V2_2,
+    ));
+    let term = |n: u64| {
+        format!(
+            "{:016x}",
+            n.wrapping_mul(0x9e3779b97f4a7c15).rotate_left(27)
+        )
+    };
+    let words: Vec<_> = (0..16384).map(term).collect();
+    let docs: Vec<_> = words
+        .iter()
+        .enumerate()
+        .map(|(i, word)| ("common", word.as_str(), i as u64))
+        .collect();
+    write_pair_partition(&store, 0, &docs).await;
+    write_test_metadata(&store, vec![0], InvertedIndexParams::default()).await;
+    let first = Arc::new(Tokens::new(vec![term(7)], DocType::Text));
+    let params = FtsSearchParams::new();
+    let initial =
+        InvertedIndex::exact_segment_statistics(store.clone(), &cache, first, &params, 8192)
+            .await
+            .unwrap();
+    assert_eq!(initial.scorer.token_docs[&term(7)], 1);
+    metadata.clear().await;
+    let terms = Arc::new(Tokens::new(
+        vec![term(87), term(14137), term(22222)],
+        DocType::Text,
+    ));
+    objects.io_stats_incremental();
+    let result =
+        InvertedIndex::exact_segment_statistics(store.clone(), &cache, terms.clone(), &params, 0)
+            .await
+            .unwrap();
+    let ranged = objects.io_stats_incremental().read_bytes;
+    assert!(result.plan.is_none());
+    assert_eq!(result.scorer.token_docs[&term(87)], 1);
+    assert_eq!(result.scorer.token_docs[&term(14137)], 1);
+    assert_eq!(result.scorer.token_docs[&term(22222)], 0);
+    metadata.clear().await;
+    objects.io_stats_incremental();
+    let original = InvertedIndex::load(store, None, &cache).await.unwrap();
+    let oracle = original
+        .bm25_base_scorer(&terms, &params, None)
+        .await
+        .unwrap();
+    assert_eq!(result.scorer.token_docs, oracle.token_docs);
+    assert_eq!(result.scorer.num_docs, oracle.num_docs);
+    assert_eq!(result.scorer.total_tokens, oracle.total_tokens);
+    assert_eq!(&result.deleted_fragments, original.deleted_fragments());
+    let full = objects.io_stats_incremental().read_bytes;
+    assert!(ranged < full, "ranged={ranged} full={full}");
+}
+
+#[tokio::test]
 async fn detached_exact_search_reopens_only_the_captured_immutable_segment() {
     let objects = Arc::new(ObjectStore::memory());
     let cache = Arc::new(LanceCache::no_cache());

@@ -120,6 +120,89 @@ impl LanceIndexStore {
         }
     }
 
+    /// Resolve a token sidecar in this immutable index directory. Only the
+    /// singleton, non-null, uncompressed v2.2 LargeBinary layout is eligible.
+    pub(crate) async fn fst_scalar_buffer(&self, name: &str) -> Result<Option<(u64, u64, u64)>> {
+        use lance_encoding::decoder::PageEncoding;
+        use lance_encoding::format::pb21::{ConstantLayout, RepDefLayer, page_layout::Layout};
+        let path = self.index_file_path(name)?;
+        let Some(meta) = self
+            .metadata_cache
+            .get_with_key(&IndexFileMetadataKey { path: &path })
+            .await
+        else {
+            return Ok(None);
+        };
+        if meta.version != ConcreteFileVersion::V2_2
+            || meta.num_rows != 1
+            || meta.column_infos.len() != 3
+            || meta.file_schema.fields.len() != 3
+        {
+            return Ok(None);
+        }
+        let field = &meta.file_schema.fields[0];
+        if field.name != "_token_fst_bytes"
+            || field.nullable
+            || field.data_type() != arrow_schema::DataType::LargeBinary
+        {
+            return Ok(None);
+        }
+        let col = &meta.column_infos[0];
+        let [page] = col.page_infos.as_ref() else {
+            return Ok(None);
+        };
+        let PageEncoding::Structural(enc) = &page.encoding else {
+            return Ok(None);
+        };
+        let expected = Layout::ConstantLayout(ConstantLayout {
+            layers: vec![RepDefLayer::RepdefAllValidItem as i32],
+            ..Default::default()
+        });
+        if page.num_rows != 1 || enc.layout.as_ref() != Some(&expected) {
+            return Ok(None);
+        }
+        let &[(start, size)] = page.buffer_offsets_and_sizes.as_ref() else {
+            return Ok(None);
+        };
+        if start
+            .checked_add(size)
+            .is_none_or(|end| end > meta.file_size_bytes)
+        {
+            return Ok(None);
+        }
+        Ok(Some((start, size, meta.file_size_bytes)))
+    }
+
+    /// A decoded constant page already holds the complete singleton scalar.
+    /// Let the normal decoder serve that cache hit before issuing ranged I/O.
+    pub(crate) async fn fst_scalar_is_resident(&self, name: &str) -> Result<bool> {
+        use lance_encoding::encodings::logical::primitive::{PageCacheView, PageDataCacheKey};
+        let path = self.index_file_path(name)?;
+        let key = PageDataCacheKey {
+            column_index: 0,
+            page_index: 0,
+            view: PageCacheView::Native,
+            target_data_type_tag: Arc::from("LargeBinary"),
+        };
+        Ok(self
+            .metadata_cache
+            .with_key_prefix(path.as_ref())
+            .get_with_key(&key)
+            .await
+            .is_some())
+    }
+
+    pub(crate) async fn open_sparse_file(
+        &self,
+        name: &str,
+        file_size: u64,
+    ) -> Result<lance_io::scheduler::FileScheduler> {
+        let path = self.index_file_path(name)?;
+        self.scheduler
+            .open_file_with_priority(&path, self.io_priority, &CachedFileSize::new(file_size))
+            .await
+    }
+
     pub(crate) fn binding_bytes(&self) -> usize {
         self.index_dir.as_ref().len()
     }

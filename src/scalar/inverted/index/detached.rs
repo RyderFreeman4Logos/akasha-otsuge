@@ -14,7 +14,43 @@ pub struct DetachedExactSearch {
     charged: usize,
 }
 
+/// Native global-statistics contribution and optional second-pass term IDs.
+pub struct ExactSegmentStatistics {
+    pub scorer: MemBM25Scorer,
+    pub deleted_fragments: RoaringBitmap,
+    pub document_granularity: DocumentGranularity,
+    pub plan: Option<DetachedExactSearch>,
+}
+
 impl InvertedIndex {
+    /// Compute native BM25 statistics for one immutable, unremapped segment. After qualifying
+    /// its native token dictionary, exact queries read just the needed FST pages.
+    /// Legacy, fuzzy and unsupported encodings retain the original loader.
+    pub async fn exact_segment_statistics(
+        store: Arc<dyn IndexStore>,
+        cache: &LanceCache,
+        tokens: Arc<Tokens>,
+        params: &FtsSearchParams,
+        max_plan_bytes: usize,
+    ) -> Result<ExactSegmentStatistics> {
+        let exact = !uses_fuzzy_expansion(params.fuzziness);
+        let bounded =
+            exact && tokens.len() <= 16 && tokens.as_ref().into_iter().all(|t| t.len() <= 256);
+        let index =
+            Self::load_for_search(store, None, cache, None, bounded.then_some(&tokens)).await?;
+        let scorer = index.bm25_base_scorer(&tokens, params, None).await?;
+        Ok(ExactSegmentStatistics {
+            scorer,
+            deleted_fragments: index.deleted_fragments().clone(),
+            document_granularity: index.params().get_document_granularity(),
+            plan: if exact {
+                index.detach_exact_search(tokens, max_plan_bytes)
+            } else {
+                None
+            },
+        })
+    }
+
     /// Capture a bounded plan after loading a segment for global BM25 statistics.
     /// Legacy, remapped or unsupported stores and plans over the caller's budget decline.
     pub fn detach_exact_search(
@@ -127,7 +163,7 @@ impl DetachedExactSearch {
                 "detached FTS search requires the same immutable directory and exact terms",
             ));
         }
-        let index = InvertedIndex::load_for_search(store, None, cache, Some(self)).await?;
+        let index = InvertedIndex::load_for_search(store, None, cache, Some(self), None).await?;
         index
             .bm25_search_documents(
                 self.tokens.clone(),

@@ -104,6 +104,8 @@ mod detached;
 mod doc_set;
 mod flat_search;
 mod format;
+mod fst_v3;
+mod sparse;
 mod inverted_index;
 mod partition;
 mod posting_batch_builder;
@@ -117,7 +119,7 @@ mod search_candidates;
 mod token_set;
 
 pub use cache::*;
-pub use detached::DetachedExactSearch;
+pub use detached::{DetachedExactSearch, ExactSegmentStatistics};
 pub use doc_set::*;
 pub use flat_search::*;
 pub use format::*;
