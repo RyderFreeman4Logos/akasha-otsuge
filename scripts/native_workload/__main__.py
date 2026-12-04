@@ -48,7 +48,7 @@ def exact(identity):
         raise RuntimeError("admitted native process exited or changed")
 
 
-def daemon_path(root, path):
+def daemon_path(root, path, *, existing_directory=False):
     # An absolute symlink below /proc/PID/root otherwise jumps to the caller's mounts.
     for _ in range(41):
         resolved = pathlib.Path("/")
@@ -62,9 +62,26 @@ def daemon_path(root, path):
             if entry.is_symlink():
                 path = resolved.parent.joinpath(entry.readlink(), *parts[i + 1 :])
                 break
+            if existing_directory and not entry.is_dir():
+                raise NotADirectoryError(entry)
         else:
             return resolved
     raise ValueError("too many symlinks in daemon storage path")
+
+
+def check_transcript_directory(pid, directory, read_roots):
+    root = pathlib.Path("/proc") / str(pid) / "root"
+    visible = daemon_path(root, directory, existing_directory=True)
+    if not directory.samefile(root / visible.relative_to("/")):
+        raise ValueError("daemon sees a different workload transcript directory")
+    for path in read_roots:
+        try:
+            allowed = daemon_path(root, pathlib.Path(path), existing_directory=True)
+        except (OSError, ValueError):
+            continue  # The daemon also skips roots it cannot canonicalize.
+        if visible.is_relative_to(allowed):
+            return
+    raise ValueError("workload transcript directory is outside daemon access.read_roots")
 
 
 def storage_free_bytes(pid, data):
@@ -473,6 +490,9 @@ async def run(plan_path, config_path, root):
         return group_path
 
     try:
+        check_transcript_directory(
+            plan["daemon"]["pid"], root / "transcripts", effective["config"]["access"]["read_roots"]
+        )
         group_path = await sample(-1)
         async with asyncio.TaskGroup() as running:
             running.create_task(interval())
