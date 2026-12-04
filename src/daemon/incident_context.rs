@@ -191,6 +191,7 @@ impl Research<'_> {
             start,
             end,
             total_bytes: text.len(),
+            min_bytes_to_advance: None,
             sha256,
             truncated: end < text.len(),
             sources: vec![source],
