@@ -1776,7 +1776,7 @@ async fn exact_segment_statistics_preserves_new_term_df_after_evicting_native_pa
         .await
         .unwrap();
     let metadata = Arc::new(LanceCache::with_capacity(4 << 20));
-    let cache = LanceCache::with_capacity(1 << 20);
+    let witnesses = LanceCache::with_capacity(64 << 10);
     let store = Arc::new(LanceIndexStore::with_format_version(
         objects.clone(),
         path,
@@ -1787,10 +1787,16 @@ async fn exact_segment_statistics_preserves_new_term_df_after_evicting_native_pa
     write_large_dictionary_fixture(&store).await;
     let first = Arc::new(Tokens::new(vec![term(7)], DocType::Text));
     let params = FtsSearchParams::new();
-    let initial =
-        InvertedIndex::exact_segment_statistics(store.clone(), &cache, first, &params, 8192)
-            .await
-            .unwrap();
+    let initial = InvertedIndex::exact_segment_statistics_with_witness_cache(
+        store.clone(),
+        &metadata,
+        &witnesses,
+        first,
+        &params,
+        8192,
+    )
+    .await
+    .unwrap();
     assert_eq!(initial.scorer.token_docs[&term(7)], 1);
     metadata.clear().await;
     let terms = Arc::new(Tokens::new(
@@ -1798,10 +1804,16 @@ async fn exact_segment_statistics_preserves_new_term_df_after_evicting_native_pa
         DocType::Text,
     ));
     objects.io_stats_incremental();
-    let result =
-        InvertedIndex::exact_segment_statistics(store.clone(), &cache, terms.clone(), &params, 0)
-            .await
-            .unwrap();
+    let result = InvertedIndex::exact_segment_statistics_with_witness_cache(
+        store.clone(),
+        &metadata,
+        &witnesses,
+        terms.clone(),
+        &params,
+        0,
+    )
+    .await
+    .unwrap();
     let ranged = objects.io_stats_incremental().read_bytes;
     assert!(result.plan.is_none());
     assert_eq!(result.scorer.token_docs[&term(87)], 1);
@@ -1809,7 +1821,7 @@ async fn exact_segment_statistics_preserves_new_term_df_after_evicting_native_pa
     assert_eq!(result.scorer.token_docs[&term(222222)], 0);
     metadata.clear().await;
     objects.io_stats_incremental();
-    let original = InvertedIndex::load(store, None, &cache).await.unwrap();
+    let original = InvertedIndex::load(store, None, &metadata).await.unwrap();
     let oracle = original
         .bm25_base_scorer(&terms, &params, None)
         .await

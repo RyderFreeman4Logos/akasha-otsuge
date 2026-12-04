@@ -447,7 +447,7 @@ impl InvertedIndex {
         frag_reuse_index: Option<Arc<dyn RowIdRemapper>>,
         index_cache: &LanceCache,
         detached: Option<&DetachedExactSearch>,
-        stats_terms: Option<&Tokens>,
+        stats_terms: Option<(&Tokens, &LanceCache)>,
     ) -> Result<Arc<Self>> {
         // for new index format, there is a metadata file and multiple partitions,
         // each partition is a separate index containing tokens, inverted list and docs.
@@ -496,8 +496,8 @@ impl InvertedIndex {
                 let partitions = partitions.into_iter().enumerate().map(|(priority, id)| {
                     let store = store.with_io_priority(priority as u64);
                     let frag_reuse_index_clone = frag_reuse_index.clone();
-                    let index_cache_for_part =
-                        index_cache.with_key_prefix(format!("part-{}", id).as_str());
+                    let partition_key = format!("part-{id}");
+                    let index_cache_for_part = index_cache.with_key_prefix(&partition_key);
                     let token_set_format = format;
                     async move {
                         let partition = if let Some(plan) = detached {
@@ -510,14 +510,14 @@ impl InvertedIndex {
                                 plan.partition_terms(id)?,
                             )
                             .await?
-                        } else if let Some(terms) =
+                        } else if let Some((terms, witnesses)) =
                             stats_terms.filter(|_| format == TokenSetFormat::Fst)
                         {
                             let tokens = super::sparse::load_terms(
                                 store.as_ref(),
                                 id,
                                 terms,
-                                &index_cache_for_part,
+                                &witnesses.with_key_prefix(&partition_key),
                             )
                             .await?;
                             InvertedPartition::open_postings_and_documents(

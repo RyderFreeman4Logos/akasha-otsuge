@@ -33,11 +33,39 @@ impl InvertedIndex {
         params: &FtsSearchParams,
         max_plan_bytes: usize,
     ) -> Result<ExactSegmentStatistics> {
+        Self::exact_segment_statistics_with_witness_cache(
+            store,
+            cache,
+            cache,
+            tokens,
+            params,
+            max_plan_bytes,
+        )
+        .await
+    }
+
+    /// Retain verified FST page hashes in a separately budgeted cache. Both caches
+    /// must be scoped to this immutable index segment; native storage binding is
+    /// also checked on every witness hit.
+    pub async fn exact_segment_statistics_with_witness_cache(
+        store: Arc<dyn IndexStore>,
+        cache: &LanceCache,
+        witness_cache: &LanceCache,
+        tokens: Arc<Tokens>,
+        params: &FtsSearchParams,
+        max_plan_bytes: usize,
+    ) -> Result<ExactSegmentStatistics> {
         let exact = !uses_fuzzy_expansion(params.fuzziness);
         let bounded =
             exact && tokens.len() <= 16 && tokens.as_ref().into_iter().all(|t| t.len() <= 256);
-        let index =
-            Self::load_for_search(store, None, cache, None, bounded.then_some(&tokens)).await?;
+        let index = Self::load_for_search(
+            store,
+            None,
+            cache,
+            None,
+            bounded.then_some((&tokens, witness_cache)),
+        )
+        .await?;
         let scorer = index.bm25_base_scorer(&tokens, params, None).await?;
         Ok(ExactSegmentStatistics {
             scorer,
