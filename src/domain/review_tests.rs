@@ -167,7 +167,12 @@ fn review_crash_keeps_evidence_memory_queue_and_outbox_atomic() {
             "domain::review_tests::review_crash_child",
         );
         runtime().block_on(async {
-            let store = Storage::open(&config(&root)).await.unwrap();
+            let store = Storage::open(&config(&root)).await.unwrap_or_else(|error| {
+                panic!(
+                    "reopening review fixture after {phase} failed: {error}, source: {:?}",
+                    std::error::Error::source(&error)
+                )
+            });
             let domain = Domain::new(&store);
             let receipt = store.receipt("approve").unwrap();
             let committed = receipt.is_some();
