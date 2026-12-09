@@ -347,7 +347,8 @@ pub async fn run() -> Result<()> {
         let actual = scoped_search(&service, id, &scope, task).await;
         match actual {
             Err(Error("INDEX_NOT_READY")) => Some("INDEX_NOT_READY"),
-            _ => return Err(Error("REFERENCE_COLD_STATE_MISMATCH")),
+            Err(other) => return Err(other),
+            Ok(_) => return Err(Error("REFERENCE_COLD_STATE_MISMATCH")),
         }
     } else {
         None
@@ -355,16 +356,48 @@ pub async fn run() -> Result<()> {
     let sync = sync_private_index(&service).await?;
     let after = crate::retrieval::Index::status(&service.storage, snapshot.resolved())?;
     assert!(after.lexical_watermark > 0 && after.lexical_watermark >= before.lexical_watermark);
-    let ready = scoped_search(&service, id, &scope, task).await?;
-    assert!(matches!(ready["status"].as_str(), Some("no_hit" | "found")));
-    assert_eq!(ready["scope"], json!(scope));
-    assert_eq!(ready["model_calls"], json!([]));
-    if seed.is_none() {
-        assert_eq!(ready["status"], "no_hit");
-        assert_eq!(ready["items"], json!([]));
-        assert_eq!(ready["rules"], json!([]));
-    }
-    assert_eq!(ready["coverage"], json!({"complete":true,"gaps":[]}));
+    // A registered Consult stays queued until its actual worker is allowed to run.
+    // The disposable offline preflight alone claims it to exercise caller-bound reads.
+    let ready = if preflight {
+        match scoped_search(&service, id, &scope, task).await {
+            Err(Error("LEASE_LOST")) => {}
+            Err(other) => return Err(other),
+            Ok(_) => return Err(Error("REFERENCE_UNLEASED_SEARCH_MISMATCH")),
+        }
+        let claimed = service
+            .claim_next(
+                &mut [id.to_owned()],
+                0,
+                &BTreeSet::new(),
+                &mut ScanWait::Clear,
+            )
+            .await?;
+        if claimed.as_deref() != Some(id) {
+            return Err(Error("REFERENCE_CONSULT_NOT_CLAIMED"));
+        }
+        let ready = scoped_search(&service, id, &scope, task).await?;
+        assert!(matches!(ready["status"].as_str(), Some("no_hit" | "found")));
+        assert_eq!(ready["scope"], json!(scope));
+        assert_eq!(ready["model_calls"], json!([]));
+        if seed.is_none() {
+            assert_eq!(ready["status"], "no_hit");
+            assert_eq!(ready["items"], json!([]));
+            assert_eq!(ready["rules"], json!([]));
+        }
+        assert_eq!(ready["coverage"], json!({"complete":true,"gaps":[]}));
+        service.cancel_job(id.to_owned()).await?;
+        let _guard = service.admission.lock().await;
+        let (revision, job) = service.job(id)?;
+        assert!(job.cancel_requested && job.lease_owner.as_deref() == Some(&service.instance));
+        service
+            .finish_job(job, revision, "cancelled", Some("CANCELLED"))
+            .await?;
+        Some(ready)
+    } else {
+        None
+    };
+    let state = service.job(id)?.1.state;
+    assert_eq!(state, if preflight { "cancelled" } else { "queued" });
     let runner_admission = if preflight {
         let first = service
             .reserve_runner("caller", snapshot.resolved())
@@ -379,7 +412,8 @@ pub async fn run() -> Result<()> {
     };
     emit(
         json!({"type":"prepared","prior_index_watermark":before.lexical_watermark,"cold_search_error":cold,"before":before,"after":after,"sync":sync,
-        "ready_search":ready,"concurrent_reservations_accepted":runner_admission,
+        "ready_search":ready,"consult_state":state,"unleased_search_error":preflight.then_some("LEASE_LOST"),
+        "concurrent_reservations_accepted":runner_admission,
         "max_concurrent_jobs":snapshot.resolved().config().runtime.max_concurrent_jobs,
         "service_total_budget_mib":snapshot.resolved().config().runtime.memory_limits().service_total_budget_mib}),
     )?;
