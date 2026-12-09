@@ -126,10 +126,14 @@ async def submit(
     assert queued["persisted_hint"] == case["hint"]
     result["queued"] = queued
     prepared = await next_line()
-    assert (
-        prepared["type"] == "prepared"
-        and prepared["ready_search"]["scope"] == case["caller"]["scope"]
-    )
+    assert prepared["type"] == "prepared"
+    if prepared["ready_search"] is not None:
+        assert prepared["ready_search"]["scope"] == case["caller"]["scope"]
+    else:
+        assert not preflight and prepared["consult_state"] == "queued"
+    if preflight and "consult_state" in prepared:
+        assert prepared["consult_state"] == "cancelled"
+        assert prepared["unleased_search_error"] == "LEASE_LOST"
     result["preparation"] = prepared
     if preflight:
         assert (
