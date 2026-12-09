@@ -93,3 +93,96 @@ fn daemon_unavailable_is_explicit_and_bounded() {
     let error: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
     assert_eq!(error["error"]["code"], "DAEMON_UNAVAILABLE");
 }
+
+#[tokio::test(start_paused = true)]
+async fn authorized_job_reads_retry_busy_until_the_original_deadline() {
+    use akasha_otsuge::ipc::wait_job;
+    use serde_json::json;
+    use std::{future::ready, time::Duration};
+
+    let busy = json!({"error":{"code":"RESOURCE_BUSY"}});
+    let timeout = Duration::from_secs(1);
+    for terminal in [
+        json!({"data":{"state":"succeeded"}}),
+        json!({"data":{"state":"failed","error":"RESOURCE_BUSY"}}),
+        json!({"error":{"code":"READ_DENIED"}}),
+    ] {
+        let mut reads = [busy.clone(), terminal.clone()].into_iter();
+        let result = wait_job(timeout, || ready(Ok(reads.next().unwrap())))
+            .await
+            .unwrap();
+        assert_eq!(result, terminal);
+        assert!(reads.next().is_none());
+    }
+    let start = tokio::time::Instant::now();
+    let timed_out = wait_job(timeout, || ready(Ok(busy.clone()))).await.unwrap();
+    assert_eq!(timed_out["error"]["code"], "WAIT_TIMEOUT");
+    assert_eq!(tokio::time::Instant::now() - start, timeout);
+
+    let start = tokio::time::Instant::now();
+    let late = wait_job(timeout, || {
+        let state = if start.elapsed() >= Duration::from_millis(950) {
+            "succeeded"
+        } else {
+            "queued"
+        };
+        ready(Ok(json!({"data":{"state":state}})))
+    })
+    .await
+    .unwrap();
+    assert_eq!(late["data"]["state"], "succeeded");
+    assert!(start.elapsed() < timeout);
+
+    let running = json!({"data":{"state":"running"}});
+    let mut observations = std::iter::once(running.clone()).chain(std::iter::repeat(busy));
+    let timed_out = wait_job(timeout, || ready(Ok(observations.next().unwrap())))
+        .await
+        .unwrap();
+    assert_eq!(timed_out["data"], running["data"]);
+    assert_eq!(timed_out["error"]["code"], "WAIT_TIMEOUT");
+
+    let mut timed_poll = [
+        Ok(running.clone()),
+        Err(akasha_otsuge::ipc::Error("IPC_TIMEOUT")),
+        Ok(json!({"data":{"state":"succeeded"}})),
+    ]
+    .into_iter();
+    let recovered = wait_job(timeout, || ready(timed_poll.next().unwrap()))
+        .await
+        .unwrap();
+    assert_eq!(recovered["data"]["state"], "succeeded");
+    let mut lost = std::iter::once(Ok(running.clone())).chain(std::iter::repeat(Err(
+        akasha_otsuge::ipc::Error("IPC_TIMEOUT"),
+    )));
+    let expired = wait_job(timeout, || ready(lost.next().unwrap()))
+        .await
+        .unwrap();
+    assert_eq!(expired["data"], running["data"]);
+    assert_eq!(expired["error"]["code"], "WAIT_TIMEOUT");
+    let denied = wait_job(timeout, || {
+        ready(Err(akasha_otsuge::ipc::Error("READ_DENIED")))
+    })
+    .await;
+    assert!(matches!(
+        denied,
+        Err(akasha_otsuge::ipc::Error("READ_DENIED"))
+    ));
+
+    let mut polls = 0;
+    let stalled = wait_job(timeout, || {
+        polls += 1;
+        let first = polls == 1;
+        async move {
+            if first {
+                Ok(json!({"data":{"state":"running"}}))
+            } else {
+                std::future::pending().await
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(polls, 2);
+    assert_eq!(stalled["data"]["state"], "running");
+    assert_eq!(stalled["error"]["code"], "WAIT_TIMEOUT");
+}

@@ -94,6 +94,23 @@ Options:
 ";
 const VERSION: &str = concat!("akasha-otsuge ", env!("CARGO_PKG_VERSION"), "\n");
 
+fn response_exit_code(response: &serde_json::Value) -> u8 {
+    match response["error"]["code"].as_str() {
+        None => 0,
+        Some("RESOURCE_BUSY")
+            if !["state", "sync_state"].iter().any(|field| {
+                matches!(
+                    response["data"][*field].as_str(),
+                    Some("failed" | "cancelled")
+                )
+            }) =>
+        {
+            4
+        }
+        Some(_) => 1,
+    }
+}
+
 fn output(bytes: &[u8], stderr: bool) -> Result<()> {
     if stderr {
         io::stderr().lock().write_all(bytes)?;
@@ -989,25 +1006,20 @@ async fn execute(args: Vec<std::ffi::OsString>) -> Result<u8> {
                 response => response?,
             }
         };
-        let response = decision_command::finish(
+        let (response, exit) = decision_command::finish(
             &socket,
             command.as_slice(),
             response,
             resolved.timeouts().workflow,
         )
         .await?;
-        let code = response.get("error").and_then(|e| e["code"].as_str());
-        if replay && code.is_none() {
+        if replay && exit == 0 {
             return Ok(0);
         }
         let mut bytes = serde_json::to_vec(&response)?;
         bytes.push(b'\n');
-        output(&bytes, code.is_some())?;
-        Ok(match code {
-            None => 0,
-            Some("RESOURCE_BUSY") => 4,
-            Some(_) => 1,
-        })
+        output(&bytes, exit != 0)?;
+        Ok(exit)
     } else {
         if socket
             .as_ref()

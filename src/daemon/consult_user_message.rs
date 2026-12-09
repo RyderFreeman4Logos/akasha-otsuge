@@ -1,5 +1,24 @@
 use super::*;
 
+fn native_recall_result(key: &str, read: &Value) -> Result<Value> {
+    let job = &read["data"];
+    let mut result = json!({"job_id":key});
+    if let Some(state) = job["state"].as_str() {
+        result["state"] = json!(state);
+    }
+    if job["state"] == "succeeded" {
+        result["result"] = ipc::checked_decision_result(&job["result"])?;
+    } else if read["error"]["code"] == "WAIT_TIMEOUT" {
+        result["resume_command"] = json!(["akasha-otsuge", "job", "show", key, "--check-selected"]);
+    } else {
+        result["error"] = json!(job["error"].as_str().unwrap_or("JOB_FAILED"));
+        if result["error"] == "INDEX_NOT_READY" {
+            result["message"] = json!(ipc::INDEX_NOT_READY_HELP);
+        }
+    }
+    Ok(result)
+}
+
 impl Service {
     pub(in crate::daemon) async fn run_caller_decision(
         self: &Arc<Self>,
@@ -23,20 +42,7 @@ impl Service {
                 })
                 .await?;
                 self.current_turn_by_id(invocation).await?;
-                let job = &read["data"];
-                let mut result = json!({"job_id":key,"state":job["state"]});
-                if job["state"] == "succeeded" {
-                    result["result"] = ipc::checked_decision_result(&job["result"])?;
-                } else if read["error"]["code"] == "WAIT_TIMEOUT" {
-                    result["resume_command"] =
-                        json!(["akasha-otsuge", "job", "show", key, "--check-selected"]);
-                } else {
-                    result["error"] = json!(job["error"].as_str().unwrap_or("JOB_FAILED"));
-                    if result["error"] == "INDEX_NOT_READY" {
-                        result["message"] = json!(ipc::INDEX_NOT_READY_HELP);
-                    }
-                }
-                Ok(result)
+                native_recall_result(&key, &read)
             }
             crate::adapter::CallerDecision::Grill { project, query } => {
                 self.start_bound_grill(invocation, project, query, key)
@@ -177,5 +183,20 @@ impl Service {
         data.remove("invocation_id");
         data.insert("job_id".into(), json!(id));
         Ok(result)
+    }
+}
+
+#[cfg(test)]
+mod recall_tests {
+    use super::*;
+
+    #[test]
+    fn timeout_before_the_first_job_observation_only_returns_a_resume_handle() {
+        let read = json!({"error":{"code":"WAIT_TIMEOUT"}});
+        let result = native_recall_result("accepted", &read).unwrap();
+        assert_eq!(
+            result,
+            json!({"job_id":"accepted","resume_command":["akasha-otsuge","job","show","accepted","--check-selected"]})
+        );
     }
 }
