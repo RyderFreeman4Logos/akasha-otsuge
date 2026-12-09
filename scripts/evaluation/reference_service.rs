@@ -25,7 +25,7 @@ async fn sync_private_index(service: &Arc<Service>) -> Result<Value> {
     service.submit_retrieval(id.to_owned(), plan).await?;
     // Only the sync may execute here. Starting the full scheduler could start a paid consult.
     let claimed = service
-        .claim_next(&mut [id.to_owned()], 0, &BTreeSet::new(), &mut false)
+        .claim_next(&mut [id.to_owned()], 0, &BTreeSet::new(), &mut ScanWait::Clear)
         .await?;
     if claimed.as_deref() != Some(id) {
         return Err(Error("REFERENCE_SYNC_NOT_CLAIMED"));

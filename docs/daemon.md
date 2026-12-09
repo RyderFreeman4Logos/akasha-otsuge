@@ -65,7 +65,8 @@ slot and before each indexing window. A refused submission returns
 
 Current and historical memory reads, receipt replays, and status remain
 available. A queued job whose running record is too large stays queued until
-space returns or its original queue deadline expires. If a running job cannot
+space returns or its original queue deadline expires. Later jobs with smaller
+running records can still start. If a running job cannot
 save its result under pressure, it can finish with `RESOURCE_BUSY`. Its
 recovery, cancellation and terminal records can use the headroom. Inspect the
 job state before resubmission. These
@@ -175,8 +176,11 @@ waiting captures. When another ordinary search would take the last slot, it
 can yield to captures already admitted when the scheduler first considers the
 oldest waiting search for that slot. An empty set stays empty. Later captures
 wait behind that search, including after a cancellation or a concurrency change.
+A search that temporarily cannot run keeps its eligible captures. Another
+search can still share a slot with captures already waiting for its turn.
 On restart the scheduler determines eligible captures from the recovered queue.
-An earlier queued maintenance, model, or other kind of job keeps its position.
+Capture promotion preserves an earlier queued maintenance, model, or other job.
+After transient pressure clears, an ordinary search can resume in queue order.
 Existing workers keep their slots until they finish.
 
 Running jobs persist lease owner, expiry, attempt and original execution deadline.

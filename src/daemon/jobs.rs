@@ -9,7 +9,7 @@ use crate::storage::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 #[path = "consult.rs"]
 pub(super) mod consult;
 #[path = "extraction.rs"]
@@ -48,6 +48,10 @@ enum JobInput {
 const MAX_ACTIVE: usize = 256;
 pub(super) const MAX_RUNNING: usize = 16;
 const MAX_ATTEMPTS: u32 = 3;
+
+#[cfg(test)]
+#[path = "job_admission_tests.rs"]
+mod admission_tests;
 
 #[cfg(test)]
 mod tests {
@@ -129,7 +133,7 @@ mod tests {
             captures: names(&["first"]),
             searches: names(&["running", "waiting"]),
         });
-        let mut turn = None;
+        let mut turn = CaptureTurns::new();
         let mut ids = ["waiting".to_string(), "first".to_string()];
         admitted
             .choose(&mut ids, 0, &occupied, 2, &mut turn, || unreachable!())
@@ -150,7 +154,7 @@ mod tests {
             .unwrap();
         assert_eq!(ids, ["waiting", "later", "newest"]);
 
-        let mut turn = None;
+        let mut turn = CaptureTurns::new();
         let full = names(&["running", "first"]);
         let mut ids = ["waiting".to_string(), "first".to_string()];
         admitted
@@ -168,7 +172,7 @@ mod tests {
             "first".to_string(),
         ];
         admitted
-            .choose(&mut ids, 0, &occupied, 2, &mut None, || {
+            .choose(&mut ids, 0, &occupied, 2, &mut CaptureTurns::new(), || {
                 Ok(vec!["maintenance".into()])
             })
             .unwrap();
@@ -177,12 +181,26 @@ mod tests {
         // list to decide a promotion that cannot run yet.
         let full = names(&["running", "other"]);
         admitted
-            .choose(&mut ids, 0, &full, 2, &mut None, || unreachable!())
+            .choose(
+                &mut ids,
+                0,
+                &full,
+                2,
+                &mut CaptureTurns::new(),
+                || unreachable!(),
+            )
             .unwrap();
         assert_eq!(ids, ["waiting", "maintenance", "first"]);
         let mut ids = ["waiting".to_string(), "first".to_string()];
         admitted
-            .choose(&mut ids, 0, &occupied, 1, &mut None, || unreachable!())
+            .choose(
+                &mut ids,
+                0,
+                &occupied,
+                1,
+                &mut CaptureTurns::new(),
+                || unreachable!(),
+            )
             .unwrap();
         assert_eq!(ids, ["waiting", "first"]);
     }
@@ -218,18 +236,18 @@ mod tests {
             }
             let mut ids = service.active().unwrap().1;
             let claimed = service
-                .claim_next(&mut ids, 1, &occupied, &mut false)
+                .claim_next(&mut ids, 1, &occupied, &mut ScanWait::Clear)
                 .await
                 .unwrap();
             if running < cap && !pressure {
                 assert_eq!(claimed.as_deref(), Some("waiting"));
-                assert!(service.admission.lock().await.turn.is_none());
+                assert!(service.admission.lock().await.turns.is_empty());
                 service.storage.close().await.unwrap();
                 continue;
             }
             assert!(claimed.is_none());
             assert_eq!(
-                service.admission.lock().await.turn.is_some(),
+                service.admission.lock().await.turns.contains_key("waiting"),
                 running + 1 >= cap
             );
             assert!(service.job("waiting").unwrap().1.started_at_ms.is_none());
@@ -242,7 +260,7 @@ mod tests {
             let mut ids = service.active().unwrap().1;
             assert_eq!(
                 service
-                    .claim_next(&mut ids, 1, &owned, &mut false)
+                    .claim_next(&mut ids, 1, &owned, &mut ScanWait::Clear)
                     .await
                     .unwrap()
                     .as_deref(),
@@ -274,7 +292,7 @@ mod tests {
             assert!(service.claim("finishing", 1).await.unwrap());
             let full = BTreeSet::from(["running".into(), "finishing".into()]);
             let mut ids = service.active().unwrap().1;
-            let mut earlier = false;
+            let mut earlier = ScanWait::Clear;
             assert!(
                 service
                     .claim_next(&mut ids, 2, &full, &mut earlier)
@@ -282,10 +300,7 @@ mod tests {
                     .unwrap()
                     .is_none()
             );
-            assert_eq!(
-                service.admission.lock().await.turn.as_ref().unwrap().0,
-                "oldest"
-            );
+            assert!(service.admission.lock().await.turns.contains_key("oldest"));
             if cancelled {
                 service.cancel_job("oldest".into()).await.unwrap();
             } else {
@@ -334,7 +349,7 @@ mod tests {
             let mut ids = service.active().unwrap().1;
             assert_eq!(
                 service
-                    .claim_next(&mut ids, 1, &owned, &mut false)
+                    .claim_next(&mut ids, 1, &owned, &mut ScanWait::Clear)
                     .await
                     .unwrap()
                     .as_deref(),
@@ -375,7 +390,7 @@ mod tests {
                 .submit("fresh".into(), binding.clone(), root.0.join("file"))
                 .await
                 .unwrap();
-            let mut blocked = false;
+            let mut blocked = ScanWait::Clear;
             assert!(
                 service
                     .claim_next(&mut scan, 1, &owned, &mut blocked)
@@ -383,7 +398,7 @@ mod tests {
                     .unwrap()
                     .is_none()
             );
-            assert!(blocked);
+            assert!(matches!(blocked, ScanWait::Rescan));
             assert!(service.job("waiting").unwrap().1.started_at_ms.is_none());
             let mut scan = service.active().unwrap().1;
             service
@@ -391,7 +406,7 @@ mod tests {
                 .await
                 .unwrap();
             let first = service
-                .claim_next(&mut scan, 1, &owned, &mut false)
+                .claim_next(&mut scan, 1, &owned, &mut ScanWait::Clear)
                 .await
                 .unwrap();
             if maintenance {
@@ -414,7 +429,7 @@ mod tests {
                     .unwrap();
                 assert_eq!(
                     service
-                        .claim_next(&mut scan, 1, &owned, &mut false)
+                        .claim_next(&mut scan, 1, &owned, &mut ScanWait::Clear)
                         .await
                         .unwrap()
                         .as_deref(),
@@ -438,7 +453,7 @@ mod tests {
             .submit("later".into(), binding, root.0.join("file"))
             .await
             .unwrap();
-        let mut earlier_waiter = false;
+        let mut earlier_waiter = ScanWait::Clear;
         let full = BTreeSet::from(["one".into(), "two".into()]);
         let mut ids = ["maintenance".into(), "later".into()];
         assert!(
@@ -448,7 +463,7 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
-        assert!(earlier_waiter);
+        assert!(matches!(earlier_waiter, ScanWait::Waiting(_)));
         let one = BTreeSet::from(["one".into()]);
         assert!(
             service
@@ -499,7 +514,7 @@ mod tests {
                 .unwrap();
             let mut ids = ["waiting".into(), "unready".into(), "ready".into()];
             let owned = BTreeSet::from(["running".into()]);
-            let mut earlier = false;
+            let mut earlier = ScanWait::Clear;
             assert!(
                 service
                     .claim_next(&mut ids, 0, &owned, &mut earlier)
@@ -549,7 +564,7 @@ mod tests {
         let guard = service.admission.lock().await;
         let mut ids = ["waiting".into(), "capture".into()];
         let owned = BTreeSet::from(["running".into()]);
-        let mut earlier = false;
+        let mut earlier = ScanWait::Clear;
         let mut claimant = Box::pin(service.claim_next(&mut ids, 0, &owned, &mut earlier));
         std::future::poll_fn(|cx| {
             assert!(std::future::Future::poll(claimant.as_mut(), cx).is_pending());
@@ -608,20 +623,12 @@ mod tests {
             let full = BTreeSet::from(["running".into(), "finishing".into()]);
             assert!(
                 service
-                    .claim_next(&mut ids.clone(), 1, &full, &mut false)
+                    .claim_next(&mut ids.clone(), 1, &full, &mut ScanWait::Clear)
                     .await
                     .unwrap()
                     .is_none()
             );
-            assert!(
-                service
-                    .admission
-                    .lock()
-                    .await
-                    .turn
-                    .as_ref()
-                    .is_some_and(|(search, _)| search == "waiting")
-            );
+            assert!(service.admission.lock().await.turns.contains_key("waiting"));
             service.cancel_job("removed".into()).await.unwrap();
             if refresh {
                 service
@@ -632,7 +639,7 @@ mod tests {
             let one = BTreeSet::from(["running".into()]);
             assert_eq!(
                 service
-                    .claim_next(&mut ids, 1, &one, &mut false)
+                    .claim_next(&mut ids, 1, &one, &mut ScanWait::Clear)
                     .await
                     .unwrap()
                     .as_deref(),
@@ -669,7 +676,7 @@ mod tests {
         assert!(service.claim("running", 0).await.unwrap());
         let owned = BTreeSet::from(["running".into()]);
         let mut ids = service.active().unwrap().1;
-        let mut earlier = false;
+        let mut earlier = ScanWait::Clear;
         assert!(
             service
                 .claim_next(&mut ids, 1, &owned, &mut earlier)
@@ -696,7 +703,7 @@ mod tests {
         let mut fresh = service.active().unwrap().1;
         assert_eq!(
             service
-                .claim_next(&mut fresh, 1, &owned, &mut false)
+                .claim_next(&mut fresh, 1, &owned, &mut ScanWait::Clear)
                 .await
                 .unwrap()
                 .as_deref(),
@@ -734,7 +741,7 @@ mod tests {
             let owned = BTreeSet::from(["running".into()]);
             let mut ids = service.active().unwrap().1;
             assert_eq!(ids, ["running", "older", "waiting", "capture"]);
-            let mut earlier = false;
+            let mut earlier = ScanWait::Clear;
             service
                 .resources
                 .set_fixture_sample(Some((512 * 1024 * 1024, 0)));
@@ -1967,25 +1974,24 @@ pub(super) struct Job {
     error: Option<String>,
     result: Option<Value>,
 }
-type CaptureTurn = Option<(String, Arc<MixedQueue>)>;
+type CaptureTurns = BTreeMap<String, Arc<MixedQueue>>;
+
+// Claims later in a scan must revisit an earlier ready job if a global
+// admission condition changes. A cancelled waiter releases the next cursor.
+enum ScanWait {
+    Clear,
+    Waiting(String),
+    // An earlier maintenance job deferred under pressure. Ordinary searches may
+    // retry in queue order; captures cannot overtake this job on the same scan.
+    Maintenance(String),
+    Rescan,
+}
 
 #[derive(Default)]
 pub(super) struct JobAdmission {
     kinds: Arc<MixedQueue>,
-    turn: CaptureTurn,
+    turns: CaptureTurns,
     capture_since_scan: bool,
-}
-
-impl JobAdmission {
-    fn release_turn(&mut self, id: &str) {
-        if self
-            .turn
-            .as_ref()
-            .is_some_and(|(protected, _)| protected == id)
-        {
-            self.turn = None;
-        }
-    }
 }
 
 #[derive(Default)]
@@ -2010,24 +2016,21 @@ impl MixedQueue {
         index: usize,
         owned: &BTreeSet<String>,
         cap: usize,
-        turn: &mut CaptureTurn,
+        turns: &mut CaptureTurns,
         active_ids: impl FnOnce() -> Result<Vec<String>>,
     ) -> Result<bool> {
         let (inspected, ids) = scan.split_at_mut(index);
-        if self.captures.is_empty()
-            || cap < 2
-            || owned.len() + 1 < cap
-            || owned.contains(&ids[0])
-            || !self.searches.contains(&ids[0])
-            || turn.as_ref().is_some_and(|(search, _)| search != &ids[0])
-        {
+        if cap < 2 || owned.len() + 1 < cap || owned.contains(&ids[0]) {
             return Ok(false);
         }
-        // Freeze the eligible arrivals even if every slot is still occupied. A
-        // worker may finish after this search has been inspected in the scan.
-        let first_turn = turn.is_none();
-        let (_, cohort) = turn.get_or_insert_with(|| (ids[0].clone(), Arc::clone(self)));
-        if owned.len() >= cap
+        // A cap change can leave a younger turn from a previous scan. Only a
+        // protected search ahead of this cursor can defer freezing its cohort.
+        let first_turn = !turns.contains_key(&ids[0]);
+        if first_turn && !inspected.iter().any(|id| turns.contains_key(id)) {
+            turns.insert(ids[0].clone(), Arc::clone(self));
+        }
+        if self.captures.is_empty()
+            || owned.len() >= cap
             || owned.is_disjoint(&self.searches)
             || !owned.is_disjoint(&self.captures)
         {
@@ -2040,7 +2043,12 @@ impl MixedQueue {
         else {
             return Ok(first_turn);
         };
-        if cohort.captures.contains(&ids[next]) {
+        if turns
+            .get(&ids[0])
+            .unwrap_or(self)
+            .captures
+            .contains(&ids[next])
+        {
             let mut others = inspected.iter().chain(&ids[1..next]).filter(|id| {
                 !id.is_empty()
                     && !owned.contains(*id)
@@ -2056,6 +2064,14 @@ impl MixedQueue {
                     return Ok(false);
                 }
             }
+            // A later search takes its own turn only when it actually yields
+            // to a capture. A scan of blocked searches must not freeze all of
+            // them ahead of future arrivals.
+            if first_turn {
+                turns
+                    .entry(ids[0].clone())
+                    .or_insert_with(|| Arc::clone(self));
+            }
             ids[..=next].rotate_right(1);
         }
         Ok(first_turn)
@@ -2063,6 +2079,31 @@ impl MixedQueue {
 }
 
 impl Job {
+    fn terminal_reason(&self, now: u64) -> Option<(&'static str, &'static str)> {
+        if self.cancel_requested {
+            Some(("cancelled", "CANCELLED"))
+        } else if let Some(reason) = self.expired_at(now) {
+            Some(("failed", reason))
+        } else if self.attempt >= MAX_ATTEMPTS {
+            Some(("failed", "RETRY_EXHAUSTED"))
+        } else {
+            None
+        }
+    }
+
+    fn expired_at(&self, now: u64) -> Option<&'static str> {
+        if self.started_at_ms.is_none() && now >= self.queue_deadline_ms {
+            Some("QUEUE_TIMEOUT")
+        } else if self
+            .execution_deadline_ms
+            .is_some_and(|deadline| now >= deadline)
+        {
+            Some("JOB_TIMEOUT")
+        } else {
+            None
+        }
+    }
+
     fn is_search(&self) -> bool {
         matches!(
             self.retrieval_plan,
@@ -2131,6 +2172,11 @@ impl Service {
             return Err(Error("IMPORTED_RUNTIME_AUTHORITY"));
         }
         Ok(())
+    }
+
+    fn local_job(&self, id: &str) -> Result<(u64, Job)> {
+        self.require_local_job(id)?;
+        self.job(id)
     }
 
     fn job(&self, id: &str) -> Result<(u64, Job)> {
@@ -2754,7 +2800,7 @@ impl Service {
                     service
                         .finish_job(job, revision, "cancelled", Some("CANCELLED"))
                         .await?;
-                    admission.release_turn(&id);
+                    admission.turns.remove(&id);
                     job = service.job(&id)?.1;
                 } else {
                     service.save_job(&job, Some(revision), vec![]).await?;
@@ -2849,7 +2895,7 @@ impl Service {
             }
             kinds.observe(&job);
         }
-        admission.turn = None;
+        admission.turns.clear();
         admission.capture_since_scan = false;
         admission.kinds = if kinds.captures.is_empty() {
             Arc::default()
@@ -2861,8 +2907,15 @@ impl Service {
     #[cfg(test)]
     async fn claim(&self, id: &str, running: usize) -> Result<bool> {
         let mut admission = self.admission.lock().await;
-        self.claim_locked(id, running, &mut admission, &self.config.pin(), &mut false)
-            .await
+        self.claim_locked(
+            self.local_job(id)?,
+            running,
+            &mut admission,
+            &self.config.pin(),
+            &mut ScanWait::Clear,
+            ipc::now_ms()?,
+        )
+        .await
     }
 
     async fn claim_next(
@@ -2870,7 +2923,7 @@ impl Service {
         ids: &mut [String],
         index: usize,
         owned: &BTreeSet<String>,
-        earlier_waiter: &mut bool,
+        earlier_waiter: &mut ScanWait,
     ) -> Result<Option<String>> {
         if owned.contains(&ids[index]) {
             return Ok(None);
@@ -2885,24 +2938,54 @@ impl Service {
             .min(MAX_RUNNING);
         let JobAdmission {
             kinds,
-            turn,
+            turns,
             capture_since_scan,
         } = &mut *admission;
-        if kinds.choose(ids, index, owned, cap, turn, || Ok(self.active()?.1))?
+        let mut row = self.local_job(&ids[index])?;
+        let now = ipc::now_ms()?;
+        let ready = row.1.state == "queued"
+            && row.1.terminal_reason(now).is_none()
+            && now >= row.1.retry_at_ms;
+        if ready {
+            match earlier_waiter {
+                ScanWait::Waiting(id) | ScanWait::Maintenance(id)
+                    if id == &row.1.id || self.job(id)?.1.state != "queued" =>
+                {
+                    *earlier_waiter = ScanWait::Clear;
+                }
+                ScanWait::Waiting(_) => *earlier_waiter = ScanWait::Rescan,
+                ScanWait::Maintenance(_) if !row.1.is_search() => return Ok(None),
+                _ => {}
+            }
+        }
+        if ready
+            && row.1.is_search()
+            && matches!(earlier_waiter, ScanWait::Clear | ScanWait::Maintenance(_))
+            && kinds.choose(ids, index, owned, cap, turns, || Ok(self.active()?.1))?
             && *capture_since_scan
             && ids.iter().filter(|id| kinds.captures.contains(*id)).count() < kinds.captures.len()
         {
             // Revisit this frozen set once with the full queue, including any older
             // maintenance jobs submitted before the capture missing from this scan.
-            *earlier_waiter = true;
+            if kinds.searches.contains(&ids[index]) {
+                turns
+                    .entry(ids[index].clone())
+                    .or_insert_with(|| Arc::clone(kinds));
+            }
+            *earlier_waiter = ScanWait::Rescan;
+            self.scheduler_wake.notify_one();
+        }
+        if ids[index] != row.1.id {
+            row = self.local_job(&ids[index])?;
         }
         let started = self
             .claim_locked(
-                &ids[index],
+                row,
                 owned.len(),
                 &mut admission,
                 &snapshot,
                 earlier_waiter,
+                now,
             )
             .await?;
         // Keep an unclaimed id in the scan so a later promotion still sees it.
@@ -2911,75 +2994,48 @@ impl Service {
 
     async fn claim_locked(
         &self,
-        id: &str,
+        (revision, mut job): (u64, Job),
         running: usize,
         admission: &mut JobAdmission,
         snapshot: &crate::config::Snapshot<()>,
-        earlier_waiter: &mut bool,
+        earlier_waiter: &mut ScanWait,
+        inspected_at_ms: u64,
     ) -> Result<bool> {
-        self.require_local_job(id)?;
-        let (revision, mut job) = self.job(id)?;
+        let id = job.id.clone();
         if job.state != "queued" {
-            admission.release_turn(id);
+            admission.turns.remove(&id);
             return Ok(false);
         }
-        let now = ipc::now_ms()?;
-        let reason = if job.cancel_requested {
-            Some(("cancelled", "CANCELLED"))
-        } else if job.started_at_ms.is_none() && now >= job.queue_deadline_ms {
-            Some(("failed", "QUEUE_TIMEOUT"))
-        } else if job.execution_deadline_ms.is_some_and(|d| now >= d) {
-            Some(("failed", "JOB_TIMEOUT"))
-        } else if job.attempt >= MAX_ATTEMPTS {
-            Some(("failed", "RETRY_EXHAUSTED"))
-        } else {
-            None
-        };
-        if let Some((state, reason)) = reason {
+        if let Some((state, reason)) = job.terminal_reason(inspected_at_ms) {
             self.finish_job(job, revision, state, Some(reason)).await?;
-            admission.release_turn(id);
+            admission.turns.remove(&id);
+            return Ok(false);
+        }
+        if matches!(earlier_waiter, ScanWait::Waiting(_) | ScanWait::Rescan)
+            || inspected_at_ms < job.retry_at_ms
+        {
             return Ok(false);
         }
         let runtime = &snapshot.resolved().config().runtime;
         let cap = runtime.max_concurrent_jobs.min(MAX_RUNNING);
-        let JobAdmission {
-            kinds: hints, turn, ..
-        } = admission;
-        let last_slot_search = cap >= 2 && running + 1 >= cap && turn.is_none() && job.is_search();
-        let mut decline = || {
-            // A temporarily ineligible search can first wait with a free last
-            // slot and no captures. Preserve that cohort only if it must wait.
-            if last_slot_search {
-                *turn = Some((id.to_owned(), Arc::clone(hints)));
-            }
-            Ok(false)
-        };
-        if running >= cap {
-            // A serial cap can rise before the next claim in this scan.
-            *earlier_waiter |= !hints.captures.is_empty();
-            return decline();
-        }
-        if cap >= 2 && *earlier_waiter {
-            // Revisit the earlier job if a worker finished or the cap increased
-            // after its claim. The rest of this scan still processes expirations.
-            self.scheduler_wake.notify_one();
-            return decline();
-        }
-        if runtime.paused
+        if running >= cap
+            || runtime.paused
             || self.storage_reopen_required()
             || self.stopping.load(std::sync::atomic::Ordering::Acquire)
-            || now < job.retry_at_ms
             || !self.memory_available().await
         {
-            return decline();
+            *earlier_waiter = if running >= cap || job.is_search() || job.binding.is_some() {
+                ScanWait::Waiting(id)
+            } else {
+                ScanWait::Maintenance(id)
+            };
+            return Ok(false);
         }
         let now = ipc::now_ms()?;
-        if (job.started_at_ms.is_none() && now >= job.queue_deadline_ms)
-            || job
-                .execution_deadline_ms
-                .is_some_and(|deadline| now >= deadline)
-        {
-            self.wake_jobs();
+        if let Some(reason) = job.expired_at(now) {
+            self.finish_job(job, revision, "failed", Some(reason))
+                .await?;
+            admission.turns.remove(&id);
             return Ok(false);
         }
         job.state = "running".into();
@@ -2995,10 +3051,11 @@ impl Service {
         job.lease_until_ms = Some(now.saturating_add(30_000));
         match self.save_job(&job, Some(revision), vec![]).await {
             Ok(()) => {
-                admission.release_turn(id);
+                admission.turns.remove(&id);
                 Ok(true)
             }
-            Err(Error("RESOURCE_BUSY")) => decline(),
+            // This claim can exceed the disk reserve while a later, smaller one fits.
+            Err(Error("RESOURCE_BUSY")) => Ok(false),
             Err(error) => Err(error),
         }
     }
@@ -3238,16 +3295,17 @@ impl Service {
                     if !admission.kinds.captures.is_empty() && !ids.iter().any(|id| admission.kinds.captures.contains(id)) {
                         admission.kinds = Arc::default();
                     }
-                    if admission.turn.as_ref().is_some_and(|(protected, _)| !ids.contains(protected)) {
-                        admission.turn = None;
-                    }
+                    admission.turns.retain(|search, _| ids.contains(search));
                     ids
                 };
-                let mut earlier_waiter = false;
+                let mut earlier_waiter = ScanWait::Clear;
                 for index in 0..ids.len() {
                     while let Some(result) = running.try_join_next() {
                         let (id, result) = result.map_err(|_| Error("JOB_ERROR"))?;
                         owned.remove(&id);
+                        // A previous cursor may have waited on this slot. The
+                        // worker's completion wake can precede its JoinSet exit.
+                        self.scheduler_wake.notify_one();
                         result?;
                     }
                     if let Some(id) = self.claim_next(&mut ids, index, &owned, &mut earlier_waiter).await? {

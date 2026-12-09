@@ -1,0 +1,508 @@
+use super::tests::fixture;
+use super::*;
+
+async fn next(
+    service: &Service,
+    scan: &mut [String],
+    index: usize,
+    owned: &BTreeSet<String>,
+    wait: &mut ScanWait,
+) -> Option<String> {
+    service.claim_next(scan, index, owned, wait).await.unwrap()
+}
+
+async fn submit_search(service: &Arc<Service>, scope: &Scope, id: &str) {
+    service
+        .submit_retrieval(
+            id.into(),
+            crate::retrieval::Request::Search {
+                query: "needle".into(),
+                scope: scope.clone(),
+            },
+        )
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn mixed_scan_reconsiders_the_oldest_search_after_a_cap_raise() {
+    check_cap_change(1, "mixed-cap-raise").await;
+}
+
+#[tokio::test]
+async fn mixed_scan_reconsiders_the_oldest_search_after_a_cap_drop() {
+    check_cap_change(3, "mixed-cap-drop").await;
+}
+
+async fn check_cap_change(initial: usize, name: &str) {
+    let config = format!("[runtime]\nmax_concurrent_jobs={initial}\n");
+    let (root, service, binding) = fixture(name, &config).await;
+    for id in ["running", "oldest", "successor"] {
+        submit_search(&service, &binding.scope, id).await;
+    }
+    service
+        .submit("capture".into(), binding, root.0.join("file"))
+        .await
+        .unwrap();
+    assert!(service.claim("running", 0).await.unwrap());
+    let owned = BTreeSet::from(["running".into()]);
+    let mut scan = service.active().unwrap().1;
+    let mut earlier = ScanWait::Clear;
+    service.resources.set_fixture_sample(Some((512 << 20, 0)));
+    assert!(
+        next(&service, &mut scan, 1, &owned, &mut earlier)
+            .await
+            .is_none()
+    );
+    std::fs::write(
+        &service.config_path,
+        format!(
+            "[access]\nread_roots=[{:?}]\n[runtime]\nmax_concurrent_jobs=2\n",
+            root.0
+        ),
+    )
+    .unwrap();
+    assert_eq!(service.reload().await.unwrap()["status"], "applied");
+    assert!(
+        next(&service, &mut scan, 2, &owned, &mut earlier)
+            .await
+            .is_none()
+    );
+    service.resources.set_fixture_sample(Some((1 << 20, 0)));
+    let mut scan = service.active().unwrap().1;
+    assert_eq!(
+        next(&service, &mut scan, 1, &owned, &mut ScanWait::Clear)
+            .await
+            .as_deref(),
+        Some("capture"),
+        "initial cap {initial}"
+    );
+    service.storage.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn mixed_scan_can_share_with_a_capture_after_an_older_search_declines() {
+    let (root, service, binding) = fixture(
+        "mixed-pressure-searches",
+        "[runtime]\nmax_concurrent_jobs=2\n",
+    )
+    .await;
+    for id in ["running", "oldest", "successor"] {
+        submit_search(&service, &binding.scope, id).await;
+    }
+    assert!(service.claim("running", 0).await.unwrap());
+    let owned = BTreeSet::from(["running".into()]);
+    service.resources.set_fixture_sample(Some((512 << 20, 0)));
+    let mut scan = service.active().unwrap().1;
+    assert!(
+        next(&service, &mut scan, 1, &owned, &mut ScanWait::Clear)
+            .await
+            .is_none()
+    );
+    service.resources.set_fixture_sample(Some((1 << 20, 0)));
+    service
+        .submit("capture".into(), binding, root.0.join("file"))
+        .await
+        .unwrap();
+    service.resources.set_fixture_sample(Some((512 << 20, 0)));
+    let mut scan = service.active().unwrap().1;
+    let mut earlier = ScanWait::Clear;
+    assert!(
+        next(&service, &mut scan, 1, &owned, &mut earlier)
+            .await
+            .is_none()
+    );
+    service.resources.set_fixture_sample(Some((1 << 20, 0)));
+    assert!(
+        next(&service, &mut scan, 2, &owned, &mut earlier)
+            .await
+            .is_none()
+    );
+    let mut fresh = service.active().unwrap().1;
+    assert_eq!(
+        next(&service, &mut fresh, 1, &owned, &mut ScanWait::Clear)
+            .await
+            .as_deref(),
+        Some("oldest")
+    );
+    let (revision, old) = service.job("oldest").unwrap();
+    service
+        .finish_job(old, revision, "succeeded", None)
+        .await
+        .unwrap();
+    let mut fresh = service.active().unwrap().1;
+    assert_eq!(
+        next(&service, &mut fresh, 1, &owned, &mut ScanWait::Clear)
+            .await
+            .as_deref(),
+        Some("capture")
+    );
+    service.storage.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn mixed_scan_capacity_change_preserves_the_first_pure_search() {
+    let (root, service, binding) =
+        fixture("pure-cap-change", "[runtime]\nmax_concurrent_jobs=1").await;
+    for id in ["running", "oldest", "second", "third"] {
+        submit_search(&service, &binding.scope, id).await;
+    }
+    assert!(service.claim("running", 0).await.unwrap());
+    let mut owned = BTreeSet::from(["running".into()]);
+    let mut scan = service.active().unwrap().1;
+    let mut earlier = ScanWait::Clear;
+    assert!(
+        next(&service, &mut scan, 1, &owned, &mut earlier)
+            .await
+            .is_none()
+    );
+    std::fs::write(
+        &service.config_path,
+        format!(
+            "[access]\nread_roots=[{:?}]\n[runtime]\nmax_concurrent_jobs=2\n",
+            root.0
+        ),
+    )
+    .unwrap();
+    service.reload().await.unwrap();
+    for i in 2..scan.len() {
+        if let Some(started) = next(&service, &mut scan, i, &owned, &mut earlier).await {
+            owned.insert(started);
+        }
+    }
+    assert_eq!(owned, BTreeSet::from(["running".into()]));
+    let mut fresh = service.active().unwrap().1;
+    assert_eq!(
+        next(&service, &mut fresh, 1, &owned, &mut ScanWait::Clear)
+            .await
+            .as_deref(),
+        Some("oldest")
+    );
+    service.storage.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn mixed_scan_does_not_promote_a_late_capture_for_a_cancelled_search() {
+    let (root, service, binding) =
+        fixture("retired-search-cursor", "[runtime]\nmax_concurrent_jobs=2").await;
+    for id in ["running", "retired", "waiting"] {
+        submit_search(&service, &binding.scope, id).await;
+    }
+    assert!(service.claim("running", 0).await.unwrap());
+    service
+        .submit("late".into(), binding, root.0.join("file"))
+        .await
+        .unwrap();
+    let mut scan = service.active().unwrap().1;
+    service.cancel_job("retired".into()).await.unwrap();
+    let owned = BTreeSet::from(["running".into()]);
+    assert!(
+        next(&service, &mut scan, 1, &owned, &mut ScanWait::Clear)
+            .await
+            .is_none()
+    );
+    assert_eq!(
+        next(&service, &mut scan, 2, &owned, &mut ScanWait::Clear)
+            .await
+            .as_deref(),
+        Some("late")
+    );
+    service.storage.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn mixed_scan_revisits_a_capture_after_global_pressure_clears() {
+    for promoted in [false, true] {
+        let (root, service, binding) =
+            fixture("capture-pressure", "[runtime]\nmax_concurrent_jobs=2").await;
+        submit_search(&service, &binding.scope, "running").await;
+        if promoted {
+            submit_search(&service, &binding.scope, "waiting").await;
+        }
+        service
+            .submit("capture".into(), binding.clone(), root.0.join("file"))
+            .await
+            .unwrap();
+        if !promoted {
+            submit_search(&service, &binding.scope, "waiting").await;
+        }
+        assert!(service.claim("running", 0).await.unwrap());
+        let owned = BTreeSet::from(["running".into()]);
+        let mut scan = service.active().unwrap().1;
+        let mut earlier = ScanWait::Clear;
+        service.resources.set_fixture_sample(Some((512 << 20, 0)));
+        assert!(
+            next(&service, &mut scan, 1, &owned, &mut earlier)
+                .await
+                .is_none()
+        );
+        service.resources.set_fixture_sample(Some((1 << 20, 0)));
+        assert!(
+            next(&service, &mut scan, 2, &owned, &mut earlier)
+                .await
+                .is_none()
+        );
+        let mut fresh = service.active().unwrap().1;
+        assert_eq!(
+            next(&service, &mut fresh, 1, &owned, &mut ScanWait::Clear)
+                .await
+                .as_deref(),
+            Some("capture")
+        );
+        service.storage.close().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn mixed_scan_retires_a_search_expiring_during_admission() {
+    let (_root, service, binding) = fixture("mixed-late-expiry", "").await;
+    service
+        .submit_retrieval(
+            "oldest".into(),
+            crate::retrieval::Request::Search {
+                query: "needle".into(),
+                scope: binding.scope,
+            },
+        )
+        .await
+        .unwrap();
+    let (revision, mut oldest) = service.local_job("oldest").unwrap();
+    let deadline = ipc::now_ms().unwrap();
+    oldest.queue_deadline_ms = deadline;
+    service
+        .save_job(&oldest, Some(revision), vec![])
+        .await
+        .unwrap();
+    let mut admission = service.admission.lock().await;
+    assert!(
+        !service
+            .claim_locked(
+                service.local_job("oldest").unwrap(),
+                0,
+                &mut admission,
+                &service.config.pin(),
+                &mut ScanWait::Clear,
+                deadline - 1
+            )
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        service.job("oldest").unwrap().1.error.as_deref(),
+        Some("QUEUE_TIMEOUT")
+    );
+    assert!(!service.active().unwrap().1.iter().any(|id| id == "oldest"));
+    service.storage.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn mixed_scan_full_of_searches_only_protects_the_oldest_before_a_capture_arrives() {
+    let (root, service, binding) = fixture(
+        "mixed-pure-backlog",
+        "[runtime]\nmax_concurrent_jobs=2\nmax_queued_jobs=256",
+    )
+    .await;
+    let searches = (0..200).map(|i| format!("search{i}")).collect::<Vec<_>>();
+    for id in &searches {
+        submit_search(&service, &binding.scope, id).await;
+    }
+    for id in &searches[..2] {
+        assert!(service.claim(id, 0).await.unwrap());
+    }
+    let mut owned = BTreeSet::from([searches[0].clone(), searches[1].clone()]);
+    let mut scan = service.active().unwrap().1;
+    let mut earlier = ScanWait::Clear;
+    for i in 2..scan.len() {
+        assert!(
+            next(&service, &mut scan, i, &owned, &mut earlier)
+                .await
+                .is_none()
+        );
+    }
+    assert_eq!(
+        service
+            .admission
+            .lock()
+            .await
+            .turns
+            .keys()
+            .collect::<Vec<_>>(),
+        [&searches[2]],
+    );
+    service
+        .submit("late".into(), binding, root.0.join("file"))
+        .await
+        .unwrap();
+    for (index, expected) in [(1, searches[2].as_str()), (2, "late")] {
+        let done = &searches[index];
+        let (revision, job) = service.job(done).unwrap();
+        service
+            .finish_job(job, revision, "succeeded", None)
+            .await
+            .unwrap();
+        owned.remove(done);
+        let mut fresh = service.active().unwrap().1;
+        if index == 1 {
+            service.resources.set_fixture_sample(Some((512 << 20, 0)));
+            let mut pressure_scan = fresh.clone();
+            let mut blocked = ScanWait::Clear;
+            for i in 1..pressure_scan.len() {
+                assert!(
+                    next(&service, &mut pressure_scan, i, &owned, &mut blocked)
+                        .await
+                        .is_none()
+                );
+            }
+            // A change in global pressure will revisit the same oldest search.
+            assert_eq!(service.admission.lock().await.turns.len(), 1);
+            service.resources.set_fixture_sample(Some((1 << 20, 0)));
+        }
+        let started = next(&service, &mut fresh, 1, &owned, &mut ScanWait::Clear)
+            .await
+            .unwrap();
+        assert_eq!(started, expected);
+        owned.insert(started);
+    }
+    service.storage.close().await.unwrap();
+}
+
+#[test]
+fn a_younger_turn_does_not_hide_the_oldest_search_on_a_later_scan() {
+    let mut turns = CaptureTurns::new();
+    let running = BTreeSet::from(["running".into()]);
+    let with_early = Arc::new(MixedQueue {
+        searches: BTreeSet::from(["running".into(), "oldest".into(), "next".into()]),
+        captures: BTreeSet::from(["early".into()]),
+    });
+    // The older claim failed individually when two slots were free; then the cap dropped.
+    let mut scan = ["oldest".into(), "next".into(), "early".into()];
+    with_early
+        .choose(&mut scan, 1, &running, 2, &mut turns, || unreachable!())
+        .unwrap();
+    assert_eq!(scan[1], "early");
+    assert!(turns.contains_key("next"));
+
+    // Early completed; the still oversized oldest search encounters the last slot on its own.
+    let mut scan = ["running".into(), "oldest".into(), "next".into()];
+    Arc::new(MixedQueue::default())
+        .choose(&mut scan, 1, &running, 2, &mut turns, || unreachable!())
+        .unwrap();
+    turns.remove("next");
+    let with_late = Arc::new(MixedQueue {
+        searches: with_early.searches.clone(),
+        captures: BTreeSet::from(["late".into()]),
+    });
+    let mut scan = ["running".into(), "oldest".into(), "late".into()];
+    with_late
+        .choose(&mut scan, 1, &running, 2, &mut turns, || unreachable!())
+        .unwrap();
+    assert_eq!(scan[1], "oldest");
+}
+
+#[tokio::test]
+async fn a_capture_cannot_take_an_earlier_maintenance_slot_after_pressure_clears() {
+    let (root, service, binding) =
+        fixture("maintenance-pressure", "[runtime]\nmax_concurrent_jobs=2").await;
+    service
+        .submit_retrieval("maintenance".into(), crate::retrieval::Request::Sync)
+        .await
+        .unwrap();
+    service
+        .submit("capture".into(), binding, root.0.join("file"))
+        .await
+        .unwrap();
+    let owned = BTreeSet::from(["running".into()]);
+    let mut scan = service.active().unwrap().1;
+    let mut earlier = ScanWait::Clear;
+    service.resources.set_fixture_sample(Some((512 << 20, 0)));
+    assert!(
+        next(&service, &mut scan, 0, &owned, &mut earlier)
+            .await
+            .is_none()
+    );
+    service.resources.set_fixture_sample(Some((1 << 20, 0)));
+    assert!(
+        next(&service, &mut scan, 1, &owned, &mut earlier)
+            .await
+            .is_none()
+    );
+    let mut fresh = service.active().unwrap().1;
+    assert_eq!(
+        next(&service, &mut fresh, 0, &owned, &mut ScanWait::Clear)
+            .await
+            .as_deref(),
+        Some("maintenance")
+    );
+    service.storage.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn reaching_a_retry_boundary_cannot_release_a_shared_scan_waiter() {
+    let (root, service, binding) = fixture("retry-scan-boundary", "").await;
+    submit_search(&service, &binding.scope, "older").await;
+    service
+        .submit("retry".into(), binding, root.0.join("file"))
+        .await
+        .unwrap();
+    let (revision, mut job) = service.local_job("retry").unwrap();
+    let now = ipc::now_ms().unwrap();
+    job.retry_at_ms = now;
+    let mut admission = service.admission.lock().await;
+    assert!(
+        !service
+            .claim_locked(
+                (revision, job),
+                0,
+                &mut admission,
+                &service.config.pin(),
+                &mut ScanWait::Waiting("older".into()),
+                now,
+            )
+            .await
+            .unwrap()
+    );
+    assert_eq!(service.job("retry").unwrap().1.attempt, 0);
+    drop(admission);
+    service.storage.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn cancelling_deferred_maintenance_preserves_the_search_that_followed_it() {
+    let (root, service, binding) = fixture(
+        "maintenance-search-turn",
+        "[runtime]\nmax_concurrent_jobs=2",
+    )
+    .await;
+    submit_search(&service, &binding.scope, "running").await;
+    assert!(service.claim("running", 0).await.unwrap());
+    service
+        .submit_retrieval("maintenance".into(), crate::retrieval::Request::Sync)
+        .await
+        .unwrap();
+    submit_search(&service, &binding.scope, "waiting").await;
+    let mut scan = service.active().unwrap().1;
+    let owned = BTreeSet::from(["running".into()]);
+    let mut wait = ScanWait::Clear;
+    service.resources.set_fixture_sample(Some((512 << 20, 0)));
+    for index in 1..scan.len() {
+        assert!(
+            next(&service, &mut scan, index, &owned, &mut wait)
+                .await
+                .is_none()
+        );
+    }
+    service.cancel_job("maintenance".into()).await.unwrap();
+    service.resources.set_fixture_sample(Some((1 << 20, 0)));
+    service
+        .submit("late".into(), binding, root.0.join("file"))
+        .await
+        .unwrap();
+    let mut fresh = service.active().unwrap().1;
+    assert_eq!(
+        next(&service, &mut fresh, 1, &owned, &mut ScanWait::Clear)
+            .await
+            .as_deref(),
+        Some("waiting")
+    );
+    service.storage.close().await.unwrap();
+}
