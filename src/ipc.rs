@@ -20,7 +20,10 @@ pub async fn wait_job<F: Future<Output = Result<Value>> + Send>(
     let deadline = tokio::time::Instant::now() + timeout;
     let mut delay = Duration::from_millis(100);
     let mut last_pending = json!({});
-    while let Ok(result) = tokio::time::timeout_at(deadline, read()).await {
+    while tokio::time::Instant::now() < deadline {
+        let Ok(result) = tokio::time::timeout_at(deadline, read()).await else {
+            break;
+        };
         match result {
             Ok(response) => match (response.get("error"), response["data"]["state"].as_str()) {
                 (Some(error), _) if error["code"] == "RESOURCE_BUSY" => (),
@@ -35,10 +38,10 @@ pub async fn wait_job<F: Future<Output = Result<Value>> + Send>(
             Err(error) => return Err(error),
         }
         let now = tokio::time::Instant::now();
-        tokio::time::sleep_until(deadline.min(now + delay)).await;
-        if tokio::time::Instant::now() >= deadline {
-            break;
-        }
+        // Leave time for another read when a full backoff would consume the deadline.
+        let remaining = deadline.saturating_duration_since(now);
+        let sleep = delay.min((remaining / 2).max(Duration::from_millis(1)));
+        tokio::time::sleep_until(deadline.min(now + sleep)).await;
         delay = (delay * 2).min(Duration::from_secs(2));
     }
     last_pending["error"] = json!({"code":"WAIT_TIMEOUT"});

@@ -978,14 +978,13 @@ async fn execute(args: Vec<std::ffi::OsString>) -> Result<u8> {
                 response => response?,
             }
         };
-        let response = decision_command::finish(
+        let (response, exit) = decision_command::finish(
             &socket,
             command.as_slice(),
             response,
             resolved.timeouts().workflow,
         )
         .await?;
-        let exit = response_exit_code(&response);
         if replay && exit == 0 {
             return Ok(0);
         }

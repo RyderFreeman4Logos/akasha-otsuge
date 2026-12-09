@@ -119,6 +119,20 @@ async fn authorized_job_reads_retry_busy_until_the_original_deadline() {
     assert_eq!(timed_out["error"]["code"], "WAIT_TIMEOUT");
     assert_eq!(tokio::time::Instant::now() - start, timeout);
 
+    let start = tokio::time::Instant::now();
+    let late = wait_job(timeout, || {
+        let state = if start.elapsed() >= Duration::from_millis(950) {
+            "succeeded"
+        } else {
+            "queued"
+        };
+        ready(Ok(json!({"data":{"state":state}})))
+    })
+    .await
+    .unwrap();
+    assert_eq!(late["data"]["state"], "succeeded");
+    assert!(start.elapsed() < timeout);
+
     let running = json!({"data":{"state":"running"}});
     let mut observations = std::iter::once(running.clone()).chain(std::iter::repeat(busy));
     let timed_out = wait_job(timeout, || ready(Ok(observations.next().unwrap())))

@@ -7,19 +7,23 @@ pub(super) async fn finish(
     command: &[&str],
     mut response: Value,
     timeout: Duration,
-) -> Result<Value> {
+) -> Result<(Value, u8)> {
+    let outcome = |reply: Value| {
+        let exit = response_exit_code(&reply);
+        Ok((reply, exit))
+    };
     if response.get("error").is_some() {
-        return Ok(response);
+        return outcome(response);
     }
     let (id_field, checked, grill) = match command {
         ["decision", "recall", ..] => ("id", true, false),
         ["decision", "correct", ..] => ("sync_job_id", false, false),
         ["grill", "answers", ..] => ("job_id", false, true),
-        _ => return Ok(response),
+        _ => return outcome(response),
     };
     if response["data"].get("sync_error").is_some() {
         response["error"] = json!({"code":response["data"]["sync_error"]});
-        return Ok(response);
+        return outcome(response);
     }
     let id = response["data"][id_field]
         .as_str()
@@ -52,28 +56,33 @@ pub(super) async fn finish(
         }
     })
     .await;
-    if let Ok(reply) = &read
-        && matches!(
-            reply["error"]["code"].as_str(),
-            Some("READ_DENIED" | "SCOPE_DENIED")
-        )
-    {
-        return Ok(reply.clone());
+    let code = match &read {
+        Ok(reply) => reply["error"]["code"].as_str(),
+        Err(error) => Some(error.0),
+    };
+    if code.is_some_and(|code| code.ends_with("_DENIED") || code == "AUTH_REQUIRED") {
+        return read.and_then(outcome);
     }
     if id_field == "sync_job_id" {
         ipc::update_correction_sync(&mut response["data"], read);
         if let Some(code) = response["data"].get("sync_error") {
             response["error"] = json!({"code":code});
         }
-        return Ok(response);
+        return outcome(response);
     }
-    let read = read?;
+    let read = match read {
+        Ok(read) => read,
+        Err(error) => {
+            response["error"] = error.value();
+            return Ok((response, error.exit_code()));
+        }
+    };
     if read["data"]["state"].is_null() {
         response["error"] = read
             .get("error")
             .cloned()
             .ok_or(Error("PROTOCOL_INVALID"))?;
-        return Ok(response);
+        return outcome(response);
     }
     let job = &read["data"];
     let state = job["state"].as_str().ok_or(Error("PROTOCOL_INVALID"))?;
@@ -93,7 +102,7 @@ pub(super) async fn finish(
             response["error"]["message"] = json!(ipc::INDEX_NOT_READY_HELP);
         }
     }
-    Ok(response)
+    outcome(response)
 }
 
 #[cfg(test)]
@@ -116,6 +125,21 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[tokio::test]
+    async fn recall_keeps_the_admitted_id_if_the_daemon_disconnects() {
+        let (response, exit) = finish(
+            std::path::Path::new("/dev/null/missing.sock"),
+            &["decision", "recall"],
+            json!({"data":{"id":"already-admitted"}}),
+            Duration::from_secs(1),
+        )
+        .await
+        .unwrap();
+        assert_eq!(exit, Error("DAEMON_UNAVAILABLE").exit_code());
+        assert_eq!(response["data"], json!({"job_id":"already-admitted"}));
+        assert_eq!(response["error"]["code"], "DAEMON_UNAVAILABLE");
     }
 
     #[test]
