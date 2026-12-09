@@ -1,8 +1,8 @@
 # MVP-028 逐项验收记录
 
-最近核对日期为 2026-12-03 UTC。初版证据基线为 [a177d6e23568][baseline]。本表按产品契约列出 24 项结果。测试源码给出可运行入口，公开结果链接到报告或回执，各自保留实际运行的提交、环境和限制。[该提交的公开 CI][main-ci] 通过。各版 Linux CI 下载件的成绩列在对应行。正式发行标签、附件校验和及同一发行提交的完整验收和下载复测仍待 [#28][i28]。
+最近核对日期为 2026-12-09 UTC。初版证据基线为 [a177d6e23568][baseline]。本表按产品契约列出 24 项结果。测试源码给出可运行入口，公开结果链接到报告或回执，各自保留实际运行的提交、环境和限制。[该提交的公开 CI][main-ci] 通过。各版 Linux CI 下载件的成绩列在对应行。正式发行标签、附件校验和及同一发行提交的完整验收和下载复测仍待 [#28][i28]。
 
-“组件通过”和“局部通过”均按行内所列用例判定。最后一列保留 12 月 2 日下载件 `5415c933` 的实测范围；12 月 3 日下载件 `100e950a` 和 `ad3bb9ec` 的实测范围见下方共同候选记录。真人盲评、原始规模负载以及正式标签的下载重装仍待完成。[历史包][frozen] · [12 月 3 日受测包][current] · [验收门槛][docs-spec-09-md] · [MVP-028 原始验收][docs-spec-issues-mvp-028-md]
+“组件通过”和“局部通过”均按行内所列用例判定。最后一列保留 12 月 2 日下载件 `5415c933` 的实测范围；后续下载件与原库试验的实测范围见下方共同候选记录。真人盲评、原始规模负载以及正式标签的下载重装仍待完成。[历史包][frozen] · [12 月 3 日受测包][current] · [验收门槛][docs-spec-09-md] · [MVP-028 原始验收][docs-spec-issues-mvp-028-md]
 
 | 原始需求与验收判据 | 计划事项 | 回归用例 | 公开运行或基准 | 结论与缺项 | 5415c933 下载件实测与剩余判据 |
 | --- | --- | --- | --- | --- | --- |
@@ -68,6 +68,14 @@
 Pi 1.4.0 候选包演练在隔离存储和确定性本地协议响应下串联九步流程，包含真实软件编译、调查、重试和恢复。688ab304 下载件重跑了九步流程、四种独立宿主及四条交叉路径。[同包回执][release-candidate] · [单宿主九步回执](../benchmarks/results/mvp028-pi-rehearsal/README.md)
 
 ## 共同候选与历史验收范围
+
+`ad3bb9ec` 在修改历史后的原库完成同步并发布两个索引水位。Linux 下载件 `95e746a9` 在原始 50 GB 索引的 16 次冷查询中均把预期修订排在首位。该包还通过了安装回滚、真实时钟与原始数据库迁移。60 项冻结题的离线准入仍为 27 对可执行、33 对因权限拒绝，V02 另缺前序输入。54 份历史答复待真人盲评。[下载件及哈希][dec4-pkg] · [同步][dec4-sync] · [冷查询][dec4-cold] · [安装和时钟][dec4-install] · [迁移][dec4-migration] · [冻结题][dec4-inputs]
+
+随后在同一 50 GB 库、2 GiB 档和两个作业槽上，各用 100 客户端测试一分钟。`b178e51` 和 `bcd3f17` 分别完成 50 和 72 次限时写入，要求为 600 次。写入 P95 分别为 97.27 和 103.72 秒，要求为 5 秒。每版各测一次，保留操作系统文件缓存。排空后逐项核对了两版全部 110 和 132 份写入回执。三档各 30 分钟的正式验收仍待完成。[成对试验][dec4-pair] · [发行待办](todo.md)
+
+本地构建 `9c70d70` 在原库序号 1,899 上核对了同一组 100 条历史记录。2 GiB 档首次分页为 3,885 页，同进程重复读取均为 97 页。512 MiB 档的一次冷重开遇到 10 秒 IPC 超时。另一个冷进程在相同期限内用 7.224 秒完成。两次结果均保留。[历史分页与重试][dec4-hist]
+
+Grill 的分组纠正已合入主线。原生工具可以一次改正所选的同题决定；任一修订冲突会拒绝整组。合成输入已覆盖旧库读取、幂等重放及后续作用域检索。真实业务的跨宿主行为和 token 预算仍待 #180。[分组修复与验证][dec4-group] · [真实模型结果][rc2-workflow]
 
 12 月 3 日的 Linux 候选包 `100e950a` 与产品合并提交 `33aa5d14` 同树。制品 15758131011 通过四宿主共 16 项本地观测、五次原文读取、升级回滚、Pi 单宿主九步演练与两个墙钟测试。先前候选包 `92bf98d5` 的 K5 冷开在 3.57 秒内返回配置与 daemon 状态，#193 已关闭。[共同包及哈希][current] · [宿主实测][current-hosts] · [安装、墙钟与 GB10][current-guides] · [配置冷读][current-cold] · [发行待办](todo.md)
 
@@ -378,3 +386,12 @@ A5 进程退出前的采样为 500,573 行词法记录和 313,195 个向量。12
 [tail-sync]: https://github.com/RyderFreeman4Logos/akasha-otsuge/issues/197#issuecomment-7392850168
 [tail-proof]: https://github.com/RyderFreeman4Logos/akasha-otsuge/pull/198#issuecomment-7393043443
 [i199]: https://github.com/RyderFreeman4Logos/akasha-otsuge/issues/199
+[dec4-pkg]: https://github.com/RyderFreeman4Logos/akasha-otsuge/issues/182#issuecomment-7395136459
+[dec4-sync]: https://github.com/RyderFreeman4Logos/akasha-otsuge/issues/197#issuecomment-7395125736
+[dec4-cold]: https://github.com/RyderFreeman4Logos/akasha-otsuge/issues/199#issuecomment-7395120948
+[dec4-install]: https://github.com/RyderFreeman4Logos/akasha-otsuge/issues/26#issuecomment-7395658020
+[dec4-migration]: https://github.com/RyderFreeman4Logos/akasha-otsuge/issues/28#issuecomment-7398111206
+[dec4-inputs]: https://github.com/RyderFreeman4Logos/akasha-otsuge/issues/181#issuecomment-7395053070
+[dec4-pair]: https://github.com/RyderFreeman4Logos/akasha-otsuge/issues/65#issuecomment-7404739606
+[dec4-hist]: https://github.com/RyderFreeman4Logos/akasha-otsuge/issues/65#issuecomment-7405078192
+[dec4-group]: https://github.com/RyderFreeman4Logos/akasha-otsuge/pull/215
