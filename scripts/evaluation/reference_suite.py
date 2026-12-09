@@ -303,6 +303,7 @@ def run(observer, build, scratch, tasks, keep_native, product=BASE):
             r["scoring"]["required_items"] for r in rows if not r["critical"]
         ),
         "paired_intents": len({r["intent_pair"] for r in rows if r["intent_pair"]}),
+        "status_histogram_source": "frozen_oracle_expected_status",
         "status_histogram": dict(
             Counter(r["scoring"]["expected_status"] for r in rows)
         ),

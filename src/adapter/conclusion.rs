@@ -72,7 +72,7 @@ impl ResearchConclusion {
             "conditions":{"type":"array","items":{"type":"string"},"maxItems":32},
             "conflicts":{"type":"array","items":{"type":"string"},"maxItems":32},
             "gaps":{"type":"array","items":{"type":"string"},"maxItems":32,
-                "description":"List coverage failures that leave requested evidence unresolved. Every gap makes publication incomplete. Keep gaps empty when the requested evidence was retrieved and only its real-world application remains unverified. Preserve genuine permission, history, source and budget gaps."}},
+                "description":"List coverage failures that leave requested evidence unresolved. Use a nonblank single-line description or code for each gap, up to 256 UTF-8 bytes with no control characters. Every gap makes publication incomplete. Keep gaps empty when the requested evidence was retrieved and only its real-world application remains unverified. Preserve genuine permission, history, source and budget gaps."}},
             "required":["status","answer","sources","memories","conditions","conflicts","gaps"],"additionalProperties":false})
     }
 }
@@ -95,6 +95,7 @@ mod tests {
         );
         for (gaps, conflicts) in [
             (json!(["missing_original"]), json!([])),
+            (json!(["The requested evidence is missing."]), json!([])),
             (json!([]), json!(["The two sources disagree."])),
         ] {
             conclusion["gaps"] = gaps;

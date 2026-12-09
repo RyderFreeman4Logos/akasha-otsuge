@@ -2,6 +2,9 @@ import copy
 import gzip
 import hashlib
 import json
+import subprocess
+import sys
+import tempfile
 import unittest
 from collections import Counter
 from pathlib import Path
@@ -34,6 +37,26 @@ def blank_assessment(task, answer):
 
 
 class ReferenceSuiteTests(unittest.TestCase):
+    def test_plan_labels_expected_statuses_without_running_any_cases(self):
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "plan.json"
+            summary = json.loads(
+                subprocess.check_output(
+                    [
+                        sys.executable,
+                        str(ROOT / "scripts/evaluation/reference_suite.py"),
+                        "--task", "S04", "--output", str(output),
+                    ]
+                )
+            )
+            self.assertEqual(summary, json.loads(output.read_bytes())["summary"])
+        self.assertEqual(summary["native_cases"], 0)
+        self.assertEqual(summary["model_turns_in_this_command"], 0)
+        self.assertEqual(summary["status_histogram"], {"error": 1})
+        self.assertEqual(
+            summary["status_histogram_source"], "frozen_oracle_expected_status"
+        )
+
     def test_oracles_never_enter_native_subjects(self):
         for task in TASKS:
             source = input_only(task)

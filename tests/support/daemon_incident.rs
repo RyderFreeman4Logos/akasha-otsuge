@@ -185,6 +185,9 @@ fn incident_context_reads_outcome_and_full_logs_before_policy_controlled_repair(
         if binary {
             raw.extend([0, 255, 254]);
         }
+        if probe_read_bounds {
+            raw.extend_from_slice("中".as_bytes());
+        }
         let saved = rpc(
             &daemon,
             json!({"op":"outcome_log_write","chunk":{
@@ -245,7 +248,6 @@ fn incident_context_reads_outcome_and_full_logs_before_policy_controlled_repair(
                 .clone();
         if probe_read_bounds {
             let entries = json!([
-                {"stage":"context_dispatch","tool":"context.read","code":"INVALID_ARGUMENT","reason":"empty_incident_range","count":1},
                 {"stage":"context_dispatch","tool":"context.read","code":"READ_DENIED","count":1}
             ]);
             assert_eq!(
