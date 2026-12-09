@@ -139,6 +139,15 @@ def model_jobs_under_pressure(read_history):
             )
             queued = submit("resume-large", large)
             submit("cancel-large", cancelled)
+            # The escaped query and project make the persisted claim exceed 16 KiB.
+            # The following ordinary search fits even when the authority reserve is low.
+            def search(key, query, project):
+                scope = Path("/work/search-scope.json")
+                scope.write_text(json.dumps({"user": f"uid:{os.geteuid()}", "project": project}))
+                return cli("search", query, "--scope", scope, "--idempotency-key", key)
+
+            big_search = search("reserve-large-search", "\x01" * 2048, "\x01" * 256)
+            search("reserve-small-search", "fact", "p0")
             prior = read_history()
             filler = fill_to_one_mib("/data")
             try:
@@ -163,6 +172,10 @@ def model_jobs_under_pressure(read_history):
                 assert not large_started.wait(1.2)
                 waiting = cli("job", "show", "resume-large")
                 assert waiting == queued and waiting["started_at_ms"] is None
+                small = terminal_job("reserve-small-search")
+                assert (small["state"], small["attempt"]) == ("succeeded", 1), small
+                assert cli("job", "show", "reserve-large-search") == big_search
+                cli("job", "cancel", "reserve-large-search")
             finally:
                 filler.unlink()
             resumed = terminal_job("resume-large")
