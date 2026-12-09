@@ -194,6 +194,7 @@ async fn native_runner_refuses_protocol_tool_output_and_exit_failures_and_keeps_
         ("token_budget", ErrorCode::BudgetExhausted),
         ("usage_regression", ErrorCode::ProtocolInvalid),
         ("wrong_thread", ErrorCode::ProtocolInvalid),
+        ("foreign_warning", ErrorCode::ProtocolInvalid),
         ("wrong_turn", ErrorCode::ProtocolInvalid),
         ("forged_args", ErrorCode::InvalidArgument),
         ("denied_tool", ErrorCode::ToolDenied),

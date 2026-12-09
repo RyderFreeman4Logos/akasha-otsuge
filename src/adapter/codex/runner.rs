@@ -213,7 +213,13 @@ impl AgentRunner for CodexRunner {
                 error: None,
             };
             setup.0 = None;
-            handle.send(json!({"id":1,"method":"initialize","params":{"clientInfo":{"name":"akasha_runner","version":env!("CARGO_PKG_VERSION")},"capabilities":{"experimentalApi":true}}})).await?;
+            // A thread-scoped warning can arrive before thread/start returns its ID.
+            handle
+                .send(json!({"id":1,"method":"initialize","params":{
+                    "clientInfo":{"name":"akasha_runner","version":env!("CARGO_PKG_VERSION")},
+                    "capabilities":{"experimentalApi":true,"optOutNotificationMethods":["warning"]}
+                }}))
+                .await?;
             Ok(Box::new(handle) as Box<dyn RunHandle>)
         })
     }

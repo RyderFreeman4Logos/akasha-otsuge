@@ -17,7 +17,8 @@ def read():
 def send(value):
     print(json.dumps(value), flush=True)
 
-assert read()['method'] == 'initialize'
+initialize = read()
+assert initialize['method'] == 'initialize'
 send({'id': 1, 'result': {'userAgent': 'akasha/0.164.0'}})
 send({'method': 'configWarning', 'params': {'summary': 'Ignored legacy config field', 'details': None}})
 send({'method': 'account/updated', 'params': {'authMode': 'chatgpt', 'planType': 'test'}})
@@ -34,6 +35,10 @@ assert 'token' not in json.dumps(request)
 catalog = next(sys.argv[i+1] for i, arg in enumerate(sys.argv[:-1]) if arg == '-c' and sys.argv[i+1].startswith('model_catalog_json='))
 model = json.loads(pathlib.Path(json.loads(catalog.split('=', 1)[1])).read_text())['models'][0]
 assert model['apply_patch_tool_type'] is None and model['shell_type'] == 'disabled'
+if scenario == 'success' and 'warning' not in initialize['params']['capabilities'].get('optOutNotificationMethods', []):
+    send({'method': 'warning', 'params': {'threadId': 'thread', 'message': 'Startup warning'}})
+if scenario == 'foreign_warning':
+    send({'method': 'warning', 'params': {'threadId': 'other', 'message': 'Unrelated thread'}})
 send({'id': 3, 'result': {'thread': {'id': 'thread'}, 'model': 'fixture', 'approvalPolicy': 'never', 'sandbox': {'type': 'readOnly', 'networkAccess': False}}})
 turn_request = read()
 assert turn_request['method'] == 'turn/start'
