@@ -17,7 +17,6 @@ if pid == 0:
 data = b""
 sent = False
 status = None
-ended = 0
 deadline = time.monotonic() + 30
 try:
     while time.monotonic() < deadline:
@@ -45,14 +44,18 @@ try:
                     subprocess.run(base + ["config", "reload"], check=True, capture_output=True)
                 os.write(fd, (match[1] if sys.argv[4].startswith("confirm") else b"decline") + b"\n")
                 sent = True
+    else:
+        raise TimeoutError("operator PTY did not close")
+    # A child may exit while its final JSON is still buffered in the PTY.
+    # Collect its status only after the last bytes and EOF have been read.
+    while time.monotonic() < deadline:
         ended, observed_status = os.waitpid(pid, os.WNOHANG)
         if ended:
             status = observed_status
             break
+        time.sleep(0.01)
     else:
         raise TimeoutError("operator CLI did not terminate")
-    if not ended:
-        _, status = os.waitpid(pid, 0)
     response = None
     for line in data.decode().splitlines():
         try:
