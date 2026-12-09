@@ -359,13 +359,22 @@ if scenario.startswith('editor'):
                 start = value['end']
             if handle == investigation['outcome'] and (root / 'probe-incident-read-bounds').exists():
                 eof = tool('context_read', {'handle':handle, 'start':value['total_bytes'], 'max_bytes':1})
-                assert eof['kind'] == 'error' and eof['value']['code'] == 'INVALID_ARGUMENT'
+                assert eof['kind'] == 'text'
+                assert eof['value']['text'] == '' and eof['value']['sources'] == []
+                assert not eof['value']['truncated'] and 'min_bytes_to_advance' not in eof['value']
                 missing = 'incident:log:' + str(len(investigation['logs']))
                 denied = tool('context_read', {'handle':missing, 'start':value['total_bytes']+1, 'max_bytes':1})
                 assert denied['kind'] == 'error' and denied['value']['code'] == 'READ_DENIED'
             if handle != investigation['outcome']:
                 log = json.loads(text)
                 raw = log['text'].encode() if log['encoding'] == 'utf8' else bytes.fromhex(log['raw_hex'])
+                if (root / 'probe-incident-read-bounds').exists():
+                    offset = text.encode().index('中'.encode())
+                    small = tool('context_read', {'handle':handle,'start':offset,'max_bytes':1})['value']
+                    assert small['start'] == small['end'] == offset and small['truncated']
+                    assert small['text'] == '' and small['sources'] == [] and small['min_bytes_to_advance'] == 3
+                    retried = tool('context_read', {'handle':handle,'start':offset,'max_bytes':small['min_bytes_to_advance']})['value']
+                    assert retried['text'] == '中' and retried['sources']
             else:
                 raw = text.encode()
             evidence[handle] = dict(sha256=hashlib.sha256(raw).hexdigest(), bytes=len(raw), pages=pages)
@@ -448,6 +457,7 @@ if scenario.startswith('conclusion_') or 'status' in turn_request['params']['out
         memories=seen_memories, conditions=[], conflicts=[], gaps=[] if seen_sources or seen_memories else ['no_evidence'])
     if scenario in ('conclusion_applicability', 'conclusion_context_gap'):
         fields = turn_request['params']['outputSchema']['properties']
+        assert 'For incomplete, include at least one gap or conflict' in fields['status']['description']
         assert 'Every gap makes publication incomplete' in fields['gaps']['description']
         assert 'caveats about applying a recorded decision' in fields['answer']['description']
         conclusion['answer'] = 'The evidence records the decision. Its implementation has not been verified.'

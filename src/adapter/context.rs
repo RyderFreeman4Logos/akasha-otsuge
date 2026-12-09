@@ -112,10 +112,38 @@ pub struct ContextText {
     pub start: usize,
     pub end: usize,
     pub total_bytes: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub min_bytes_to_advance: Option<usize>,
     pub sha256: String,
     pub truncated: bool,
     pub sources: Vec<crate::domain::SourceSpan>,
 }
+
+impl ContextText {
+    pub(crate) fn window(
+        text: &str,
+        start: usize,
+        end: usize,
+        sha256: String,
+        sources: Vec<crate::domain::SourceSpan>,
+    ) -> Self {
+        Self {
+            text: text[start..end].into(),
+            start,
+            end,
+            total_bytes: text.len(),
+            min_bytes_to_advance: if end == start {
+                text[start..].chars().next().map(char::len_utf8)
+            } else {
+                None
+            },
+            sha256,
+            truncated: end < text.len(),
+            sources,
+        }
+    }
+}
+
 #[derive(Debug, Serialize)]
 pub struct ContextPagination {
     pub tools: [&'static str; 2],
@@ -161,7 +189,6 @@ pub(crate) enum ReadRangeRejection {
     MaxBytesAboveLimit,
     StartPastEnd,
     StartNotUtf8Boundary,
-    EmptyIncidentRange,
 }
 
 #[derive(Default)]
@@ -423,15 +450,13 @@ impl<'a> CapturedContext<'a> {
                     Some(source)
                 })
                 .collect();
-            Ok(ContextText {
-                text: text[start..end].into(),
+            Ok(ContextText::window(
+                &text,
                 start,
                 end,
-                total_bytes: text.len(),
-                sha256: event.event.text_sha256,
-                truncated: end < text.len(),
+                event.event.text_sha256,
                 sources,
-            })
+            ))
         })
         .await
     }

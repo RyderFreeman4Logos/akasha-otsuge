@@ -1,5 +1,5 @@
 use super::*;
-use crate::adapter::{ContextText, ReadRangeRejection};
+use crate::adapter::ContextText;
 
 #[derive(serde::Serialize)]
 pub(super) struct Fragment {
@@ -123,10 +123,15 @@ impl Research<'_> {
             serde_json::to_string(&value)?
         };
         let end = bounds.end(&text, start, max_bytes)?;
-        if end == start {
-            return Err(bounds.reject(ReadRangeRejection::EmptyIncidentRange).into());
-        }
         let sha256 = hash(text.as_bytes());
+        if let Some(evidence) = self.incident_reads.get(handle)
+            && (evidence.sha256 != sha256 || evidence.total_bytes != text.len())
+        {
+            return Err(Error("SOURCE_CHANGED"));
+        }
+        if end == start {
+            return Ok(ContextText::window(&text, start, end, sha256, vec![]));
+        }
         let event_id = format!(
             "incident-source/{}",
             hash(&serde_json::to_vec(&(
@@ -172,9 +177,6 @@ impl Research<'_> {
                 sha256: sha256.clone(),
                 fragments: vec![],
             });
-        if evidence.sha256 != sha256 || evidence.total_bytes != text.len() {
-            return Err(Error("SOURCE_CHANGED"));
-        }
         if !evidence
             .fragments
             .iter()
@@ -186,14 +188,6 @@ impl Research<'_> {
                 source: source.clone(),
             });
         }
-        Ok(ContextText {
-            text: chunk.into(),
-            start,
-            end,
-            total_bytes: text.len(),
-            sha256,
-            truncated: end < text.len(),
-            sources: vec![source],
-        })
+        Ok(ContextText::window(&text, start, end, sha256, vec![source]))
     }
 }

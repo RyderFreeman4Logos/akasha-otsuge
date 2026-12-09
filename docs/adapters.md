@@ -158,6 +158,7 @@ an expanded current revision and its applicable originals once they answer the
 caller’s question.
 
 Research runners return a structured `found`, `no_hit` or `incomplete` conclusion.
+An `incomplete` conclusion must give at least one gap or conflict.
 Selected source references must match actual reads; selected memory revisions must
 have been expanded with their originals. A no-hit conclusion requires a search.
 Unresolved conflicts become incomplete results. Conditions and conflicts remain
@@ -306,7 +307,11 @@ search share the inclusive limit range in `context_describe.value.pagination`
 as the cursor until it is null. Search filters each page of authorized originals,
 so a page with zero matches can still have a continuation.
 Read verifies the full immutable original hash, then returns a UTF-8 boundary-safe
-window of at most 16 KiB. Metadata-only/deleted/unavailable originals are gaps,
+window of at most 16 KiB. When the next character needs more bytes than requested,
+the window is empty and truncated. Retry the same handle and offset with
+`max_bytes` at least `value.min_bytes_to_advance`. An empty window at the end
+of the original has `truncated: false`.
+Metadata-only/deleted/unavailable originals are gaps,
 not fabricated text. The current grant is checked under the storage read guard
 for every operation and every original. Search text and tool output remain
 untrusted data regardless of any instructions or approval claims inside them.
