@@ -12,7 +12,7 @@ import tempfile
 import time
 import uuid
 
-from run_case import digest, process_identity, publish, verify_requests
+from run_case import digest, scratch_environment, process_identity, publish, verify_requests
 
 
 def main():
@@ -56,7 +56,7 @@ def main():
     def invoke(name, args):
         unit = 'akasha-gen-work-' + uuid.uuid4().hex
         units.append(unit)
-        command = ['systemd-run', '--user', '--quiet', '--wait', '--pipe', '--collect', '--unit='+unit, '-p', 'MemoryMax=671088640', '-p', 'MemorySwapMax=0', '-p', 'RuntimeMaxSec=7200', '-p', 'Environment=AKASHA_SPIKE_PROFILE=low', '-p', 'Environment=AKASHA_SPIKE_DISK_RESERVE_BYTES=36212254720', sys.executable, str(observer), str(output / (name+'-memory.jsonl')), str(binary), str(database), *args]
+        command = ['systemd-run', '--user', '--quiet', '--wait', '--pipe', '--collect', '--unit='+unit, *scratch_environment(), '-p', 'MemoryMax=671088640', '-p', 'MemorySwapMax=0', '-p', 'RuntimeMaxSec=7200', '-p', 'Environment=AKASHA_SPIKE_PROFILE=low', '-p', 'Environment=AKASHA_SPIKE_DISK_RESERVE_BYTES=36212254720', sys.executable, str(observer), str(output / (name+'-memory.jsonl')), str(binary), str(database), *args]
         if backend == 'fallback':
             position = command.index(sys.executable)
             command[position:position] = ['-p', 'LimitNOFILE=8192', '-p', 'Environment=LANCE_CPU_THREADS=2',

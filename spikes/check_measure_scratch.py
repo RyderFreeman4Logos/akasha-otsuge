@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
 """Native scratch stays beside its receipts and is removed after success or failure."""
 import json
+import os
 import pathlib
-import shutil
 import subprocess
 import sys
 import uuid
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent / "helix"))
+from run_case import scratch_environment
 
 
 def main():
@@ -28,13 +31,19 @@ raise SystemExit(int(sys.argv[2]))
 '''
     records = []
     for mode, expected in [('0', 0), ('7', 7), ('descendant', 1)]:
+        root = output / ('configured-root' if mode == '7' else '.akasha-scratch')
         unit = 'akasha-scratch-test-' + uuid.uuid4().hex
         samples = output / f'{mode}.jsonl'
+        os.environ["AKASHA_SCRATCH_TTL_SECONDS"] = "0"
+        if mode == '7':
+            os.environ["AKASHA_SCRATCH_ROOT"] = str(root)
+        else:
+            os.environ.pop("AKASHA_SCRATCH_ROOT", None)
         command = ['systemd-run', '--user', '--quiet', '--wait', '--pipe', '--collect',
-                   '--unit=' + unit, '-p', 'MemoryMax=134217728', '-p', 'MemorySwapMax=0',
+                   '--unit=' + unit, *scratch_environment(), '-p', 'MemoryMax=134217728', '-p', 'MemorySwapMax=0',
                    '-p', 'RuntimeMaxSec=30', '-p', 'Environment=TMPDIR=/tmp',
                    sys.executable, str(pathlib.Path(__file__).with_name('measure.py')),
-                   str(samples), sys.executable, '-c', child, str(output), mode]
+                   str(samples), sys.executable, '-c', child, str(root), mode]
         result = subprocess.run(command, capture_output=True, timeout=60)
         (output / f'{mode}.stdout').write_bytes(result.stdout)
         (output / f'{mode}.stderr').write_bytes(result.stderr)
@@ -44,7 +53,7 @@ raise SystemExit(int(sys.argv[2]))
         assert events[-1]['event'] == 'exit' and events[-1]['code'] == expected, events[-1]
         reply = json.loads(result.stdout)
         scratch = pathlib.Path(reply['scratch'])
-        assert scratch.parent == output, scratch
+        assert scratch.parent == root and scratch.parent.stat().st_dev == output.stat().st_dev, scratch
         assert events[0]['native_environment']['TMPDIR'] == str(scratch)
         state = subprocess.run(['systemctl', '--user', 'is-active', unit], capture_output=True, text=True)
         assert state.stdout.strip() in {'inactive', 'unknown', 'failed'}, state.stdout
@@ -55,7 +64,21 @@ raise SystemExit(int(sys.argv[2]))
             if stat.exists():
                 fields = stat.read_text().rsplit(')', 1)[1].split()
                 assert fields[19] != reply['start_ticks'] or fields[0] in {'Z', 'X'}
-            shutil.rmtree(scratch)
+            collector = pathlib.Path(__file__).resolve().parents[1] / 'scripts/cleanup_scratch.py'
+            report = subprocess.check_output([sys.executable, str(collector), '--root', str(root)], text=True)
+            row = next(row for row in map(json.loads, report.splitlines()) if row['path'] == str(scratch))
+            assert not row['removed'] and scratch.exists(), row
+            if row.get('eligible'):
+                report = subprocess.check_output([sys.executable, str(collector), '--root', str(root),
+                                                  '--apply'], text=True)
+                assert any(json.loads(line)['removed'] for line in report.splitlines())
+            else:
+                # The host may hide unrelated same-UID descriptors. The fixture owns
+                # this single known file and verifies its service stopped above.
+                assert 'Permission denied' in row['reason'], row
+                (scratch / 'payload').unlink()
+                scratch.rmdir()
+                (root / 'leases' / (scratch.name + '.json')).unlink()
         else:
             assert events[-1]['scratch_cleanup']['removed'] and not scratch.exists()
     (output / 'result.json').write_text(json.dumps(dict(status='passed', cases=records), indent=2) + '\n')
