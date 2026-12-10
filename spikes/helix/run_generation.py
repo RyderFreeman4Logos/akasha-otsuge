@@ -13,7 +13,7 @@ import time
 import tomllib
 import uuid
 
-from run_case import digest, generation_id, process_identity, publish
+from run_case import digest, observer_identity, scratch_environment, generation_id, process_identity, publish
 
 MIN_RESERVE = 30 * 1024**3 + 4_000_000_000
 OPERATIONS = {'begin_corpus', 'backfill', 'build', 'catch_up', 'activate', 'abort_index', 'seed_text', 'verify_text', 'prune_versions', 'retire_generation'}
@@ -121,7 +121,7 @@ def main():
                 if prior['phase'] not in {'completed', 'abandoned'}:
                     raise ValueError('prior database operation needs explicit reconciliation')
     observer = pathlib.Path(__file__).resolve().parents[1] / 'measure.py'
-    identity = dict(config=config, binary_sha256=digest(binary), request_sha256=hashlib.sha256(request_bytes).hexdigest(), controller_sha256=digest(__file__), observer_sha256=digest(observer), helpers_sha256=digest(pathlib.Path(__file__).with_name('run_case.py')))
+    identity = dict(config=config, binary_sha256=digest(binary), request_sha256=hashlib.sha256(request_bytes).hexdigest(), controller_sha256=digest(__file__), **observer_identity(observer), helpers_sha256=digest(pathlib.Path(__file__).with_name('run_case.py')))
     manifest_bytes = None
     if request['op'] == 'begin_corpus':
         with pathlib.Path(request['manifest']).resolve(strict=True).open('rb') as source:
@@ -191,7 +191,7 @@ def main():
             native_args.append(request['verification_id'])
     else:
         native_args = ['--generation', str(output / 'request.json')]
-    command = ['systemd-run', '--user', '--quiet', '--wait', '--pipe', '--collect', '--unit='+unit,
+    command = ['systemd-run', '--user', '--quiet', '--wait', '--pipe', '--collect', '--unit='+unit, *scratch_environment(),
                '-p', f'MemoryMax={(640 if run["profile"] == "low" else 2048)*1024**2}',
                '-p', 'MemorySwapMax=0', '-p', 'LimitNOFILE=8192',
                '-p', f'RuntimeMaxSec={run["seconds"]}',

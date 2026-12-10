@@ -20,6 +20,17 @@ def digest(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
+def scratch_environment():
+    names = ("AKASHA_SCRATCH_ROOT", "AKASHA_SCRATCH_TTL_SECONDS", "AKASHA_SCRATCH_ISSUE")
+    return [f"--setenv={name}={os.environ[name]}" for name in names if name in os.environ]
+
+
+def observer_identity(observer):
+    return {"observer_sha256": digest(observer),
+            "scratch_manager_sha256": digest(observer.parents[1] / "scripts/cleanup_scratch.py"),
+            "scratch_environment": scratch_environment()}
+
+
 def generation_id(value):
     return type(value) is int and 1 <= value <= 2**64 - 1
 
@@ -365,7 +376,7 @@ def main():
     identity = {"config": config, "binary_sha256": digest(binary), "fixture_sha256": digest(fixture),
                 "fixture_vector_sha256": vector_sha256,
                 "manifest_sha256": digest(manifest) if manifest else None, "database": str(root),
-                "controller_sha256": digest(__file__), "observer_sha256": digest(observer)}
+                "controller_sha256": digest(__file__), **observer_identity(observer)}
     if run.get('cold_cache'):
         identity['cold_cache_sha256'] = digest(observer.with_name('cold_cache.py'))
     if correction_bytes is not None:
@@ -433,7 +444,7 @@ def main():
             from cold_cache import prepare
             prepare(root, directory, owner_lock)
         limit = (640 if run["profile"] == "low" else 2048) * 1024**2
-        command = ["systemd-run", "--user", "--wait", "--pipe", "--collect", "--unit=" + state["unit"],
+        command = ["systemd-run", "--user", "--wait", "--pipe", "--collect", "--unit=" + state["unit"], *scratch_environment(),
                    "-p", f"MemoryMax={limit}", "-p", "MemorySwapMax=0", "-p", f"RuntimeMaxSec={max(run['seconds'], 7200 if 'rebuild_generation' in run else 0) + 900}",
                    "-p", "Environment=AKASHA_SPIKE_PROFILE=" + run["profile"],
                    "-p", "LimitNOFILE=8192",

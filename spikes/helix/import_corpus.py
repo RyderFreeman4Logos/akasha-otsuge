@@ -12,7 +12,7 @@ import sys
 import time
 import uuid
 
-from run_case import digest, process_identity, publish
+from run_case import digest, observer_identity, scratch_environment, process_identity, publish
 
 OWNER = "akasha-otsuge MVP-003 owned corpus import and database\n"
 
@@ -125,7 +125,7 @@ def main():
             "free_reserve_bytes": 30 * 1024**3}
     reserved_during_import = sum(plan.values()) - plan["authority_bytes"]
     identity = {"input": str(inputs), "manifest_sha256": digest(manifest_path),
-                "preparer_sha256": digest(prepare), "observer_sha256": digest(observer),
+                "preparer_sha256": digest(prepare), **observer_identity(observer),
                 "controller_sha256": digest(__file__), "data_python": str(data_python),
                 "profile": "high", "producer_memory_max": 8 * 1024**3,
                 "engine_memory_max": 2 * 1024**3, "runtime_max_seconds": 43200,
@@ -176,7 +176,7 @@ def main():
     publish(state_path, state)
     common = ["systemd-run", "--user", "--quiet", "--wait", "--pipe", "--collect", "-p", "MemorySwapMax=0", "-p", "RuntimeMaxSec=43200"]
     producer_command = common + ["--unit=" + units[0], "-p", "MemoryMax=8589934592", str(data_python), str(prepare), "stream", str(inputs), str(manifest_path)]
-    consumer_command = common + ["--unit=" + units[1], "-p", "MemoryMax=2147483648", "-p", "Environment=AKASHA_SPIKE_PROFILE=high",
+    consumer_command = common + [*scratch_environment(), "--unit=" + units[1], "-p", "MemoryMax=2147483648", "-p", "Environment=AKASHA_SPIKE_PROFILE=high",
                                  sys.executable, str(observer), str(attempt_dir / "memory.jsonl"), str(run / "probe"),
                                  str(run / "database"), "--resume-load" if args.resume or args.adopt_run else "--load", "/dev/stdin", str(manifest_path)]
     attempt.update(producer_command=producer_command, consumer_command=consumer_command)

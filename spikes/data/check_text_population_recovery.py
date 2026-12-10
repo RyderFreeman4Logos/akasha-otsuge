@@ -10,7 +10,7 @@ import time
 import uuid
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]/'helix'))
-from run_case import digest, process_identity, publish
+from run_case import digest, observer_identity, scratch_environment, process_identity, publish
 
 
 def main():
@@ -22,13 +22,13 @@ def main():
     prepared = output/'preparation'
     started, attempts = time.monotonic(), []
     identity = dict(controller=process_identity(os.getpid()), harness_sha256=digest(pathlib.Path(__file__)),
-        script_sha256=digest(script), observer_sha256=digest(observer), interpreter=str(pathlib.Path(sys.executable).resolve()),
+        script_sha256=digest(script), **observer_identity(observer), interpreter=str(pathlib.Path(sys.executable).resolve()),
         manifest_sha256=digest(manifest), reference_sha256=digest(reference))
     publish(output/'admission.json', identity)
 
     def launch(name, resume, interrupt=False):
         unit = 'akasha-text-recovery-'+uuid.uuid4().hex
-        command = ['systemd-run','--user','--quiet','--wait','--pipe','--collect','--unit='+unit,
+        command = ['systemd-run','--user','--quiet','--wait','--pipe','--collect','--unit='+unit, *scratch_environment(),
             '-p','MemoryMax=8589934592','-p','MemorySwapMax=0','-p','RuntimeMaxSec=3600',
             sys.executable,str(observer),str(output/(name+'-memory.jsonl')),sys.executable,str(script),
             str(inputs),str(manifest),str(prepared),*(['--resume'] if resume else [])]

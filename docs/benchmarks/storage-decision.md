@@ -239,6 +239,27 @@ that attempt's exclusive scratch is removed; authority and committed indexes sta
 intact. The single-worker result is recorded below; sustained workload acceptance
 remains open.
 
+For new runs, `spikes/measure.py` creates a private `.akasha-scratch` directory
+beside the sample receipt. Set `AKASHA_SCRATCH_ROOT` to an absolute, symlink-free
+path on the desired measurement filesystem to share a root across runs. The
+observer records a lease under `leases/`. It includes the owner PID and start
+time, service cgroup, receipt path, expiry and optional `AKASHA_SCRATCH_ISSUE`
+label. Keep archives, packages, and receipts outside run directories.
+
+A normal exit releases the native scratch once its service workers exit. After
+a crash, registrations expire after 86,400 seconds by default. Set
+`AKASHA_SCRATCH_TTL_SECONDS` before starting a run to change that interval.
+Inspect the registered paths and reasons for retaining them with
+`python3 scripts/cleanup_scratch.py --root /absolute/path/to/.akasha-scratch`.
+Repeat with `--apply` to remove eligible runs. Run the collector in the owner's
+PID namespace with access to its same-user processes. Keep use of the private
+run directory within the measured service. An inaccessible process,
+open handle, mount, or nested Btrfs subvolume can keep a run in the report.
+For crash recovery the observer persists a random registration ID on the native
+directory itself. Filesystems without user extended attributes permit cleanup
+by the live observer only. Unregistered directories and historical campaigns
+require their own custody checks.
+
 ### Full native index coverage
 
 [The single-worker receipt](results/fallback-full-index/summary.json) completes
