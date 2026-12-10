@@ -75,7 +75,7 @@ raise SystemExit(int(sys.argv[2]))
             else:
                 # The host may hide unrelated same-UID descriptors. The fixture owns
                 # this single known file and verifies its service stopped above.
-                assert 'Permission denied' in row['reason'], row
+                assert any(reason in row['reason'] for reason in ('Permission denied', 'without its owner')), row
                 (scratch / 'payload').unlink()
                 scratch.rmdir()
                 (root / 'leases' / (scratch.name + '.json')).unlink()

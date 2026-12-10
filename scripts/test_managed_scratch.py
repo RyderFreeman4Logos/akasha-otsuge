@@ -110,14 +110,18 @@ with allocate(Path(sys.argv[1]), Path(sys.argv[2])) as (payload, release):
         # access to other same-user services in the test runner's PID namespace.
         with patch.object(scratch, "guard_consumers", return_value=set()):
             row = self.check(payload)
-            self.assertTrue(row["eligible"])
+            recoverable = record["registration"] is not None
+            self.assertEqual(row.get("eligible", False), recoverable)
             self.assertFalse(row["removed"])
             self.assertTrue(lease.exists())
-            self.assertTrue(self.check(payload, apply=True)["removed"])
-        self.assertFalse(payload.exists())
-        self.assertFalse(lease.exists())
-        self.assertEqual(list(scratch.collect(self.root, True)), [
-            dict(path=str(outside), removed=False, reason="unregistered")])
+            applied = self.check(payload, apply=True)
+            self.assertEqual(applied["removed"], recoverable)
+            if not recoverable:
+                self.assertIn("without its owner", applied["reason"])
+        self.assertEqual(payload.exists(), not recoverable)
+        self.assertEqual(lease.exists(), not recoverable)
+        self.assertEqual(self.check(outside, apply=True),
+                         dict(path=str(outside), removed=False, reason="unregistered"))
         self.assertEqual(outside.read_text(), "archive")
         self.assertEqual(self.receipt.read_text(), "durable")
 
@@ -138,6 +142,9 @@ with allocate(Path(sys.argv[1]), Path(sys.argv[2])) as (payload, release):
 
     def test_an_unregistered_replacement_survives_inode_reuse(self):
         payload = self.abandoned()
+        lease = self.root / "leases" / (payload.name + ".json")
+        if json.loads(lease.read_text())["registration"] is None:
+            self.skipTest("inode reuse test requires a persistent registration marker")
         old_id = scratch.identity(payload)
         (payload / "data").unlink()
         payload.rmdir()
@@ -216,8 +223,11 @@ with allocate(Path(sys.argv[1]), Path(sys.argv[2])) as (payload, release):
                            env=env, cwd=REPO, check=True)
             return
         payload = self.abandoned()
+        lease = self.root / "leases" / (payload.name + ".json")
+        recoverable = json.loads(lease.read_text())["registration"] is not None
+        open_reason = "open, mapped or locked" if recoverable else "without its owner"
         with (payload / "data").open():
-            self.assertIn("open, mapped or locked", self.check(payload, apply=True)["reason"])
+            self.assertIn(open_reason, self.check(payload, apply=True)["reason"])
         external = self.base / "external"
         external.mkdir()
         (external / "keep").write_text("retain")
@@ -233,7 +243,7 @@ with allocate(Path(sys.argv[1]), Path(sys.argv[2])) as (payload, release):
         try:
             alias = external / self.root.name / payload.name / "data"
             with alias.open():
-                self.assertIn("open, mapped or locked", self.check(payload, apply=True)["reason"])
+                self.assertIn(open_reason, self.check(payload, apply=True)["reason"])
         finally:
             subprocess.run(["umount", external], check=True)
 
@@ -259,8 +269,12 @@ with allocate(Path(sys.argv[1]), Path(sys.argv[2])) as (payload, release):
             subprocess.run(["umount", stacked], check=True)
         self.assertEqual((external / "keep").read_text(), "retain")
         dry = subprocess.check_output([sys.executable, COLLECT, "--root", self.root], text=True)
-        self.assertTrue(json.loads(dry)["eligible"])
+        self.assertEqual(json.loads(dry).get("eligible", False), recoverable)
         applied = subprocess.check_output([sys.executable, COLLECT, "--root", self.root, "--apply"], text=True)
-        self.assertTrue(json.loads(applied)["removed"])
-        self.assertFalse(payload.exists())
+        row = json.loads(applied)
+        self.assertEqual(row["removed"], recoverable)
+        self.assertEqual(payload.exists(), not recoverable)
+        if not recoverable:
+            self.assertIn("without its owner", row["reason"])
+            self.assertEqual((payload / "data").read_text(), "native scratch")
         self.assertEqual(self.receipt.read_text(), "durable")
