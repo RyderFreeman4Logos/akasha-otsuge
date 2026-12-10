@@ -21,6 +21,7 @@ class ScratchSpace(unittest.TestCase):
         for kind in ("data", "metadata"):
             self.files(f"allocation/{kind}", total_bytes=1000, bytes_used=100,
                        bytes_reserved=10, bytes_may_use=20, bytes_readonly=30, bytes_pinned=40)
+        (self.fs / "allocation/data/single").mkdir()
         self.files("allocation/metadata", chunk_size=16)
         (self.fs / "allocation/metadata/dup").mkdir()
         self.enterContext(patch.object(space, "BTRFS_SYSFS", self.root))
@@ -47,7 +48,15 @@ class ScratchSpace(unittest.TestCase):
         self.files("allocation/metadata", total_bytes=201)
         self.assertEqual(space.available_bytes(self.root), 0)
         self.raw_free = 40
-        self.assertGreater(space.available_bytes(self.root), 0)
+        self.assertEqual(space.available_bytes(self.root), 808)
+
+    def test_unallocated_dup_and_raid_space_is_not_linear(self):
+        self.raw_free = 32
+        self.files("allocation/data", total_bytes=200)
+        (self.fs / "allocation/data/single").rename(self.fs / "allocation/data/dup")
+        self.assertEqual(space.available_bytes(self.root), 16)
+        (self.fs / "allocation/data/dup").rename(self.fs / "allocation/data/raid1")
+        self.assertEqual(space.available_bytes(self.root), 0)
 
     def test_quota_uses_outstanding_reservations_and_applicable_ancestors(self):
         self.files("qgroups", inconsistent=0)
@@ -62,6 +71,28 @@ class ScratchSpace(unittest.TestCase):
         self.files("qgroups", inconsistent=1)
         with self.assertRaisesRegex(ValueError, "inconsistent"):
             space.available_bytes(self.root)
+
+    def test_writable_overlay_follows_the_existing_upper_ancestor_in_its_namespace(self):
+        proc = self.root / "proc"
+        proc.mkdir()
+        (proc / "root").symlink_to(self.root)
+        upper = self.root / "upper"
+        upper.mkdir()
+        (upper / "inside").mkdir()
+        lower_only = self.root / "overlay/inside/lower-only"
+        lower_only.mkdir(parents=True)
+        fd = space.os.open(lower_only, space.os.O_RDONLY)
+        self.addCleanup(space.os.close, fd)
+        mount_id = next(line.split()[1] for line in Path(f"/proc/self/fdinfo/{fd}").read_text().splitlines()
+                        if line.startswith("mnt_id:"))
+        row = f"{mount_id} 1 0:20 / /overlay rw - overlay overlay rw,upperdir=/upper"
+        (proc / "mountinfo").write_text(row)
+        with patch.object(space, "fd_available", return_value=9) as backing:
+            self.assertEqual(space.overlay_available(fd, proc, Path("/overlay/inside/lower-only"), set(), 100), 9)
+            self.assertEqual(backing.call_args.args[2], Path("/upper/inside"))
+        (proc / "mountinfo").write_text(row.replace("upperdir=/upper", "upperdir=/hidden"))
+        with self.assertRaises((ValueError, NotADirectoryError)):
+            space.overlay_available(fd, proc, Path("/overlay/inside/lower-only"), set(), 100)
 
     def test_other_filesystem_uses_its_normal_available_space(self):
         self.ioctl.side_effect = OSError(errno.ENOTTY, "unsupported")

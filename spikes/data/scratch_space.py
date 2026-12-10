@@ -3,6 +3,7 @@
 import errno
 import fcntl
 import os
+import re
 from pathlib import Path
 import struct
 import subprocess
@@ -34,74 +35,160 @@ def quota_free(group):
             for bit, counter in [(1, "referenced"), (2, "exclusive")] if flags & bit]
 
 
+def daemon_path(root, path, *, existing_directory=False):
+    # An absolute symlink below /proc/PID/root otherwise jumps to the caller's mounts.
+    for _ in range(41):
+        resolved = Path("/")
+        parts = path.parts[1:]
+        for i, part in enumerate(parts):
+            if part == "..":
+                resolved = resolved.parent
+                continue
+            resolved = resolved / part
+            entry = root / resolved.relative_to("/")
+            if entry.is_symlink():
+                path = resolved.parent.joinpath(entry.readlink(), *parts[i + 1 :])
+                break
+            if existing_directory and not entry.is_dir():
+                raise NotADirectoryError(entry)
+        else:
+            return resolved
+    raise ValueError("too many symlinks in daemon storage path")
+
+
+def overlay_available(fd, proc, visible, seen, free):
+    mount_id = next(line.split()[1] for line in Path(f"/proc/self/fdinfo/{fd}").read_bytes().splitlines()
+                    if line.startswith(b"mnt_id:"))
+    if mount_id in seen:
+        raise ValueError("overlay scratch backing path is cyclic or hidden")
+    for line in (proc / "mountinfo").read_bytes().splitlines():
+        before, _, after = line.partition(b" - ")
+        fields = before.split()
+        if fields[0] != mount_id:
+            continue
+        kind, _, options = after.split(maxsplit=2)
+        if kind != b"overlay":
+            return free
+        def decode(raw):
+            return Path(os.fsdecode(re.sub(rb"\\([0-7]{3})", lambda m: bytes([int(m[1], 8)]), raw)))
+        # mountinfo escapes option delimiters as octal when showing overlay paths.
+        upper = next((decode(o[9:]) for o in options.split(b",") if o.startswith(b"upperdir=")), None)
+        if upper is None or not upper.is_absolute() or ".." in upper.parts:
+            raise ValueError("writable overlay upper directory unavailable")
+        upper = daemon_path(proc / "root", upper, existing_directory=True)
+        mountpoint, mountroot = decode(fields[4]), decode(fields[3])
+        visible = daemon_path(proc / "root", visible, existing_directory=True)
+        suffix = mountroot.relative_to("/") / visible.relative_to(mountpoint)
+        directory = os.open(proc / "root", os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            resolved = Path("/")
+            for n, part in enumerate((*upper.parts[1:], *suffix.parts)):
+                try:
+                    child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=directory)
+                except FileNotFoundError:
+                    if n < len(upper.parts) - 1:
+                        raise ValueError("overlay upper directory is hidden in its mount namespace") from None
+                    break  # A lower-only directory will copy up on its nearest existing upper parent.
+                os.close(directory)
+                directory = child
+                resolved = resolved / part
+            stat = os.fstatvfs(fd)
+            backing = os.fstatvfs(directory)
+            if (stat.f_blocks, stat.f_frsize) != (backing.f_blocks, backing.f_frsize):
+                raise ValueError("overlay upper directory is on a different volume")
+            return min(free, fd_available(directory, proc, resolved, seen | {mount_id}))
+        finally:
+            os.close(directory)
+    raise ValueError("scratch mount is not visible in its namespace")
+
+
 def available_bytes(path):
+    path = Path(path).absolute()
+    parts = path.parts
+    if len(parts) >= 4 and parts[1] == "proc" and parts[3] == "root":
+        proc = Path("/proc") / parts[2]
+        visible = Path("/", *parts[4:])
+    else:
+        proc = Path("/proc/self")
+        visible = path.resolve(strict=True)
     fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
     try:
-        stat = os.fstatvfs(fd)
-        free = stat.f_bavail * stat.f_frsize
-        # linux/btrfs.h: BTRFS_IOC_FS_INFO, DEV_INFO and GET_SUBVOL_INFO.
-        try:
-            info = fcntl.ioctl(fd, 0x8400941F, bytes(1024))
-        except OSError as exc:
-            if exc.errno == errno.ENOTTY:
-                return free
-            raise
-        fs = BTRFS_SYSFS / str(uuid.UUID(bytes=info[16:32]))
-        devices = list((fs / "devinfo").iterdir())
-        if len(devices) != struct.unpack_from("=Q", info, 8)[0]:
-            raise ValueError("Btrfs device set changed during scratch preflight")
-        unallocated = 0
-        for device in devices:
-            if read_int(device, "missing") or not read_int(device, "writeable"):
-                continue
-            args = bytearray(4096)
-            struct.pack_into("=Q", args, 0, int(device.name))
-            fcntl.ioctl(fd, 0xD000941E, args)
-            used, total = struct.unpack_from("=QQ", args, 24)
-            unallocated += total - used
-
-        allocation = fs / "allocation"
-        data = allocation / "data"
-        metadata = allocation / "metadata"
-        if not data.is_dir():
-            data = metadata = allocation / "mixed"
-        # Already allocated chunks can serve new writes even when the device
-        # has little unallocated space. statvfs also accounts for RAID profiles.
-        free = min(free, group_free(data) + unallocated)
-        if group_free(metadata) < struct.unpack_from("=I", info, 32)[0]:
-            # With exhausted metadata, the device must have room to allocate a chunk.
-            # Aggregate free bytes cannot prove RAID placement on multiple devices.
-            single = (metadata / "single").is_dir()
-            duplicate = (metadata / "dup").is_dir()
-            chunk_bytes = read_int(metadata, "chunk_size") * (2 if duplicate else 1)
-            if len(devices) != 1 or not (single or duplicate) or unallocated < chunk_bytes:
-                return 0
-
-        groups = fs / "qgroups"
-        if groups.is_dir():
-            if read_int(groups, "inconsistent"):
-                raise ValueError("Btrfs quota counters are inconsistent")
-            subvolume = struct.unpack_from("=Q", fcntl.ioctl(fd, 0x81F8943C, bytes(504)))[0]
-            leaf = groups / f"0_{subvolume}"
-            limits = quota_free(leaf) if leaf.is_dir() else []
-            # The kernel exposes counters in sysfs but not ancestry. Ask for
-            # the applicable ancestors only when a higher-level group is limited.
-            if any(read_int(q, "limit_flags") & 3 for q in groups.glob("[1-9]*_*")):
-                output = subprocess.check_output(
-                    ["btrfs", "qgroup", "show", "-F", "--raw", f"/proc/self/fd/{fd}"],
-                    pass_fds=(fd,), text=True, timeout=15, env={**os.environ, "LC_ALL": "C"},
-                )
-                ids = [line.split()[0] for line in output.splitlines()
-                       if line.lstrip()[:1].isdigit()]
-                if f"0/{subvolume}" not in ids:
-                    raise ValueError("Btrfs quota ancestry could not be verified")
-                for group_id in ids:
-                    level, number = group_id.split("/")
-                    if not level.isdecimal() or not number.isdecimal():
-                        raise ValueError("invalid Btrfs quota group")
-                    if level != "0":
-                        limits.extend(quota_free(groups / f"{level}_{number}"))
-            free = min([free, *limits])
-        return free
+        return fd_available(fd, proc, visible, set())
     finally:
         os.close(fd)
+
+
+def fd_available(fd, proc, visible, seen):
+    stat = os.fstatvfs(fd)
+    free = stat.f_bavail * stat.f_frsize
+    # linux/btrfs.h: BTRFS_IOC_FS_INFO, DEV_INFO and GET_SUBVOL_INFO.
+    try:
+        info = fcntl.ioctl(fd, 0x8400941F, bytes(1024))
+    except OSError as exc:
+        if exc.errno == errno.ENOTTY:
+            return overlay_available(fd, proc, visible, seen, free)
+        raise
+    fs = BTRFS_SYSFS / str(uuid.UUID(bytes=info[16:32]))
+    devices = list((fs / "devinfo").iterdir())
+    if len(devices) != struct.unpack_from("=Q", info, 8)[0]:
+        raise ValueError("Btrfs device set changed during scratch preflight")
+    unallocated = 0
+    for device in devices:
+        if read_int(device, "missing") or not read_int(device, "writeable"):
+            continue
+        args = bytearray(4096)
+        struct.pack_into("=Q", args, 0, int(device.name))
+        fcntl.ioctl(fd, 0xD000941E, args)
+        used, total = struct.unpack_from("=QQ", args, 24)
+        unallocated += total - used
+
+    allocation = fs / "allocation"
+    data = allocation / "data"
+    metadata = allocation / "metadata"
+    if not data.is_dir():
+        data = metadata = allocation / "mixed"
+    # Already allocated chunks can serve new writes even when the device
+    # has little unallocated space. statvfs also accounts for RAID profiles.
+    if group_free(metadata) < struct.unpack_from("=I", info, 32)[0]:
+        # With exhausted metadata, the device must have room to allocate a chunk.
+        # Aggregate free bytes cannot prove RAID placement on multiple devices.
+        single = (metadata / "single").is_dir()
+        duplicate = (metadata / "dup").is_dir()
+        chunk_bytes = read_int(metadata, "chunk_size") * (2 if duplicate else 1)
+        if len(devices) != 1 or not (single or duplicate) or unallocated < chunk_bytes:
+            return 0
+        unallocated -= chunk_bytes
+    profiles = {entry.name for entry in data.iterdir() if entry.is_dir()}
+    if len(devices) == 1 and profiles == {"dup"}:
+        unallocated //= 2
+    elif len(devices) != 1 or profiles != {"single"}:
+        # Physical bytes across devices do not prove a writable RAID stripe.
+        unallocated = 0
+    free = min(free, group_free(data) + unallocated)
+
+    groups = fs / "qgroups"
+    if groups.is_dir():
+        if read_int(groups, "inconsistent"):
+            raise ValueError("Btrfs quota counters are inconsistent")
+        subvolume = struct.unpack_from("=Q", fcntl.ioctl(fd, 0x81F8943C, bytes(504)))[0]
+        leaf = groups / f"0_{subvolume}"
+        limits = quota_free(leaf) if leaf.is_dir() else []
+        # The kernel exposes counters in sysfs but not ancestry. Ask for
+        # the applicable ancestors only when a higher-level group is limited.
+        if any(read_int(q, "limit_flags") & 3 for q in groups.glob("[1-9]*_*")):
+            output = subprocess.check_output(
+                ["btrfs", "qgroup", "show", "-F", "--raw", f"/proc/self/fd/{fd}"],
+                pass_fds=(fd,), text=True, timeout=15, env={**os.environ, "LC_ALL": "C"},
+            )
+            ids = [line.split()[0] for line in output.splitlines()
+                   if line.lstrip()[:1].isdigit()]
+            if f"0/{subvolume}" not in ids:
+                raise ValueError("Btrfs quota ancestry could not be verified")
+            for group_id in ids:
+                level, number = group_id.split("/")
+                if not level.isdecimal() or not number.isdecimal():
+                    raise ValueError("invalid Btrfs quota group")
+                if level != "0":
+                    limits.extend(quota_free(groups / f"{level}_{number}"))
+        free = min([free, *limits])
+    return free

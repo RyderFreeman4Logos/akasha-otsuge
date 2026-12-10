@@ -14,7 +14,7 @@ import shutil
 import time
 import tomllib
 
-from spikes.data.scratch_space import available_bytes
+from spikes.data.scratch_space import available_bytes, daemon_path
 from spikes.helix.run_case import digest as sha
 from spikes.helix.run_case import process_identity, publish
 
@@ -47,27 +47,6 @@ def exact(identity):
         or str(observed["start_ticks"]) != str(identity["start_ticks"])
     ):
         raise RuntimeError("admitted native process exited or changed")
-
-
-def daemon_path(root, path, *, existing_directory=False):
-    # An absolute symlink below /proc/PID/root otherwise jumps to the caller's mounts.
-    for _ in range(41):
-        resolved = pathlib.Path("/")
-        parts = path.parts[1:]
-        for i, part in enumerate(parts):
-            if part == "..":
-                resolved = resolved.parent
-                continue
-            resolved = resolved / part
-            entry = root / resolved.relative_to("/")
-            if entry.is_symlink():
-                path = resolved.parent.joinpath(entry.readlink(), *parts[i + 1 :])
-                break
-            if existing_directory and not entry.is_dir():
-                raise NotADirectoryError(entry)
-        else:
-            return resolved
-    raise ValueError("too many symlinks in daemon storage path")
 
 
 def check_transcript_directory(pid, directory, read_roots):
@@ -116,6 +95,22 @@ def storage_free_bytes(pid, data, *, admission=False):
             if parts and SEARCH_TABLE.fullmatch(parts[0]):
                 if len(parts) == 1 or parts[1] in LANCE_WRITE_DIRS:
                     paths.add(mount)
+    if admission:
+        # Nested Btrfs subvolumes have independent quotas even without another mount entry.
+        def add_directory(path):
+            visible = daemon_path(root, path)
+            if (root / visible.relative_to("/")).is_dir():
+                paths.add(visible)
+                return True
+            return False
+
+        for part in ("sstables", "vlog", "wal", "manifest"):
+            add_directory(authority / part)
+        if search in paths:
+            for entry in (root / search.relative_to("/")).iterdir():
+                if SEARCH_TABLE.fullmatch(entry.name) and add_directory(search / entry.name):
+                    for part in LANCE_WRITE_DIRS:
+                        add_directory(search / entry.name / part)
     # Project quotas can report different free bytes for paths on one device.
     return {
         str(path): available_bytes(root / path.relative_to("/")) if admission

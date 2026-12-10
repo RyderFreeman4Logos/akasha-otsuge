@@ -8,6 +8,7 @@ import itertools
 import json
 import os
 import pathlib
+import shutil
 import subprocess
 import tempfile
 import threading
@@ -39,8 +40,9 @@ def allocation(directory):
     return sum(path.stat().st_blocks * 512 for path in directory.rglob("*") if path.is_file())
 
 
-def headroom(root):
-    require(available_bytes(root) >= RESERVE + 2 * 1024**3, "SSD free space reached 32 GiB")
+def headroom(root, *, admission=False):
+    free = available_bytes(root) if admission else shutil.disk_usage(root).free
+    require(free >= RESERVE + 2 * 1024**3, "SSD free space reached 32 GiB")
 
 
 def read_proc(pid):
@@ -336,7 +338,7 @@ def main():
     p.add_argument("--reuse-baseline", type=pathlib.Path,
                    help="Reuse a completed baseline from the same binaries, source, seed and controller")
     args = p.parse_args()
-    headroom(args.output.parent)
+    headroom(args.output.parent, admission=True)
     for path in (args.baseline, args.candidate, args.seeder, args.auditor):
         require(path.is_file() and os.access(path, os.X_OK), f"executable missing: {path}")
     require(sha(args.baseline) != sha(args.candidate), "baseline and candidate binaries are identical")
