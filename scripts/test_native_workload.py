@@ -59,13 +59,20 @@ class SearchRules(unittest.IsolatedAsyncioTestCase):
         )
         ops = NativeOperations("unused")
         ops.job = AsyncMock(
-            return_value=dict(result=dict(receipt_id="receipt", output=json.dumps(output)))
+            return_value=dict(
+                accepted_at_ms=100, started_at_ms=145, attempt=2,
+                result=dict(receipt_id="receipt", output=json.dumps(output)),
+            )
         )
         return await ops.search(expected, "job")
 
     async def test_admitted_rules_and_exact_scored_scope(self):
         for mode in ["keyword", "hybrid"]:
             result = await self.search(oracle=dict(self.expected, mode=mode))
+            self.assertEqual(
+                (result["accepted_at_ms"], result["started_at_ms"], result["attempt"]),
+                (100, 145, 2),
+            )
             self.assertEqual(
                 result["refs"], [("fact", 2), ("global", 4), ("local", 8), ("project", 6)]
             )

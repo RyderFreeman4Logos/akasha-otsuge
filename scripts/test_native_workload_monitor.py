@@ -81,6 +81,8 @@ class WorkloadMonitor(unittest.IsolatedAsyncioTestCase):
             if command["op"] == "status":
                 if request_id == f"test/metrics/{tick}":
                     self.events.write_text(f"oom_kill {oom}\nhigh 7\n")
+                    if isinstance(code, runner.TransportError):
+                        raise code
                     raise OperationError(code)
                 return {
                     "pid": self.pid,
@@ -200,6 +202,30 @@ class WorkloadMonitor(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(assessment["resource_samples"], 1)
         self.assertEqual(assessment["backlog_samples"], 2)
         self.assertEqual(assessment["queue_high_water"]["queued"], 2)
+
+    async def test_status_timeout_during_drain_keeps_outstanding_outcomes(self):
+        async def finish_after_interval(*args):
+            await asyncio.sleep(2.5)
+            return {"status": "success"}
+
+        self.execute.side_effect = finish_after_interval
+        await self.run_fixture(runner.TransportError("greeting", TimeoutError()), tick=2)
+        rows = list(records(self.output / "requests.jsonl"))
+        admitted = {r["identity"] for r in rows if r["event"] == "admitted"}
+        outcomes = [r for r in rows if r["event"] == "outcome"]
+        self.assertTrue(admitted)
+        self.assertEqual(admitted, {r["identity"] for r in outcomes})
+        self.assertTrue(any(not r["within_interval"] for r in outcomes))
+        sample = next(r for r in records(self.output / "metrics.jsonl") if r["number"] == 2)
+        self.assertEqual(sample["status_error"]["code"], "TimeoutError")
+        self.assertEqual(sample["status_error"]["phase"], "greeting")
+        self.assertIsNone(sample["resources"])
+        self.assertIn("oom_kill", sample["events"])
+
+    async def test_timeout_before_admission_still_refuses_the_interval(self):
+        with self.assertRaises(runner.TransportError):
+            await self.run_fixture(runner.TransportError("greeting", TimeoutError()), tick=-1)
+        self.execute.assert_not_awaited()
 
     async def test_opt_in_sync_failure_is_recorded_without_losing_offers(self):
         plan = json.loads(self.plan.read_text())

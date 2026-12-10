@@ -288,6 +288,9 @@ class NativeOperations:
             raise OperationError("SEARCH_REQUIRED_HIT_MISSING")
         return dict(
             job_id=identity,
+            accepted_at_ms=job["accepted_at_ms"],
+            started_at_ms=job["started_at_ms"],
+            attempt=job["attempt"],
             receipt_id=job["result"]["receipt_id"],
             mode=output["mode"],
             refs=sorted(scored | rules),
