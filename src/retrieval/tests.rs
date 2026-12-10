@@ -984,6 +984,70 @@ async fn interrupted_rebuild_preserves_complete_generation_on_each_side_of_publi
 }
 
 #[tokio::test]
+async fn retirement_keeps_old_tables_until_the_published_files_are_present() {
+    let fixture = Fixture::new();
+    let config = fixture.config();
+    let store = Storage::open(&config).await.unwrap();
+    let old = Index::open(&config, &store).await.unwrap();
+    let target = memory(&store, "kept", "published fixture", None).await;
+    sync(&old, &store, target).await;
+    let pending = Index::start_rebuild(&store, "new", 1, &|| Ok(()))
+        .await
+        .unwrap();
+    let new = Index::open_generation(old.owner.clone(), pending, true)
+        .await
+        .unwrap();
+    let progress = sync(&new, &store, target).await;
+    Index::publish_rebuild(&store, &progress, 1, target, &|| Ok(()))
+        .await
+        .unwrap();
+    let path = config
+        .config()
+        .paths
+        .data_dir
+        .join("search")
+        .join(format!("{}.lance", table_name(&progress.generation)));
+    drop(new);
+    let data_file = std::fs::read_dir(path.join("data"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    for entry in [&data_file, &path] {
+        let saved = fixture.0.join("withheld");
+        std::fs::rename(entry, &saved).unwrap();
+        assert!(
+            old.owner
+                .finish_retirement(&store, 1, &|| Ok(()))
+                .await
+                .is_err()
+        );
+        assert!(pending_rebuild(&store).unwrap().is_some());
+        assert_eq!(
+            old.keyword("published", &scope(), 10).await.unwrap(),
+            [("kept".into(), target)]
+        );
+        assert!(
+            config
+                .config()
+                .paths
+                .data_dir
+                .join("search/memory_lexical_v1.lance")
+                .is_dir()
+        );
+        std::fs::rename(&saved, entry).unwrap();
+    }
+    old.owner
+        .finish_retirement(&store, 1, &|| Ok(()))
+        .await
+        .unwrap();
+    assert!(pending_rebuild(&store).unwrap().is_none());
+    drop(old);
+    store.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn damaged_candidate_cleanup_resumes_without_touching_the_published_table() {
     for damaged in ["missing lexical", "corrupt lexical", "corrupt vector"] {
         let fixture = Fixture::new();
