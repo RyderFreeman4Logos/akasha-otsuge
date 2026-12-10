@@ -80,7 +80,9 @@ def main():
         raise SystemExit("requires a memory hard limit and disabled cgroup swap")
     started = time.monotonic()
     receipt = pathlib.Path(sys.argv[1])
-    with receipt.open("x", encoding="utf-8") as samples, allocate(receipt, cgroup) as (scratch, release):
+    if receipt.exists():
+        raise FileExistsError(receipt)
+    with allocate(receipt, cgroup) as (scratch, release), receipt.open("x", encoding="utf-8") as samples:
         child = None
         try:
             env = dict(os.environ, TMPDIR=str(scratch))

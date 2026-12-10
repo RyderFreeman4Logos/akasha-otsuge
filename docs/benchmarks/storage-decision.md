@@ -252,7 +252,8 @@ a crash, registrations expire after 86,400 seconds by default. Set
 Inspect the registered paths and reasons for retaining them with
 `python3 scripts/cleanup_scratch.py --root /absolute/path/to/.akasha-scratch`.
 Repeat with `--apply` to remove eligible runs. Run the collector in the owner's
-PID namespace with access to its same-user processes. An inaccessible process,
+PID namespace with access to its same-user processes. Keep use of the private
+run directory within the measured service. An inaccessible process,
 open handle, mount, or nested Btrfs subvolume can keep a run in the report.
 Unregistered directories and historical campaigns require their own custody checks.
 

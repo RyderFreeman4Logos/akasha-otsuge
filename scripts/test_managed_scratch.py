@@ -1,3 +1,4 @@
+import errno
 import json
 import os
 from pathlib import Path
@@ -6,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from scripts import cleanup_scratch as scratch
@@ -18,7 +20,7 @@ class ManagedScratch(unittest.TestCase):
     def setUp(self):
         fixture = tempfile.TemporaryDirectory()
         self.addCleanup(fixture.cleanup)
-        self.base = Path(fixture.name)
+        self.base = Path(fixture.name).resolve()
         self.receipt = self.base / "samples.jsonl"
         self.receipt.write_text("durable")
         self.root = self.base / "managed"
@@ -55,6 +57,40 @@ with allocate(Path(sys.argv[1]), Path(sys.argv[2])) as (payload, release):
         self.assertEqual(observer_identity(observer)["scratch_manager_sha256"], digest(COLLECT))
         self.assertEqual(observer_identity(observer)["scratch_environment"], args)
 
+    def test_full_disk_registering_rolls_back_before_the_worker_starts(self):
+        with patch.object(scratch.os, "fsync", side_effect=OSError(errno.ENOSPC, "storage full")):
+            with self.assertRaises(OSError):
+                with scratch.allocate(self.receipt, self.group):
+                    self.fail("worker admitted without a durable lease")
+        self.assertEqual(list(self.root.iterdir()), [self.root / "leases"])
+        self.assertEqual(list((self.root / "leases").iterdir()), [])
+        self.assertEqual(self.receipt.read_text(), "durable")
+
+    def test_retained_exit_is_not_retried_after_recording_the_result(self):
+        with patch.object(scratch, "finish", return_value={"removed": False}) as finish:
+            with scratch.allocate(self.receipt, self.group) as (payload, release):
+                self.assertFalse(release()["removed"])
+            self.assertTrue(payload.exists())
+            finish.assert_called_once()
+
+    def test_persistent_identity_ignores_volatile_device_number(self):
+        with self.receipt.open() as file:
+            before = scratch.identity(file.fileno())
+            changed = SimpleNamespace(st_dev=987654321, st_ino=before[1])
+            with patch.object(scratch.os, "fstat", return_value=changed):
+                self.assertEqual(scratch.identity(file.fileno()), before)
+
+    def test_ordinary_inode_256_on_another_filesystem_is_allowed(self):
+        fd = os.open(self.base, scratch.DIRECTORY)
+        try:
+            mount = scratch.active_mount(fd)._replace(fstype="ext4")
+            device = os.fstat(fd).st_dev
+            updated = SimpleNamespace(st_ino=256, st_dev=device)
+            with patch.object(os, "fstat", return_value=updated):
+                scratch.tree(fd, mount, device, set(), False)
+        finally:
+            os.close(fd)
+
     def test_lease_excludes_collection_during_run(self):
         with scratch.allocate(self.receipt, self.group) as (payload, release):
             self.assertEqual(self.check(payload, apply=True)["reason"], "lease locked")
@@ -72,7 +108,7 @@ with allocate(Path(sys.argv[1]), Path(sys.argv[2])) as (payload, release):
             self.assertIn("not expired", self.check(payload, apply=True)["reason"])
         # Process visibility is checked separately. This fixture does not require
         # access to other same-user services in the test runner's PID namespace.
-        with patch.object(scratch, "guard_consumers"):
+        with patch.object(scratch, "guard_consumers", return_value=set()):
             row = self.check(payload)
             self.assertTrue(row["eligible"])
             self.assertFalse(row["removed"])
@@ -116,9 +152,9 @@ with allocate(Path(sys.argv[1]), Path(sys.argv[2])) as (payload, release):
             self.skipTest("scratch test filesystem cannot create a Btrfs subvolume")
         try:
             (subvol / "keep").write_text("pinned")
-            with patch.object(scratch, "guard_consumers"):
+            with patch.object(scratch, "guard_consumers", return_value=set()):
                 row = self.check(payload, apply=True)
-                self.assertIn("subvolume", row["reason"])
+                self.assertRegex(row["reason"], "subvolume|mounted scratch entry")
             self.assertTrue((payload / "data").exists())
             self.assertEqual((subvol / "keep").read_text(), "pinned")
         finally:
@@ -136,18 +172,46 @@ with allocate(Path(sys.argv[1]), Path(sys.argv[2])) as (payload, release):
             return
         payload = self.abandoned()
         with (payload / "data").open():
-            self.assertIn("open by PID", self.check(payload, apply=True)["reason"])
+            self.assertIn("open, mapped or locked", self.check(payload, apply=True)["reason"])
         external = self.base / "external"
         external.mkdir()
         (external / "keep").write_text("retain")
         nested = payload / "mounted"
         nested.mkdir()
-        for source, target in [(external, nested), (payload, external)]:
+        for source, target in [(external, nested), (payload, external), (self.root, external)]:
             subprocess.run(["mount", "--bind", source, target], check=True)
             try:
                 self.assertIn("mounted scratch", self.check(payload, apply=True)["reason"])
             finally:
                 subprocess.run(["umount", target], check=True)
+        subprocess.run(["mount", "--bind", self.base, external], check=True)
+        try:
+            alias = external / self.root.name / payload.name / "data"
+            with alias.open():
+                self.assertIn("open, mapped or locked", self.check(payload, apply=True)["reason"])
+        finally:
+            subprocess.run(["umount", external], check=True)
+
+        # Both tmpfs instances share the same mountpoint name. The topmost
+        # mount's kernel ID must determine the source of the external bind.
+        stacked = self.base / "stacked"
+        stacked.mkdir()
+        for _ in range(2):
+            subprocess.run(["mount", "-t", "tmpfs", "tmpfs", stacked], check=True)
+        try:
+            stacked_root = stacked / "managed"
+            with patch.dict(os.environ, AKASHA_SCRATCH_ROOT=str(stacked_root)):
+                candidate = self.abandoned()
+            subprocess.run(["mount", "--bind", candidate, external], check=True)
+            try:
+                row, = list(scratch.collect(stacked_root, apply=True))
+                self.assertIn("mounted scratch", row["reason"])
+                self.assertTrue((candidate / "data").exists())
+            finally:
+                subprocess.run(["umount", external], check=True)
+        finally:
+            subprocess.run(["umount", stacked], check=True)
+            subprocess.run(["umount", stacked], check=True)
         self.assertEqual((external / "keep").read_text(), "retain")
         dry = subprocess.check_output([sys.executable, COLLECT, "--root", self.root], text=True)
         self.assertTrue(json.loads(dry)["eligible"])

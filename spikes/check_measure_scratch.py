@@ -81,6 +81,16 @@ raise SystemExit(int(sys.argv[2]))
                 (root / 'leases' / (scratch.name + '.json')).unlink()
         else:
             assert events[-1]['scratch_cleanup']['removed'] and not scratch.exists()
+    invalid_receipt = output / 'invalid-ttl.jsonl'
+    invalid = subprocess.run(
+        ['systemd-run', '--user', '--quiet', '--wait', '--pipe', '--collect',
+         '-p', 'MemoryMax=134217728', '-p', 'MemorySwapMax=0',
+         '--setenv=AKASHA_SCRATCH_TTL_SECONDS=-1', sys.executable,
+         str(pathlib.Path(__file__).with_name('measure.py')), str(invalid_receipt), '/bin/true'],
+        capture_output=True, timeout=60)
+    assert invalid.returncode != 0 and b'TTL must be nonnegative' in invalid.stderr, invalid
+    assert not invalid_receipt.exists()
+    records.append(dict(case="invalid-ttl-before-receipt", exit=invalid.returncode))
     (output / 'result.json').write_text(json.dumps(dict(status='passed', cases=records), indent=2) + '\n')
     print(json.dumps(dict(status='passed', cases=len(records))))
 

@@ -10,7 +10,8 @@ import re
 import stat
 import time
 import uuid
-from contextlib import contextmanager
+from collections import namedtuple
+from contextlib import ExitStack, contextmanager
 
 OWNER = "spikes/measure.py"
 GROUPS = Path("/sys/fs/cgroup")
@@ -29,13 +30,21 @@ def private_directory(path, create=False):
         raise ValueError(f"expected a private owned directory: {path}")
 
 
-def identity(info):
-    return [info.st_dev, info.st_ino]
+def identity(ref, *, dir_fd=None):
+    # Linux may assign a different st_dev when a Btrfs subvolume is remounted.
+    # statfs fsid identifies its persistent filesystem/subvolume.
+    if isinstance(ref, int):
+        return [os.fstatvfs(ref).f_fsid, os.fstat(ref).st_ino]
+    fd = os.open(ref, os.O_PATH | os.O_NOFOLLOW, dir_fd=dir_fd)
+    try:
+        return identity(fd)
+    finally:
+        os.close(fd)
 
 
 def proc_stat(pid):
     try:
-        return Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
+        return Path(f"/proc/{pid}/stat").read_text(errors="surrogateescape").rsplit(")", 1)[1].split()
     except (FileNotFoundError, ProcessLookupError):
         return None
 
@@ -57,74 +66,130 @@ def raise_error(error):
     raise error
 
 
-def mountinfo(text):
+Mount = namedtuple("Mount", "id device root target fstype options")
+
+
+def mountinfo(path):
     def unescape(value):
         return re.sub(r"\\([0-7]{3})", lambda m: chr(int(m[1], 8)), value)
-    for line in text.splitlines():
+    for line in path.read_text(errors="surrogateescape").splitlines():
         left, right = line.split(" - ", 1)
         fields = left.split()
-        yield fields[2], Path(unescape(fields[3])), Path(unescape(fields[4])), unescape(right)
+        fstype, _, options = right.split(maxsplit=2)
+        yield Mount(fields[0], fields[2], Path(unescape(fields[3])), Path(unescape(fields[4])),
+                    fstype, unescape(options))
 
 
-def guard_consumers(path, *, deferred):
-    # A bind from inside the payload may be mounted outside the payload or in
-    # another user mount namespace. Compare filesystem roots as well as targets.
-    local = list(mountinfo(Path("/proc/self/mountinfo").read_text()))
-    device, origin, parent, _ = max((m for m in local if path.is_relative_to(m[2])),
-                                    key=lambda m: len(m[2].parts))
-    source = origin / path.relative_to(parent)
-    uid = path.stat().st_uid
-    seen = set()
-    for proc in Path("/proc").glob("[0-9]*"):
-        try:
-            if proc.stat().st_uid != uid:
-                continue
-            fields = proc_stat(proc.name)
-            if not fields or fields[0] in {"Z", "X", "x"}:
-                continue
-            # The owner still controls its dedicated service on normal exit. An
-            # expired run requires a complete check of other same-user holders.
-            try:
-                links = [proc / "cwd", proc / "exe", proc / "root", *(proc / "fd").iterdir()]
-                for link in links:
+def active_mount(fd):
+    expected = mount_id(fd)
+    for mount in mountinfo(Path("/proc/self/mountinfo")):
+        if mount.id == expected:
+            return mount
+    raise ValueError("active scratch mount not visible")
+
+
+def check_mounts(mounts, path, mount, proc, *, deferred):
+    source = mount.root / path.relative_to(mount.target)
+    info = path.stat()
+    ancestors = {parent_info.st_ino for parent in path.parents
+                 if (parent_info := parent.stat()).st_dev == info.st_dev}
+    refs = set()
+    aliases = {m.target / source.relative_to(m.root) for m in mounts
+               if m.device == mount.device and source.is_relative_to(m.root)}
+    aliases.add(path)
+    for m in mounts:
+        bound_root = m.root == source.parent and m.target / path.name != path
+        if (m.device == mount.device and (m.root.is_relative_to(source) or bound_root)
+                or any(m.target.is_relative_to(alias) for alias in aliases)):
+            raise ValueError(f"mounted scratch: {m.target}")
+        if m.fstype == "overlay":
+            for option in m.options.split(","):
+                key, _, value = option.partition("=")
+                if key not in {"lowerdir", "upperdir", "workdir"}:
+                    continue
+                for part in value.split(":"):
+                    layer = Path(part)
+                    if not layer.is_absolute() or ".." in layer.parts:
+                        raise ValueError("cannot resolve overlay backing path")
+                    if any(layer.is_relative_to(alias) or alias.is_relative_to(layer) for alias in aliases):
+                        raise ValueError("scratch backs a mounted overlay")
                     try:
-                        if Path(os.readlink(link)).is_relative_to(path):
-                            raise ValueError(f"scratch open by PID {proc.name}")
-                    except FileNotFoundError:
+                        backing = (proc / "root" / layer.relative_to("/")).stat()
+                    except (FileNotFoundError, PermissionError):
+                        if deferred:
+                            raise ValueError("cannot verify overlay backing directory") from None
                         continue
-                if deferred:
-                    for line in (proc / "maps").read_text(errors="surrogateescape").splitlines():
-                        entry = line.split(maxsplit=5)
-                        if len(entry) == 6 and Path(entry[5]).is_relative_to(path):
-                            raise ValueError(f"scratch mapped by PID {proc.name}")
-            except PermissionError:
-                if deferred:
-                    raise
-            namespace = (proc / "ns/mnt").stat().st_ino
-            try:
-                key = (namespace, (proc / "root").stat().st_ino, (proc / "root").stat().st_dev)
-            except PermissionError:
-                if deferred:
-                    raise
-                key = (namespace, proc.name)
-            if key in seen:
-                continue
-            mounts = (proc / "mountinfo").read_text()
-            if not mounts:
-                continue
+                    if backing.st_dev == info.st_dev:
+                        if backing.st_ino in ancestors:
+                            raise ValueError("scratch backs a mounted overlay")
+                        refs.add(backing.st_ino)
+    return refs
+
+
+def referenced_inodes(proc, device):
+    # Compare actual kernel objects so aliases and hard links cannot hide a holder.
+    for link in [proc / "cwd", proc / "exe", proc / "root", *(proc / "fd").iterdir()]:
+        try:
+            info = link.stat()
         except (FileNotFoundError, ProcessLookupError):
             continue
-        seen.add(key)
-        for dev, root, target, options in mountinfo(mounts):
-            if target.is_relative_to(path) or (dev == device and root.is_relative_to(source)):
-                raise ValueError(f"mounted scratch: {target}")
-            if options.startswith("overlay "):
-                for option in options.split(" ", 2)[2].split(","):
-                    key, _, value = option.partition("=")
-                    if key in {"lowerdir", "upperdir", "workdir"} and any(
-                        Path(p).is_relative_to(path) for p in value.split(":")
-                    ):
-                        raise ValueError("scratch backs a mounted overlay")
+        if info.st_dev == device:
+            yield info.st_ino
+    for line in (proc / "maps").read_bytes().splitlines():
+        fields = line.split(maxsplit=5)
+        if len(fields) == 6 and fields[4] != b"0":
+            major, minor = fields[3].split(b":")
+            if os.makedev(int(major, 16), int(minor, 16)) == device:
+                yield int(fields[4])
+
+
+def guard_consumers(path, mount, *, deferred):
+    info = path.stat()
+    refs = set()
+    for line in Path("/proc/locks").read_text().splitlines():
+        fields = line.replace(" -> ", " ").split()
+        major, minor, inode = fields[5].split(":")
+        if os.makedev(int(major, 16), int(minor, 16)) == info.st_dev:
+            refs.add(int(inode))
+    seen = set()
+    for process in Path("/proc").glob("[0-9]*"):
+        try:
+            if process.stat().st_uid != info.st_uid:
+                continue
+            tasks = list((process / "task").iterdir()) if deferred else [process]
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+        for proc in tasks:
+            try:
+                fields = proc_stat(proc.name)
+                if not fields or fields[0] in {"Z", "X", "x"}:
+                    continue
+                try:
+                    refs.update(referenced_inodes(proc, info.st_dev))
+                    namespace = (proc / "ns/mnt").stat().st_ino
+                    proc_root = (proc / "root").stat()
+                    key = (namespace, proc_root.st_dev, proc_root.st_ino)
+                except PermissionError:
+                    if deferred:
+                        fields = proc_stat(proc.name)
+                        if not fields or fields[0] in {"Z", "X", "x"}:
+                            continue
+                        raise
+                    # The allocating observer owns the dedicated cgroup. Still
+                    # inspect readable mountinfo when ptrace hides ns/mnt or fds.
+                    key = (proc.name,)
+                if key not in seen:
+                    try:
+                        mounts = list(mountinfo(proc / "mountinfo"))
+                    except PermissionError:
+                        if deferred:
+                            raise
+                        continue
+                    refs.update(check_mounts(mounts, path, mount, proc, deferred=deferred))
+                    seen.add(key)
+            except (FileNotFoundError, ProcessLookupError):
+                continue
+    return refs
 
 
 def mount_id(fd):
@@ -134,17 +199,27 @@ def mount_id(fd):
     raise ValueError("cannot establish mount identity")
 
 
-def tree(fd, expected_mount, remove):
+def tree(fd, mount, device, refs, remove):
     # Pin every directory before descent. A bind mount added after preflight
     # must not make deletion walk into a different tree.
-    if mount_id(fd) != expected_mount or os.fstat(fd).st_ino == 256:
+    info = os.fstat(fd)
+    if mount_id(fd) != mount.id or info.st_dev != device or (mount.fstype == "btrfs" and info.st_ino == 256):
         raise ValueError("refusing a mount boundary or possible Btrfs subvolume")
-    for name in os.listdir(fd):
+    if info.st_ino in refs:
+        raise ValueError("scratch directory is in use")
+    entries = os.listdir(fd)
+    if entries and (os.fstatvfs(fd).f_flag & os.ST_RDONLY or not os.access(".", os.W_OK | os.X_OK, dir_fd=fd, effective_ids=True)):
+        raise ValueError("scratch directory is not writable")
+    for name in entries:
         info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+        if info.st_dev != device:
+            raise ValueError("refusing a mounted scratch entry")
+        if info.st_ino in refs:
+            raise ValueError("scratch object is open, mapped or locked")
         if stat.S_ISDIR(info.st_mode):
             child = os.open(name, DIRECTORY, dir_fd=fd)
             try:
-                tree(child, expected_mount, remove)
+                tree(child, mount, device, refs, remove)
             finally:
                 os.close(child)
             if remove:
@@ -158,7 +233,7 @@ def finish(root, name, record, lease, *, apply, owned=False):
     result = dict(path=str(payload), removed=False)
     try:
         if (not RUN.fullmatch(name) or record["version"] != 1 or record["owner"] != OWNER
-                or record["name"] != name or record["root"] != identity(root.stat())
+                or record["name"] != name or record["root"] != identity(root)
                 or record["uid"] != root.stat().st_uid or type(record["expires"]) is not int
                 or type(record["pid"]) is not int or record["pid"] <= 0):
             raise ValueError("invalid scratch registration")
@@ -177,35 +252,37 @@ def finish(root, name, record, lease, *, apply, owned=False):
                 return dict(result, live_pids=live, reason="service still has live processes")
         if not owned and time.time() < record["expires"]:
             raise ValueError("lease has not expired")
-        if identity(lease.stat(follow_symlinks=False)) != record["lease"]:
+        if identity(lease) != record["lease"]:
             raise ValueError("lease identity changed")
         try:
-            payload_id = identity(payload.lstat())
+            payload_id = identity(payload)
         except FileNotFoundError:
             if apply:
                 lease.unlink()
             return dict(result, eligible=True, removed=apply, reason="payload already absent")
         if payload_id != record["payload"]:
             raise ValueError("payload identity changed")
-        guard_consumers(payload, deferred=not owned)
         rootfd = os.open(root, DIRECTORY)
         try:
-            if identity(os.fstat(rootfd)) != record["root"]:
+            if identity(rootfd) != record["root"]:
                 raise ValueError("root identity changed")
+            mount = active_mount(rootfd)
+            refs = guard_consumers(payload, mount, deferred=not owned)
             fd = os.open(name, DIRECTORY, dir_fd=rootfd)
             try:
-                if identity(os.fstat(fd)) != record["payload"]:
+                if identity(fd) != record["payload"]:
                     raise ValueError("payload identity changed")
-                boundary = mount_id(rootfd)
-                tree(fd, boundary, False)
+                device = os.fstat(rootfd).st_dev
+                tree(fd, mount, device, refs, False)
                 if apply:
-                    tree(fd, boundary, True)
+                    tree(fd, mount, device, refs, True)
             finally:
                 os.close(fd)
             if apply:
-                if identity(os.stat(name, dir_fd=rootfd, follow_symlinks=False)) != record["payload"]:
+                if identity(name, dir_fd=rootfd) != record["payload"]:
                     raise ValueError("payload identity changed")
                 os.rmdir(name, dir_fd=rootfd)
+                os.fsync(rootfd)  # Persist removal before forgetting its registration.
                 lease.unlink()
         finally:
             os.close(rootfd)
@@ -220,6 +297,9 @@ def allocate(receipt, cgroup):
     if receipt.resolve().is_relative_to(root):
         raise ValueError("write the sample receipt outside the managed scratch root")
     ttl = int(os.environ.get("AKASHA_SCRATCH_TTL_SECONDS", 86400))
+    issue = os.environ.get("AKASHA_SCRATCH_ISSUE")
+    if issue and len(os.fsencode(issue)) > 256:
+        raise ValueError("scratch issue label exceeds 256 bytes")
     if ttl < 0:
         raise ValueError("scratch TTL must be nonnegative")
     private_directory(root, create=True)
@@ -227,27 +307,44 @@ def allocate(receipt, cgroup):
     private_directory(registry, create=True)
     name = "native-scratch-" + uuid.uuid4().hex
     lease = registry / (name + ".json")
-    with os.fdopen(os.open(lease, os.O_CREAT | os.O_EXCL | os.O_RDWR | os.O_NOFOLLOW, 0o600), "w+") as lock:
+    lease_fd = os.open(lease, os.O_CREAT | os.O_EXCL | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(lease_fd, "w+") as lock, ExitStack() as rollback:
+        rollback.callback(lease.unlink)
         fcntl.flock(lock, fcntl.LOCK_EX)
         payload = root / name
         payload.mkdir(mode=0o700)
+        rollback.callback(payload.rmdir)
         now = int(time.time())
-        record = dict(version=1, owner=OWNER, name=name, uid=os.getuid(), root=identity(root.stat()),
-                      lease=identity(os.fstat(lock.fileno())), payload=identity(payload.lstat()),
+        record = dict(version=1, owner=OWNER, name=name, uid=os.getuid(), root=identity(root),
+                      lease=identity(lock.fileno()), payload=identity(payload),
                       pid=os.getpid(), start_ticks=proc_stat(os.getpid())[19], boot=BOOT.read_text().strip(),
                       pid_namespace=Path("/proc/self/ns/pid").stat().st_ino,
-                      issue=os.environ.get("AKASHA_SCRATCH_ISSUE"), cgroup=str(cgroup),
+                      issue=issue, cgroup=str(cgroup),
                       receipt=str(receipt.resolve()), created=now, expires=now + ttl)
         json.dump(record, lock)
         lock.flush()
         os.fsync(lock)
+        # The worker can now create large files. Persist their registration first.
+        for directory in (registry, root, root.parent):
+            fd = os.open(directory, DIRECTORY)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+
+        rollback.pop_all()
+
+        cleanup = None
+
         def release():
-            return finish(root, name, record, lease, apply=True, owned=True)
+            nonlocal cleanup
+            if cleanup is None:
+                cleanup = finish(root, name, record, lease, apply=True, owned=True)
+            return cleanup
         try:
             yield payload, release
         finally:
-            if lease.exists():
-                release()
+            release()
 
 
 def collect(root, apply=False):
@@ -266,7 +363,7 @@ def collect(root, apply=False):
             fd = os.open(lease, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
             with os.fdopen(fd, "rb") as lock:
                 info = os.fstat(fd)
-                if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1 or info.st_size > 16384:
+                if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1 or info.st_size > 65536:
                     raise ValueError("invalid lease file")
                 try:
                     fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -275,7 +372,7 @@ def collect(root, apply=False):
                     yield dict(result, path=str(root / name), reason="lease locked")
                     continue
                 record = json.load(lock)
-                if identity(info) != record["lease"]:
+                if identity(fd) != record["lease"]:
                     raise ValueError("invalid lease identity")
                 known.add(name)
                 yield finish(root, name, record, lease, apply=apply)
