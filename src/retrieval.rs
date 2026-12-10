@@ -309,7 +309,14 @@ impl IndexOwner {
                     .map_err(index_error)?,
             );
         }
-        Ok((location.version, format!("{:x}", digest.finalize())))
+        Ok((
+            location.version,
+            digest
+                .finalize()
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect(),
+        ))
     }
 
     // The daemon holds exclusive cache ownership before discarding any old native table.

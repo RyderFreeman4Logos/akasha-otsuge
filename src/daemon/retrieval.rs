@@ -259,10 +259,17 @@ impl Service {
         };
         let pending = if maintenance.is_some() {
             let mut prior = crate::retrieval::pending_rebuild(&self.storage)?;
-            let mut replace = false;
             let published = crate::retrieval::status(&self.storage)?.generation;
             let activated = prior.as_ref().is_some_and(|p| p.generation == published);
-            if matches!(plan, RetrievalRequest::Rebuild) || activated {
+            let sealed =
+                activated && crate::retrieval::publication(&self.storage, &published)?.is_some();
+            // A legacy Sync can keep its readable generation; only a new verified
+            // Rebuild can retire the tables of a publication with no native witness.
+            let mut replace = activated && !sealed;
+            if activated {
+                prior = None;
+            }
+            if matches!(plan, RetrievalRequest::Rebuild) || sealed {
                 let mut cache = self
                     .search_index
                     .try_lock()
@@ -274,32 +281,25 @@ impl Service {
                 {
                     return Err(Error("RESOURCE_BUSY"));
                 }
-                if activated {
+                if sealed {
                     let owner = cache.owner(self.config.pin().resolved()).await?;
                     let authorize = || self.authorize_index_work(id, workflow);
-                    if crate::retrieval::publication(&self.storage, &published)?.is_some() {
-                        match owner
-                            .finish_retirement(&self.storage, config.generation(), &authorize)
-                            .await
+                    match owner
+                        .finish_retirement(&self.storage, config.generation(), &authorize)
+                        .await
+                    {
+                        Ok(()) => (),
+                        Err(error)
+                            if matches!(plan, RetrievalRequest::Rebuild)
+                                && matches!(
+                                    error.code,
+                                    "INDEX_CORRUPT" | "INDEX_MISSING" | "INDEX_IO"
+                                ) =>
                         {
-                            Ok(()) => (),
-                            Err(error)
-                                if matches!(plan, RetrievalRequest::Rebuild)
-                                    && matches!(
-                                        error.code,
-                                        "INDEX_CORRUPT" | "INDEX_MISSING" | "INDEX_IO"
-                                    ) =>
-                            {
-                                replace = true
-                            }
-                            Err(error) => return Err(error.into()),
+                            replace = true
                         }
-                    } else {
-                        // Pre-witness publications stay readable. A fresh rebuild can replace
-                        // them from authority without first deleting any of their native tables.
-                        replace = true;
+                        Err(error) => return Err(error.into()),
                     }
-                    prior = None;
                 }
             }
             if matches!(plan, RetrievalRequest::Rebuild) {
@@ -699,6 +699,96 @@ mod tests {
             pending.generation
         );
         reopened.close(Ok(())).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn legacy_published_sync_shares_the_active_reader_and_rebuild_can_retire_it() {
+        let (_fixture, service, _) = fixture("legacy-retirement", "").await;
+        let config = service.config.pin();
+        let owner = service
+            .search_index
+            .lock()
+            .await
+            .owner(config.resolved())
+            .await
+            .unwrap();
+        drop(
+            Index::open(config.resolved(), &service.storage)
+                .await
+                .unwrap(),
+        );
+        let pending =
+            Index::start_rebuild(&service.storage, "legacy", config.generation(), &|| Ok(()))
+                .await
+                .unwrap();
+        // Previous releases only committed the active progress and the pending record.
+        service
+            .storage
+            .commit(&CommitRequest {
+                request_id: "legacy-publish".into(),
+                config_generation: config.generation(),
+                policy_revision: None,
+                changes: vec![Change {
+                    key: RecordKey {
+                        kind: RecordKind::State,
+                        id: "search/lexical-v1".into(),
+                    },
+                    expected_revision: None,
+                    content: serde_json::to_string(&pending).unwrap(),
+                }],
+            })
+            .await
+            .unwrap();
+        let reader = Arc::new(
+            Index::open_generation(owner, pending.clone(), false)
+                .await
+                .unwrap(),
+        );
+        service.search_index.lock().await.published = Some(reader.clone());
+        service
+            .submit_retrieval("legacy-sync".into(), RetrievalRequest::Sync)
+            .await
+            .unwrap();
+        assert!(service.claim("legacy-sync", 0).await.unwrap());
+        service
+            .clone()
+            .execute_job("legacy-sync".into())
+            .await
+            .unwrap();
+        assert_eq!(service.job("legacy-sync").unwrap().1.state, "succeeded");
+        assert!(
+            crate::retrieval::pending_rebuild(&service.storage)
+                .unwrap()
+                .is_some()
+        );
+        drop(reader);
+
+        service
+            .submit_retrieval("verified-rebuild".into(), RetrievalRequest::Rebuild)
+            .await
+            .unwrap();
+        assert!(service.claim("verified-rebuild", 0).await.unwrap());
+        service
+            .clone()
+            .execute_job("verified-rebuild".into())
+            .await
+            .unwrap();
+        assert_eq!(
+            service.job("verified-rebuild").unwrap().1.state,
+            "succeeded"
+        );
+        assert!(
+            crate::retrieval::pending_rebuild(&service.storage)
+                .unwrap()
+                .is_none()
+        );
+        assert_ne!(
+            crate::retrieval::status(&service.storage)
+                .unwrap()
+                .generation,
+            pending.generation
+        );
+        service.close(Ok(())).await.unwrap();
     }
 
     async fn versions(table: &lancedb::Table) -> Vec<u64> {
