@@ -87,9 +87,13 @@ class ScratchSpace(unittest.TestCase):
                         if line.startswith("mnt_id:"))
         row = f"{mount_id} 1 0:20 / /overlay rw - overlay overlay rw,upperdir=/upper"
         (proc / "mountinfo").write_text(row)
-        with patch.object(space, "fd_available", return_value=9) as backing:
+        with self.assertRaisesRegex(ValueError, "upper directory identity"):
+            space.overlay_available(fd, proc, Path("/overlay/inside/lower-only"), set(), 100)
+        with patch.object(space, "verify_upper") as identity, patch.object(space, "fd_available", return_value=9) as backing:
             self.assertEqual(space.overlay_available(fd, proc, Path("/overlay/inside/lower-only"), set(), 100), 9)
             self.assertEqual(backing.call_args.args[2], Path("/upper/inside"))
+            self.assertEqual([c.args[1].relative_to(proc / "root") for c in identity.call_args_list],
+                             [Path("overlay"), Path("overlay/inside")])
         (proc / "mountinfo").write_text(row.replace("upperdir=/upper", "upperdir=/hidden"))
         with self.assertRaises((ValueError, NotADirectoryError)):
             space.overlay_available(fd, proc, Path("/overlay/inside/lower-only"), set(), 100)

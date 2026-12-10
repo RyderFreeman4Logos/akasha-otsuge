@@ -56,6 +56,12 @@ def daemon_path(root, path, *, existing_directory=False):
     raise ValueError("too many symlinks in daemon storage path")
 
 
+def verify_upper(fd, merged):
+    stat = merged.stat()
+    if (stat.st_ino, os.statvfs(merged).f_fsid) != (os.fstat(fd).st_ino, os.fstatvfs(fd).f_fsid):
+        raise ValueError("cannot verify writable overlay upper directory identity")
+
+
 def overlay_available(fd, proc, visible, seen, free):
     mount_id = next(line.split()[1] for line in Path(f"/proc/self/fdinfo/{fd}").read_bytes().splitlines()
                     if line.startswith(b"mnt_id:"))
@@ -78,24 +84,30 @@ def overlay_available(fd, proc, visible, seen, free):
         upper = daemon_path(proc / "root", upper, existing_directory=True)
         mountpoint, mountroot = decode(fields[4]), decode(fields[3])
         visible = daemon_path(proc / "root", visible, existing_directory=True)
-        suffix = mountroot.relative_to("/") / visible.relative_to(mountpoint)
+        inside_mount = visible.relative_to(mountpoint)
+        upper_origin = upper / mountroot.relative_to("/")
+        suffix = upper_origin.relative_to("/") / inside_mount
         directory = os.open(proc / "root", os.O_RDONLY | os.O_DIRECTORY)
         try:
             resolved = Path("/")
-            for n, part in enumerate((*upper.parts[1:], *suffix.parts)):
+            for n, part in enumerate(suffix.parts):
                 try:
                     child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=directory)
                 except FileNotFoundError:
-                    if n < len(upper.parts) - 1:
+                    if n < len(upper_origin.parts) - 1:
                         raise ValueError("overlay upper directory is hidden in its mount namespace") from None
                     break  # A lower-only directory will copy up on its nearest existing upper parent.
                 os.close(directory)
                 directory = child
                 resolved = resolved / part
-            stat = os.fstatvfs(fd)
-            backing = os.fstatvfs(directory)
-            if (stat.f_blocks, stat.f_frsize) != (backing.f_blocks, backing.f_frsize):
-                raise ValueError("overlay upper directory is on a different volume")
+                # A mounted-over upper can have the same free-space geometry.
+                # Check the kernel-visible overlay object at the root and through
+                # existing copy-ups, before using a candidate quota or device.
+                if resolved.is_relative_to(upper_origin):
+                    merged = mountpoint / resolved.relative_to(upper_origin)
+                    verify_upper(directory, proc / "root" / merged.relative_to("/"))
+            if not resolved.is_relative_to(upper_origin):
+                raise ValueError("overlay upper directory is hidden in its mount namespace")
             return min(free, fd_available(directory, proc, resolved, seen | {mount_id}))
         finally:
             os.close(directory)
