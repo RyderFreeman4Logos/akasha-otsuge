@@ -3274,6 +3274,8 @@ impl Service {
         let mut notification_after = None;
         let mut notification_scan = 0;
         let mut notifications = JoinSet::new();
+        let mut retirement = JoinSet::new();
+        let pause_retirement = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let mut checked_retirement_epoch = None;
         let mut retirement_retry = tokio::time::Instant::now();
         let mut tick = tokio::time::interval(Duration::from_secs(1));
@@ -3283,18 +3285,8 @@ impl Service {
                 if running.is_empty() && notifications.is_empty() {
                     self.reconcile_kernel_limits().await?;
                 }
-                if self.memory_available().await {
-                let epoch = self.index_epoch.load(std::sync::atomic::Ordering::Acquire);
-                if running.is_empty() && notifications.is_empty() && checked_retirement_epoch != Some(epoch)
-                    && tokio::time::Instant::now() >= retirement_retry {
-                    match self.resume_index_retirement().await {
-                        Ok(()) => checked_retirement_epoch = Some(epoch),
-                        Err(error) => {
-                            eprintln!("index retirement deferred: {}", error.0);
-                            retirement_retry = tokio::time::Instant::now() + Duration::from_secs(60);
-                        }
-                    }
-                }
+                let memory_available = self.memory_available().await;
+                if memory_available {
                 if let Some(dispatch) = self.advance_notifications(&mut notification_scan, &mut notification_after, notifications.is_empty()).await? {
                     let service = self.clone();
                     notifications.spawn(async move { service.deliver_notification(dispatch).await });
@@ -3311,6 +3303,15 @@ impl Service {
                     admission.turns.retain(|search, _| ids.contains(search));
                     ids
                 };
+                let idle = ids.is_empty() && running.is_empty() && notifications.is_empty() && memory_available;
+                pause_retirement.store(!idle, std::sync::atomic::Ordering::Release);
+                let epoch = self.index_epoch.load(std::sync::atomic::Ordering::Acquire);
+                if idle && retirement.is_empty() && checked_retirement_epoch != Some(epoch)
+                    && tokio::time::Instant::now() >= retirement_retry {
+                    let service = self.clone();
+                    let pause = pause_retirement.clone();
+                    retirement.spawn(async move { (epoch, service.resume_index_retirement(&pause).await) });
+                }
                 let mut earlier_waiter = ScanWait::Clear;
                 for index in 0..ids.len() {
                     while let Some(result) = running.try_join_next() {
@@ -3333,11 +3334,22 @@ impl Service {
                         });
                     }
                 }
-            } else if running.is_empty() && notifications.is_empty() {
+            } else if running.is_empty() && notifications.is_empty() && retirement.is_empty() {
                 self.reopen_ready.store(!self.stopping.load(std::sync::atomic::Ordering::Acquire), std::sync::atomic::Ordering::Release);
                 break;
             }
             tokio::select! {
+                Some(result)=retirement.join_next(),if !retirement.is_empty()=>{
+                    let (epoch, result) = result.map_err(|_| Error("JOB_ERROR"))?;
+                    match result {
+                        Ok(()) => checked_retirement_epoch = Some(epoch),
+                        Err(Error("RESOURCE_BUSY")) => retirement_retry = tokio::time::Instant::now() + Duration::from_secs(1),
+                        Err(error) => {
+                            eprintln!("index retirement deferred: {}", error.0);
+                            retirement_retry = tokio::time::Instant::now() + Duration::from_secs(60);
+                        }
+                    }
+                },
                 Some(result)=notifications.join_next(),if !notifications.is_empty()=>{result.map_err(|_|Error("JOB_ERROR"))??;},
                 Some(result)=running.join_next(),if !running.is_empty()=>{let (id,result)=result.map_err(|_|Error("JOB_ERROR"))?;owned.remove(&id);result?;},
                 _=self.scheduler_wake.notified()=>{},
@@ -3347,6 +3359,9 @@ impl Service {
         Ok(())
         }.await;
         let mut outcome = self.drain_jobs(running, outcome).await;
+        while let Some(result) = retirement.join_next().await {
+            outcome = outcome.and(result.map(|_| ()).map_err(|_| Error("JOB_ERROR")));
+        }
         while let Some(result) = notifications.join_next().await {
             outcome = outcome.and(result.map_err(|_| Error("JOB_ERROR")).and_then(|r| r));
         }

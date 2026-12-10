@@ -161,7 +161,10 @@ impl Service {
         Ok(())
     }
 
-    pub(super) async fn resume_index_retirement(&self) -> Result<()> {
+    pub(super) async fn resume_index_retirement(
+        &self,
+        pause: &std::sync::atomic::AtomicBool,
+    ) -> Result<()> {
         let Some(pending) = crate::retrieval::pending_rebuild(&self.storage)? else {
             return Ok(());
         };
@@ -172,30 +175,40 @@ impl Service {
             .index_builder
             .try_lock()
             .map_err(|_| Error("RESOURCE_BUSY"))?;
-        // A cancelled caller can leave a native read running after its job exits.
-        let _slots = self
-            .native_index_slots
-            .clone()
-            .try_acquire_many_owned(MAX_RUNNING as u32)
-            .map_err(|_| Error("RESOURCE_BUSY"))?;
-        let mut cache = self.search_index.lock().await;
-        if cache
-            .published
-            .as_ref()
-            .is_some_and(|index| Arc::strong_count(index) > 1)
-        {
-            return Err(Error("RESOURCE_BUSY"));
-        }
         let config = self.config.pin();
         let authorize = || {
             if self.stopping.load(Ordering::Acquire) || self.storage_reopen_required() {
                 return Err(crate::storage::StorageError::new("INDEX_INTERRUPTED"));
             }
+            if pause.load(Ordering::Acquire) {
+                return Err(crate::storage::StorageError::new("RESOURCE_BUSY"));
+            }
             Ok(())
         };
         authorize()?;
-        let owner = cache.owner(config.resolved()).await?;
-        cache.published = None;
+        let owner = {
+            let mut cache = self
+                .search_index
+                .try_lock()
+                .map_err(|_| Error("RESOURCE_BUSY"))?;
+            if cache
+                .published
+                .as_ref()
+                .is_some_and(|index| Arc::strong_count(index) > 1)
+            {
+                return Err(Error("RESOURCE_BUSY"));
+            }
+            let owner = cache.owner(config.resolved()).await?;
+            // Exclude detached old reads at the handover. All later readers open the
+            // published generation; the builder guards it until the sweep has finished.
+            let _slots = self
+                .native_index_slots
+                .clone()
+                .try_acquire_many_owned(MAX_RUNNING as u32)
+                .map_err(|_| Error("RESOURCE_BUSY"))?;
+            cache.published = None;
+            owner
+        };
         owner
             .finish_retirement(&self.storage, config.generation(), &authorize)
             .await?;
@@ -567,7 +580,8 @@ mod tests {
                 .count()
         };
         let old_table = fixture.0.join("data/search/memory_lexical_v1.lance");
-        service.resume_index_retirement().await.unwrap();
+        let pause = std::sync::atomic::AtomicBool::new(false);
+        service.resume_index_retirement(&pause).await.unwrap();
         assert!(old_table.is_dir());
         assert_eq!(tables(), 2);
         Index::publish_rebuild(&service.storage, &pending, config.generation(), 0, &|| {
@@ -577,7 +591,7 @@ mod tests {
         .unwrap();
         let reader = service.native_index_slots.acquire().await.unwrap();
         assert_eq!(
-            service.resume_index_retirement().await.unwrap_err().0,
+            service.resume_index_retirement(&pause).await.unwrap_err().0,
             "RESOURCE_BUSY"
         );
         assert_eq!(tables(), 2);
@@ -585,7 +599,7 @@ mod tests {
         service.close(Ok(())).await.unwrap();
         drop(service);
 
-        let (reopened, _) = service_at(&fixture.0, "").await;
+        let (reopened, binding) = service_at(&fixture.0, "").await;
         assert_eq!(
             crate::retrieval::status(&reopened.storage)
                 .unwrap()
@@ -597,7 +611,27 @@ mod tests {
                 .unwrap()
                 .is_some()
         );
+        let source = fixture.0.join("empty.jsonl");
+        std::fs::write(&source, "").unwrap();
+        reopened
+            .submit("capture-before-retirement".into(), binding, source)
+            .await
+            .unwrap();
+        let cache = reopened.search_index.lock().await;
         let scheduler = tokio::spawn(reopened.clone().jobs());
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while reopened.job("capture-before-retirement").unwrap().1.state != "succeeded" {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("an accepted capture must run while index retirement waits");
+        assert!(
+            crate::retrieval::pending_rebuild(&reopened.storage)
+                .unwrap()
+                .is_some()
+        );
+        drop(cache);
         let retired = tokio::time::timeout(Duration::from_secs(10), async {
             while crate::retrieval::pending_rebuild(&reopened.storage)
                 .unwrap()

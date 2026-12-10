@@ -997,6 +997,7 @@ async fn retirement_keeps_old_tables_until_the_published_files_are_present() {
     let new = Index::open_generation(old.owner.clone(), pending, true)
         .await
         .unwrap();
+    let empty_version = new.table.version().await.unwrap();
     let progress = sync(&new, &store, target).await;
     Index::publish_rebuild(&store, &progress, 1, target, &|| Ok(()))
         .await
@@ -1007,7 +1008,6 @@ async fn retirement_keeps_old_tables_until_the_published_files_are_present() {
         .data_dir
         .join("search")
         .join(format!("{}.lance", table_name(&progress.generation)));
-    drop(new);
     let data_file = std::fs::read_dir(path.join("data"))
         .unwrap()
         .next()
@@ -1038,6 +1038,30 @@ async fn retirement_keeps_old_tables_until_the_published_files_are_present() {
         );
         std::fs::rename(&saved, entry).unwrap();
     }
+    let durable_version = new.table.version().await.unwrap();
+    new.table.checkout(empty_version).await.unwrap();
+    new.table.restore().await.unwrap();
+    let owner = IndexOwner::open(&config).await.unwrap();
+    assert_eq!(
+        owner
+            .finish_retirement(&store, 1, &|| Ok(()))
+            .await
+            .unwrap_err()
+            .code,
+        "INDEX_CORRUPT"
+    );
+    assert!(pending_rebuild(&store).unwrap().is_some());
+    assert!(
+        config
+            .config()
+            .paths
+            .data_dir
+            .join("search/memory_lexical_v1.lance")
+            .is_dir()
+    );
+    new.table.checkout(durable_version).await.unwrap();
+    new.table.restore().await.unwrap();
+    drop(new);
     old.owner
         .finish_retirement(&store, 1, &|| Ok(()))
         .await

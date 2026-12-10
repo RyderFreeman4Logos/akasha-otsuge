@@ -281,8 +281,10 @@ impl IndexOwner {
             return Err(error("INDEX_NOT_READY"));
         }
         let current = table_name(&published.generation);
-        let vector_table =
-            active_vector(storage)?.map(|v| format!("memory_vector_{}", v.generation));
+        let vector = active_vector(storage)?;
+        let vector_table = vector
+            .as_ref()
+            .map(|v| format!("memory_vector_{}", v.generation));
         let names = self
             .connection
             .table_names()
@@ -301,6 +303,15 @@ impl IndexOwner {
                 .execute()
                 .await
                 .map_err(index_error)?;
+            let expected = match &vector {
+                Some(active) if name != &current => {
+                    vector::published_rows(storage, &active.generation)?
+                }
+                _ => published.indexed_rows,
+            };
+            if table.count_rows(None).await.map_err(index_error)? != expected {
+                return Err(error("INDEX_CORRUPT"));
+            }
             Index::check_table_files(&table, authorize).await?;
         }
         for name in names {
