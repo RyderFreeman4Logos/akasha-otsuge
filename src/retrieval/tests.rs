@@ -841,9 +841,16 @@ async fn rebuild_activation_child() {
     let fixture = std::mem::ManuallyDrop::new(Fixture(root));
     let store = Storage::open(&fixture.config()).await.unwrap();
     let pending = pending_rebuild(&store).unwrap().unwrap();
-    Index::publish_rebuild(&store, &pending, 1, pending.lexical_watermark, &|| Ok(()))
-        .await
-        .unwrap();
+    Index::publish_rebuild(
+        &IndexOwner::open(&fixture.config()).await.unwrap(),
+        &store,
+        &pending,
+        1,
+        pending.lexical_watermark,
+        &|| Ok(()),
+    )
+    .await
+    .unwrap();
     panic!("rebuild activation checkpoint not reached");
 }
 
@@ -866,7 +873,7 @@ async fn interrupted_rebuild_preserves_complete_generation_on_each_side_of_publi
             added
         );
         assert_eq!(
-            Index::publish_rebuild(&store, &pending, 1, added, &|| Ok(()))
+            Index::publish_rebuild(&active.owner, &store, &pending, 1, added, &|| Ok(()))
                 .await
                 .unwrap_err()
                 .code,
@@ -941,9 +948,16 @@ async fn interrupted_rebuild_preserves_complete_generation_on_each_side_of_publi
         if !published {
             let resumed = pending_rebuild(&store).unwrap().unwrap();
             assert_eq!(resumed.lexical_watermark, added);
-            Index::publish_rebuild(&store, &resumed, 1, added, &|| Ok(()))
-                .await
-                .unwrap();
+            Index::publish_rebuild(
+                &IndexOwner::open(&config).await.unwrap(),
+                &store,
+                &resumed,
+                1,
+                added,
+                &|| Ok(()),
+            )
+            .await
+            .unwrap();
         }
         let active = Index::open(&config, &store).await.unwrap();
         let retry =
@@ -999,7 +1013,7 @@ async fn retirement_keeps_old_tables_until_the_published_files_are_present() {
         .unwrap();
     let empty_version = new.table.version().await.unwrap();
     let progress = sync(&new, &store, target).await;
-    Index::publish_rebuild(&store, &progress, 1, target, &|| Ok(()))
+    Index::publish_rebuild(&new.owner, &store, &progress, 1, target, &|| Ok(()))
         .await
         .unwrap();
     let path = config
@@ -1061,12 +1075,20 @@ async fn retirement_keeps_old_tables_until_the_published_files_are_present() {
     );
     new.table.checkout(durable_version).await.unwrap();
     new.table.restore().await.unwrap();
+    assert_eq!(
+        new.table.count_rows(None).await.unwrap(),
+        progress.indexed_rows
+    );
+    assert_eq!(
+        owner
+            .finish_retirement(&store, 1, &|| Ok(()))
+            .await
+            .unwrap_err()
+            .code,
+        "INDEX_CORRUPT"
+    );
+    assert!(pending_rebuild(&store).unwrap().is_some());
     drop(new);
-    old.owner
-        .finish_retirement(&store, 1, &|| Ok(()))
-        .await
-        .unwrap();
-    assert!(pending_rebuild(&store).unwrap().is_none());
     drop(old);
     store.close().await.unwrap();
 }

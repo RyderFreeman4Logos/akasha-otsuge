@@ -733,7 +733,7 @@ pub(super) fn published_rows(storage: &Storage, generation: &str) -> Result<usiz
     }
     Ok(progress.indexed_rows)
 }
-fn active_vector_for(storage: &Storage, lexical: &str) -> Result<Option<ActiveVector>> {
+pub(super) fn active_vector_for(storage: &Storage, lexical: &str) -> Result<Option<ActiveVector>> {
     let active = match storage.current(&active_key(lexical))? {
         Some(row) if storage.locally_written(row.commit_seq)? => {
             Some(serde_json::from_str::<ActiveVector>(&row.content)?)

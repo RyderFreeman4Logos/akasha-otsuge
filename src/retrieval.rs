@@ -140,6 +140,27 @@ pub struct Status {
     discarding: bool,
 }
 
+fn publication_key(generation: &str) -> RecordKey {
+    RecordKey {
+        kind: RecordKind::State,
+        id: format!("search/native-publication/{}", hash(generation.as_bytes())),
+    }
+}
+
+type NativePublication = std::collections::BTreeMap<String, (u64, String)>;
+
+pub(crate) fn publication(
+    storage: &Storage,
+    generation: &str,
+) -> Result<Option<NativePublication>> {
+    match storage.current(&publication_key(generation))? {
+        Some(row) if storage.locally_written(row.commit_seq)? => {
+            Ok(Some(serde_json::from_str(&row.content)?))
+        }
+        _ => Ok(None),
+    }
+}
+
 fn pending_key() -> RecordKey {
     RecordKey {
         kind: RecordKind::State,
@@ -263,6 +284,34 @@ pub struct Index {
     vector: tokio::sync::Mutex<Option<Arc<vector::VectorIndex>>>,
 }
 impl IndexOwner {
+    async fn manifest(
+        table: &Table,
+        authorize: &(impl Fn() -> Result<()> + Sync),
+    ) -> Result<(u64, String)> {
+        use sha2::{Digest, Sha256};
+        let dataset = table
+            .dataset()
+            .ok_or_else(|| error("INDEX_CORRUPT"))?
+            .get()
+            .await
+            .map_err(index_error)?;
+        let location = dataset.manifest_location();
+        let store = dataset.object_store(None).await.map_err(index_error)?;
+        let reader = store.open(&location.path).await.map_err(index_error)?;
+        let size = reader.size().await.map_err(index_error)?;
+        let mut digest = Sha256::new();
+        for start in (0..size).step_by(65536) {
+            authorize()?;
+            digest.update(
+                reader
+                    .get_range(start..start.saturating_add(65536).min(size))
+                    .await
+                    .map_err(index_error)?,
+            );
+        }
+        Ok((location.version, format!("{:x}", digest.finalize())))
+    }
+
     // The daemon holds exclusive cache ownership before discarding any old native table.
     pub(crate) async fn finish_retirement(
         &self,
@@ -285,6 +334,11 @@ impl IndexOwner {
         let vector_table = vector
             .as_ref()
             .map(|v| format!("memory_vector_{}", v.generation));
+        let proof =
+            publication(storage, &published.generation)?.ok_or_else(|| error("INDEX_NOT_READY"))?;
+        if proof.len() != 1 + usize::from(vector_table.is_some()) {
+            return Err(error("INDEX_CORRUPT"));
+        }
         let names = self
             .connection
             .table_names()
@@ -303,6 +357,9 @@ impl IndexOwner {
                 .execute()
                 .await
                 .map_err(index_error)?;
+            if proof.get(name) != Some(&Self::manifest(&table, authorize).await?) {
+                return Err(error("INDEX_CORRUPT"));
+            }
             let expected = match &vector {
                 Some(active) if name != &current => {
                     vector::published_rows(storage, &active.generation)?
@@ -542,6 +599,16 @@ impl Index {
             }
             return Ok(pending);
         }
+        Self::fresh_rebuild(storage, id, config_generation, authorize).await
+    }
+
+    pub(crate) async fn fresh_rebuild(
+        storage: &Storage,
+        id: &str,
+        config_generation: u64,
+        authorize: &(impl Fn() -> Result<()> + Sync),
+    ) -> Result<Status> {
+        let published = status(storage)?.generation;
         let suffix = hash(&serde_json::to_vec(&("rebuild", published, id))?);
         let progress = empty_progress(format!("{GENERATION}-{suffix}"));
         save_pending(storage, config_generation, Some(&progress), authorize).await?;
@@ -656,6 +723,7 @@ impl Index {
     }
 
     pub(crate) async fn publish_rebuild(
+        owner: &IndexOwner,
         storage: &Storage,
         progress: &Status,
         config_generation: u64,
@@ -673,6 +741,26 @@ impl Index {
         {
             return Err(error("INDEX_NOT_READY"));
         }
+        let mut proof = std::collections::BTreeMap::new();
+        let lexical = table_name(&pending.generation);
+        let vector = vector::active_vector_for(storage, &pending.generation)?
+            .map(|v| format!("memory_vector_{}", v.generation));
+        for name in std::iter::once(lexical).chain(vector) {
+            authorize()?;
+            let table = owner
+                .connection
+                .open_table(&name)
+                .execute()
+                .await
+                .map_err(index_error)?;
+            proof.insert(name, IndexOwner::manifest(&table, authorize).await?);
+        }
+        let key = publication_key(&pending.generation);
+        let witness = Change {
+            expected_revision: storage.current(&key)?.map(|r| r.commit_seq),
+            key,
+            content: serde_json::to_string(&proof)?,
+        };
         pending.candidate_vector = None;
         #[cfg(test)]
         crate::storage::crash_tests::checkpoint("rebuild-before-activation");
@@ -681,7 +769,7 @@ impl Index {
             state_key(),
             config_generation,
             &pending,
-            vec![],
+            vec![witness],
             authorize,
         )
         .await?;

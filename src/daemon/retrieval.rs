@@ -151,7 +151,15 @@ impl Service {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
         if index.is_pending() {
-            Index::publish_rebuild(&self.storage, progress, generation, target, &authorize).await?;
+            Index::publish_rebuild(
+                &index.owner,
+                &self.storage,
+                progress,
+                generation,
+                target,
+                &authorize,
+            )
+            .await?;
             owned.published = None;
         }
         index
@@ -168,7 +176,9 @@ impl Service {
         let Some(pending) = crate::retrieval::pending_rebuild(&self.storage)? else {
             return Ok(());
         };
-        if pending.generation != crate::retrieval::status(&self.storage)?.generation {
+        if pending.generation != crate::retrieval::status(&self.storage)?.generation
+            || crate::retrieval::publication(&self.storage, &pending.generation)?.is_none()
+        {
             return Ok(());
         }
         let _builder = self
@@ -231,7 +241,7 @@ impl Service {
                 job.retrieval_vector_config_generation,
             )
         };
-        let _maintenance = if matches!(plan, RetrievalRequest::Sync | RetrievalRequest::Rebuild) {
+        let maintenance = if matches!(plan, RetrievalRequest::Sync | RetrievalRequest::Rebuild) {
             let acquire = async {
                 let builder = self.index_builder.lock().await;
                 let slot = self.native_index_slot(id, workflow).await?;
@@ -247,37 +257,63 @@ impl Service {
         } else {
             None
         };
-        let pending = match &plan {
-            RetrievalRequest::Rebuild => {
-                let mut owned = self
+        let pending = if maintenance.is_some() {
+            let mut prior = crate::retrieval::pending_rebuild(&self.storage)?;
+            let mut replace = false;
+            let published = crate::retrieval::status(&self.storage)?.generation;
+            let activated = prior.as_ref().is_some_and(|p| p.generation == published);
+            if matches!(plan, RetrievalRequest::Rebuild) || activated {
+                let mut cache = self
                     .search_index
                     .try_lock()
                     .map_err(|_| Error("RESOURCE_BUSY"))?;
-                if owned
+                if cache
                     .published
                     .as_ref()
-                    .is_some_and(|cached| Arc::strong_count(cached) > 1)
+                    .is_some_and(|index| Arc::strong_count(index) > 1)
                 {
                     return Err(Error("RESOURCE_BUSY"));
                 }
-                let authorize = || self.authorize_index_work(id, workflow);
-                if let Some(pending) = crate::retrieval::pending_rebuild(&self.storage)?
-                    && pending.generation == crate::retrieval::status(&self.storage)?.generation
-                {
-                    // Activation survived a stop. Release its old files before admitting another generation.
-                    let owner = owned.owner(self.config.pin().resolved()).await?;
-                    owner
-                        .finish_retirement(&self.storage, config.generation(), &authorize)
-                        .await?;
+                if activated {
+                    let owner = cache.owner(self.config.pin().resolved()).await?;
+                    let authorize = || self.authorize_index_work(id, workflow);
+                    if crate::retrieval::publication(&self.storage, &published)?.is_some() {
+                        match owner
+                            .finish_retirement(&self.storage, config.generation(), &authorize)
+                            .await
+                        {
+                            Ok(()) => (),
+                            Err(error)
+                                if matches!(plan, RetrievalRequest::Rebuild)
+                                    && matches!(
+                                        error.code,
+                                        "INDEX_CORRUPT" | "INDEX_MISSING" | "INDEX_IO"
+                                    ) =>
+                            {
+                                replace = true
+                            }
+                            Err(error) => return Err(error.into()),
+                        }
+                    } else {
+                        // Pre-witness publications stay readable. A fresh rebuild can replace
+                        // them from authority without first deleting any of their native tables.
+                        replace = true;
+                    }
+                    prior = None;
                 }
-                drop(owned);
-                Some(
-                    Index::start_rebuild(&self.storage, id, config.generation(), &authorize)
-                        .await?,
-                )
             }
-            RetrievalRequest::Sync => crate::retrieval::pending_rebuild(&self.storage)?,
-            _ => None,
+            if matches!(plan, RetrievalRequest::Rebuild) {
+                let authorize = || self.authorize_index_work(id, workflow);
+                Some(if replace {
+                    Index::fresh_rebuild(&self.storage, id, config.generation(), &authorize).await?
+                } else {
+                    Index::start_rebuild(&self.storage, id, config.generation(), &authorize).await?
+                })
+            } else {
+                prior
+            }
+        } else {
+            None
         };
         let needs_retirement = pending.is_some();
         let index = match pending {
@@ -568,7 +604,7 @@ mod tests {
                 .await
                 .unwrap();
         drop(
-            Index::open_generation(owner, pending.clone(), true)
+            Index::open_generation(owner.clone(), pending.clone(), true)
                 .await
                 .unwrap(),
         );
@@ -584,11 +620,17 @@ mod tests {
         service.resume_index_retirement(&pause).await.unwrap();
         assert!(old_table.is_dir());
         assert_eq!(tables(), 2);
-        Index::publish_rebuild(&service.storage, &pending, config.generation(), 0, &|| {
-            Ok(())
-        })
+        Index::publish_rebuild(
+            &owner,
+            &service.storage,
+            &pending,
+            config.generation(),
+            0,
+            &|| Ok(()),
+        )
         .await
         .unwrap();
+        drop(owner);
         let reader = service.native_index_slots.acquire().await.unwrap();
         assert_eq!(
             service.resume_index_retirement(&pause).await.unwrap_err().0,
