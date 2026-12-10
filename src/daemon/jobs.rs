@@ -3274,6 +3274,8 @@ impl Service {
         let mut notification_after = None;
         let mut notification_scan = 0;
         let mut notifications = JoinSet::new();
+        let mut checked_retirement_epoch = None;
+        let mut retirement_retry = tokio::time::Instant::now();
         let mut tick = tokio::time::interval(Duration::from_secs(1));
         let outcome = async {
         loop {
@@ -3282,6 +3284,17 @@ impl Service {
                     self.reconcile_kernel_limits().await?;
                 }
                 if self.memory_available().await {
+                let epoch = self.index_epoch.load(std::sync::atomic::Ordering::Acquire);
+                if running.is_empty() && notifications.is_empty() && checked_retirement_epoch != Some(epoch)
+                    && tokio::time::Instant::now() >= retirement_retry {
+                    match self.resume_index_retirement().await {
+                        Ok(()) => checked_retirement_epoch = Some(epoch),
+                        Err(error) => {
+                            eprintln!("index retirement deferred: {}", error.0);
+                            retirement_retry = tokio::time::Instant::now() + Duration::from_secs(60);
+                        }
+                    }
+                }
                 if let Some(dispatch) = self.advance_notifications(&mut notification_scan, &mut notification_after, notifications.is_empty()).await? {
                     let service = self.clone();
                     notifications.spawn(async move { service.deliver_notification(dispatch).await });

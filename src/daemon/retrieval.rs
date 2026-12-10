@@ -161,6 +161,47 @@ impl Service {
         Ok(())
     }
 
+    pub(super) async fn resume_index_retirement(&self) -> Result<()> {
+        let Some(pending) = crate::retrieval::pending_rebuild(&self.storage)? else {
+            return Ok(());
+        };
+        if pending.generation != crate::retrieval::status(&self.storage)?.generation {
+            return Ok(());
+        }
+        let _builder = self
+            .index_builder
+            .try_lock()
+            .map_err(|_| Error("RESOURCE_BUSY"))?;
+        // A cancelled caller can leave a native read running after its job exits.
+        let _slots = self
+            .native_index_slots
+            .clone()
+            .try_acquire_many_owned(MAX_RUNNING as u32)
+            .map_err(|_| Error("RESOURCE_BUSY"))?;
+        let mut cache = self.search_index.lock().await;
+        if cache
+            .published
+            .as_ref()
+            .is_some_and(|index| Arc::strong_count(index) > 1)
+        {
+            return Err(Error("RESOURCE_BUSY"));
+        }
+        let config = self.config.pin();
+        let authorize = || {
+            if self.stopping.load(Ordering::Acquire) || self.storage_reopen_required() {
+                return Err(crate::storage::StorageError::new("INDEX_INTERRUPTED"));
+            }
+            Ok(())
+        };
+        authorize()?;
+        let owner = cache.owner(config.resolved()).await?;
+        cache.published = None;
+        owner
+            .finish_retirement(&self.storage, config.generation(), &authorize)
+            .await?;
+        Ok(())
+    }
+
     async fn retrieval_result(self: &Arc<Self>, id: &str, workflow: &Deadline) -> Result<Value> {
         let (plan, config, target, vector_generation) = {
             let _guard = self.admission.lock().await;
@@ -525,12 +566,22 @@ mod tests {
                 .filter(|e| e.path().extension().is_some_and(|v| v == "lance"))
                 .count()
         };
+        let old_table = fixture.0.join("data/search/memory_lexical_v1.lance");
+        service.resume_index_retirement().await.unwrap();
+        assert!(old_table.is_dir());
         assert_eq!(tables(), 2);
         Index::publish_rebuild(&service.storage, &pending, config.generation(), 0, &|| {
             Ok(())
         })
         .await
         .unwrap();
+        let reader = service.native_index_slots.acquire().await.unwrap();
+        assert_eq!(
+            service.resume_index_retirement().await.unwrap_err().0,
+            "RESOURCE_BUSY"
+        );
+        assert_eq!(tables(), 2);
+        drop(reader);
         service.close(Ok(())).await.unwrap();
         drop(service);
 
@@ -564,6 +615,7 @@ mod tests {
             "published generation was not retired after restart"
         );
         assert_eq!(tables(), 1);
+        assert!(!old_table.exists());
         assert_eq!(
             crate::retrieval::status(&reopened.storage)
                 .unwrap()
