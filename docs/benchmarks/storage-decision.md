@@ -255,7 +255,10 @@ Repeat with `--apply` to remove eligible runs. Run the collector in the owner's
 PID namespace with access to its same-user processes. Keep use of the private
 run directory within the measured service. An inaccessible process,
 open handle, mount, or nested Btrfs subvolume can keep a run in the report.
-Unregistered directories and historical campaigns require their own custody checks.
+For crash recovery the observer persists a random registration ID on the native
+directory itself. Filesystems without user extended attributes permit cleanup
+by the live observer only. Unregistered directories and historical campaigns
+require their own custody checks.
 
 ### Full native index coverage
 

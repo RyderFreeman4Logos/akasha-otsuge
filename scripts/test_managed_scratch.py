@@ -136,6 +136,51 @@ with allocate(Path(sys.argv[1]), Path(sys.argv[2])) as (payload, release):
         with self.assertRaises(ValueError):
             list(scratch.collect(alias, True))
 
+    def test_an_unregistered_replacement_survives_inode_reuse(self):
+        payload = self.abandoned()
+        old_id = scratch.identity(payload)
+        (payload / "data").unlink()
+        payload.rmdir()
+        payload.mkdir(mode=0o700)
+        keep = payload / "keep"
+        keep.write_text("outside the old run")
+        replacement_id = scratch.identity(payload)
+        real_identity = scratch.identity
+
+        def recycled(ref, **kwargs):
+            actual = real_identity(ref, **kwargs)
+            return old_id if actual == replacement_id else actual
+
+        with patch.object(scratch, "identity", recycled), patch.object(scratch, "guard_consumers", return_value=set()):
+            self.assertFalse(self.check(payload, apply=True)["removed"])
+        self.assertEqual(keep.read_text(), "outside the old run")
+
+    def test_registered_directory_with_changed_marker_is_retained(self):
+        with scratch.allocate(self.receipt, self.group) as (payload, release):
+            lease = self.root / "leases" / (payload.name + ".json")
+            if json.loads(lease.read_text())["registration"] is None:
+                self.skipTest("filesystem does not support user xattrs")
+            os.setxattr(payload, scratch.REGISTRATION, b"unregistered")
+            with patch.object(scratch, "guard_consumers", return_value=set()):
+                self.assertIn("marker changed", release()["reason"])
+        self.assertTrue(payload.exists())
+        self.assertTrue(lease.exists())
+
+    def test_filesystem_without_user_xattrs_allows_only_live_owner_cleanup(self):
+        with patch.object(os, "setxattr", side_effect=OSError(errno.EOPNOTSUPP, "no user xattrs")):
+            with scratch.allocate(self.receipt, self.group) as (payload, release):
+                lease = self.root / "leases" / (payload.name + ".json")
+                self.assertIsNone(json.loads(lease.read_text())["registration"])
+                self.assertTrue(release()["removed"])
+        payload = self.abandoned()
+        lease = self.root / "leases" / (payload.name + ".json")
+        record = json.loads(lease.read_text())
+        record["registration"] = None
+        lease.write_text(json.dumps(record))
+        with patch.object(scratch, "guard_consumers", return_value=set()):
+            self.assertIn("without its owner", self.check(payload, apply=True)["reason"])
+        self.assertTrue((payload / "data").exists())
+
     def test_unknown_process_visibility_retains_payload(self):
         payload = self.abandoned()
         with patch.object(scratch, "guard_consumers", side_effect=PermissionError("hidden /proc/123/fd")):

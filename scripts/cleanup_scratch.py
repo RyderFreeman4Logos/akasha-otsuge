@@ -2,6 +2,7 @@
 """Lease the native observer's TMPDIR and recover expired runs after a crash (Linux)."""
 
 import argparse
+import errno
 import fcntl
 import json
 import os
@@ -14,6 +15,7 @@ from collections import namedtuple
 from contextlib import ExitStack, contextmanager
 
 OWNER = "spikes/measure.py"
+REGISTRATION = "user.akasha.native-scratch-id"
 GROUPS = Path("/sys/fs/cgroup")
 BOOT = Path("/proc/sys/kernel/random/boot_id")
 DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
@@ -126,9 +128,11 @@ def check_mounts(mounts, path, mount, proc, *, deferred):
     return refs
 
 
-def referenced_inodes(proc, device):
+def referenced_inodes(proc, device, owner_fd):
     # Compare actual kernel objects so aliases and hard links cannot hide a holder.
     for link in [proc / "cwd", proc / "exe", proc / "root", *(proc / "fd").iterdir()]:
+        if proc.name == str(os.getpid()) and link == proc / "fd" / str(owner_fd):
+            continue  # The observer itself pins the original directory until release.
         try:
             info = link.stat()
         except (FileNotFoundError, ProcessLookupError):
@@ -143,7 +147,7 @@ def referenced_inodes(proc, device):
                 yield int(fields[4])
 
 
-def guard_consumers(path, mount, *, deferred):
+def guard_consumers(path, mount, *, deferred, owner_fd=None):
     info = path.stat()
     refs = set()
     for line in Path("/proc/locks").read_text().splitlines():
@@ -165,7 +169,7 @@ def guard_consumers(path, mount, *, deferred):
                 if not fields or fields[0] in {"Z", "X", "x"}:
                     continue
                 try:
-                    refs.update(referenced_inodes(proc, info.st_dev))
+                    refs.update(referenced_inodes(proc, info.st_dev, owner_fd))
                     namespace = (proc / "ns/mnt").stat().st_ino
                     proc_root = (proc / "root").stat()
                     key = (namespace, proc_root.st_dev, proc_root.st_ino)
@@ -181,8 +185,13 @@ def guard_consumers(path, mount, *, deferred):
                 if key not in seen:
                     try:
                         mounts = list(mountinfo(proc / "mountinfo"))
-                    except PermissionError:
-                        if deferred:
+                    except OSError as exc:
+                        if exc.errno not in {errno.EACCES, errno.EPERM, errno.EINVAL}:
+                            raise
+                        # procfs can return EINVAL after an exiting task drops
+                        # its mount namespace before /proc/PID/stat shows Z.
+                        fields = proc_stat(proc.name)
+                        if deferred and fields and fields[0] not in {"Z", "X", "x"}:
                             raise
                         continue
                     refs.update(check_mounts(mounts, path, mount, proc, deferred=deferred))
@@ -228,7 +237,8 @@ def tree(fd, mount, device, refs, remove):
             os.unlink(name, dir_fd=fd)
 
 
-def finish(root, name, record, lease, *, apply, owned=False):
+def finish(root, name, record, lease, *, apply, owner_fd=None):
+    owned = owner_fd is not None
     payload = root / name
     result = dict(path=str(payload), removed=False)
     try:
@@ -267,23 +277,29 @@ def finish(root, name, record, lease, *, apply, owned=False):
             if identity(rootfd) != record["root"]:
                 raise ValueError("root identity changed")
             mount = active_mount(rootfd)
-            refs = guard_consumers(payload, mount, deferred=not owned)
+            refs = guard_consumers(payload, mount, deferred=not owned, owner_fd=owner_fd)
             fd = os.open(name, DIRECTORY, dir_fd=rootfd)
             try:
                 if identity(fd) != record["payload"]:
                     raise ValueError("payload identity changed")
+                token = record["registration"]
+                if token is None:
+                    if not owned or identity(owner_fd) != identity(fd):
+                        raise ValueError("original directory cannot be verified without its owner")
+                elif (not isinstance(token, str) or not re.fullmatch(r"[0-9a-f]{32}", token)
+                      or os.getxattr(fd, REGISTRATION) != token.encode("ascii")):
+                    raise ValueError("scratch registration marker changed")
                 device = os.fstat(rootfd).st_dev
                 tree(fd, mount, device, refs, False)
                 if apply:
                     tree(fd, mount, device, refs, True)
+                    if identity(name, dir_fd=rootfd) != record["payload"]:
+                        raise ValueError("payload identity changed")
+                    os.rmdir(name, dir_fd=rootfd)
+                    os.fsync(rootfd)  # Persist removal before forgetting its registration.
+                    lease.unlink()
             finally:
                 os.close(fd)
-            if apply:
-                if identity(name, dir_fd=rootfd) != record["payload"]:
-                    raise ValueError("payload identity changed")
-                os.rmdir(name, dir_fd=rootfd)
-                os.fsync(rootfd)  # Persist removal before forgetting its registration.
-                lease.unlink()
         finally:
             os.close(rootfd)
         return dict(result, eligible=True, removed=apply)
@@ -308,15 +324,27 @@ def allocate(receipt, cgroup):
     name = "native-scratch-" + uuid.uuid4().hex
     lease = registry / (name + ".json")
     lease_fd = os.open(lease, os.O_CREAT | os.O_EXCL | os.O_RDWR | os.O_NOFOLLOW, 0o600)
-    with os.fdopen(lease_fd, "w+") as lock, ExitStack() as rollback:
+    with os.fdopen(lease_fd, "w+") as lock, ExitStack() as handles, ExitStack() as rollback:
         rollback.callback(lease.unlink)
         fcntl.flock(lock, fcntl.LOCK_EX)
         payload = root / name
         payload.mkdir(mode=0o700)
         rollback.callback(payload.rmdir)
+        owner_fd = os.open(payload, DIRECTORY)
+        handles.callback(os.close, owner_fd)
+        token = uuid.uuid4().hex
+        try:
+            os.setxattr(owner_fd, REGISTRATION, token.encode("ascii"), os.XATTR_CREATE)
+            os.fsync(owner_fd)
+        except OSError as exc:
+            if exc.errno not in {errno.EOPNOTSUPP, errno.EACCES, errno.EPERM}:
+                raise
+            # Without user xattrs only the live observer can prove this inode
+            # has not been recycled, using its continuously held descriptor.
+            token = None
         now = int(time.time())
         record = dict(version=1, owner=OWNER, name=name, uid=os.getuid(), root=identity(root),
-                      lease=identity(lock.fileno()), payload=identity(payload),
+                      lease=identity(lock.fileno()), payload=identity(owner_fd), registration=token,
                       pid=os.getpid(), start_ticks=proc_stat(os.getpid())[19], boot=BOOT.read_text().strip(),
                       pid_namespace=Path("/proc/self/ns/pid").stat().st_ino,
                       issue=issue, cgroup=str(cgroup),
@@ -339,7 +367,7 @@ def allocate(receipt, cgroup):
         def release():
             nonlocal cleanup
             if cleanup is None:
-                cleanup = finish(root, name, record, lease, apply=True, owned=True)
+                cleanup = finish(root, name, record, lease, apply=True, owner_fd=owner_fd)
             return cleanup
         try:
             yield payload, release
