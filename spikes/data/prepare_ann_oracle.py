@@ -7,7 +7,6 @@ import hashlib
 import json
 import os
 import pathlib
-import shutil
 import struct
 import subprocess
 import sys
@@ -18,7 +17,7 @@ import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.parquet as parquet
 
-from download import publish, verify
+from download import available_bytes, publish, verify
 from prepare_query_population import digest
 
 OWNER = 'akasha-otsuge MVP-003 owned exact ANN oracle\n'
@@ -60,14 +59,14 @@ def main():
     identity = {'manifest_sha256':digest(manifest_path),'population_sha256':digest(queries_path),
         'binary_sha256':digest(binary),'script_sha256':digest(pathlib.Path(__file__)),
         'oracle_source_sha256':digest(pathlib.Path(__file__).with_name('ann_oracle.rs')),
-        'helper_sha256':{name:digest(pathlib.Path(__file__).with_name(name)) for name in ['prepare_query_population.py','download.py']},
+        'helper_sha256':{name:digest(pathlib.Path(__file__).with_name(name)) for name in ['prepare_query_population.py','download.py','scratch_space.py']},
         'config_sha256':hashlib.sha256(CONFIG.encode()).hexdigest(),
         'input':str(inputs),'selection':'sha256(ann-holdout-v1:key), first four per partition',
         'profile':'offline preparation, not engine acceptance','pyarrow':pa.__version__}
     if args.resume:
         if (output/'OWNER').read_text()!=OWNER:raise ValueError('foreign oracle output')
     else:
-        if shutil.disk_usage(output.parent).free < 22*1024**3:raise ValueError('need scratch plus 15 GiB free reserve')
+        if available_bytes(output.parent) < 22*1024**3:raise ValueError('need scratch plus 15 GiB free reserve')
         output.mkdir(mode=0o700);(output/'OWNER').write_text(OWNER)
         (output/'run.toml').write_text(CONFIG)
     lock = (output/'lock').open('a');fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
@@ -99,7 +98,7 @@ def main():
         if str(index) in state['units']:
             if digest(path)!=state['units'][str(index)]['sha256']:raise ValueError('completed vector unit changed')
             continue
-        if shutil.disk_usage(output).free < 16*1024**3:raise ValueError('oracle scratch reservation reached')
+        if available_bytes(output) < 16*1024**3:raise ValueError('oracle scratch reservation reached')
         elapsed=time.monotonic()-started;rate=max(0,index-prior_units)/elapsed
         publish(output/'prepare-progress.json',{'phase':'prepare_vector_stream','completed':index,'total':len(sources),
             'elapsed_s':elapsed,'rate_per_s':rate,'eta_s':(len(sources)-index)/rate if rate else None,'pid':state['pid'],'start_ticks':state['start_ticks']})

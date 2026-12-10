@@ -47,7 +47,7 @@ content bytes. The first diagnostic shard contains 38,462 vectors, not one milli
 vector shards and the first 16 text shards using four workers. The directory
 must have an `OWNER` marker. Partial transfers are resumed; final names are
 published only after size and SHA-256 validation. Existing final files are
-revalidated. The command reserves 30 GiB of free space. It does not count
+revalidated. The command reserves 30 GiB of free space. On Btrfs the preflight also reads allocated data and metadata headroom, unallocated device bytes, and applicable quota limits. A limited ancestor quota requires access to `btrfs qgroup show -F`. It does not count
 downloaded bytes as eligible content or assert that 16 shards pass acceptance.
 
 Downloads keep an fsynced `download-state.json`, per-file attempt receipts and

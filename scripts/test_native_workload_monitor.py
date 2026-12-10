@@ -130,6 +130,7 @@ class WorkloadMonitor(unittest.IsolatedAsyncioTestCase):
             patch.object(runner, "REPO", self.root),
             patch.object(runner.NativeOperations, "request", request),
             patch.object(runner, "NativeWorkload", side_effect=workload),
+            patch.object(runner, "available_bytes", side_effect=available or (lambda path: 32 * 1024**3)),
             patch.object(runner.shutil, "disk_usage") as disk,
             patch.object(runner.resource, "getrusage") as usage,
         ):

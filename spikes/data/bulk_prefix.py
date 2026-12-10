@@ -8,13 +8,12 @@ import itertools
 import json
 import os
 import pathlib
-import shutil
 import subprocess
 import tempfile
 import threading
 import time
 
-from download import publish, verify
+from download import available_bytes, publish, verify
 from precomputed import Lookup, server
 from prepare_corpus import records, vector_fingerprint
 
@@ -41,7 +40,7 @@ def allocation(directory):
 
 
 def headroom(root):
-    require(shutil.disk_usage(root).free >= RESERVE + 2 * 1024**3, "SSD free space reached 32 GiB")
+    require(available_bytes(root) >= RESERVE + 2 * 1024**3, "SSD free space reached 32 GiB")
 
 
 def read_proc(pid):

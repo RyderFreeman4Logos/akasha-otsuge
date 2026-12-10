@@ -6,11 +6,15 @@ import hashlib
 import json
 import os
 import pathlib
-import shutil
 import subprocess
 import sys
 import time
 import tomllib
+
+if __package__:
+    from .scratch_space import available_bytes
+else:
+    from scratch_space import available_bytes
 
 RESERVE = 30 * 1024**3
 TRANSIENT_CURL = {5, 6, 7, 16, 18, 28, 52, 55, 56, 92, 95}
@@ -51,7 +55,7 @@ def fetch(directory, source, index, item):
         verify(target, item)
         return {"file": target.name, "status": "verified_existing", "sha256": item["sha256"]}
     part = target.with_suffix(".parquet.part")
-    if shutil.disk_usage(directory).free < RESERVE + item["size"]:
+    if available_bytes(directory) < RESERVE + item["size"]:
         raise RuntimeError("download would consume the 30 GiB free-space reserve")
     url = f"https://huggingface.co/datasets/{source['repository']}/resolve/{source['revision']}/{item['path']}"
     started = time.monotonic()
@@ -120,6 +124,7 @@ def main():
     state = {"identity": identity, "total": len(jobs), "completed": [], "failed": [], "pid": os.getpid(),
              "start_ticks": pathlib.Path("/proc/self/stat").read_text().rsplit(")", 1)[1].split()[19],
              "started_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
+    state["space_probe_sha256"] = hashlib.sha256(pathlib.Path(__file__).with_name("scratch_space.py").read_bytes()).hexdigest()
     if state_path.exists():
         previous = json.loads(state_path.read_text())
         if len(sys.argv) != 4 or previous["identity"] != identity:
@@ -129,7 +134,7 @@ def main():
     publish(state_path, state)
     remaining = sum(item["size"] for source, i, item in jobs
                     if not (directory / f"{'vectors' if source is sources[0] else 'text'}-{i:05d}.parquet").exists())
-    if shutil.disk_usage(directory).free < RESERVE + remaining:
+    if available_bytes(directory) < RESERVE + remaining:
         raise SystemExit("insufficient disk for selected shards plus the 30 GiB reserve")
     started = time.monotonic()
     with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
