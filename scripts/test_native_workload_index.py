@@ -1,5 +1,6 @@
 import hashlib
 import json
+from itertools import chain, repeat
 import tempfile
 import time
 import unittest
@@ -7,13 +8,14 @@ from pathlib import Path
 from unittest.mock import AsyncMock, Mock
 
 from scripts.native_workload.index_sync import completed_writes, observe
-from scripts.native_workload.ipc import TransportError
+from scripts.native_workload.ipc import ProtocolError, TransportError
 from scripts.native_workload.operations import OperationError
 
 
 class ConcurrentIndex(unittest.IsolatedAsyncioTestCase):
     async def run_sync(
-        self, *, physical=True, terminal_attempt=1, final_epoch=8, lost_submit=False
+        self, *, physical=True, terminal_attempt=1, final_epoch=8, lost_submit=False,
+        missed_reads=False,
     ):
         key = "mixed/concurrent-index-sync"
         job = {"id": key, "retrieval_plan": {"kind": "sync"}, "retrieval_target_seq": 8}
@@ -33,7 +35,9 @@ class ConcurrentIndex(unittest.IsolatedAsyncioTestCase):
                 },
                 *submit,
                 dict(job, state="queued"),
+                *([OperationError("RESOURCE_BUSY")] if missed_reads else []),
                 running,
+                *([TransportError("response", TimeoutError())] if missed_reads else []),
                 snapshot,
                 running,
                 snapshot,
@@ -60,6 +64,43 @@ class ConcurrentIndex(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(set(ids)), len(ids))
         self.assertEqual(ids.count(key + "/submit"), 1)
         return observed
+
+    async def test_transient_read_failures_preserve_native_witness(self):
+        observed = await self.run_sync(missed_reads=True)
+        self.assertNotIn("error", observed)
+        self.assertEqual(observed["read_misses"], {
+            "job_show": {"RESOURCE_BUSY": 1},
+            "index_status": {"response: TimeoutError": 1},
+        })
+        self.assertEqual(observed["terminal_state"], "succeeded")
+        self.assertEqual(observed["first_build_sample"]["epoch"], 7)
+        self.assertEqual(observed["last_build_sample"]["epoch"], 7)
+
+    async def test_unobservable_build_does_not_succeed_or_resubmit(self):
+        key = "mixed/concurrent-index-sync"
+        for failure, expected in (
+            (OperationError("RESOURCE_BUSY"), "TimeoutError"),
+            (TransportError("response", ProtocolError()), "TransportError"),
+        ):
+            with self.subTest(expected=expected), tempfile.TemporaryDirectory() as directory:
+                ops = Mock(job_timeout_s=0.08)
+                ops.request = AsyncMock(side_effect=chain([
+                    OperationError("JOB_NOT_FOUND"),
+                    {"generation": "lex", "lexical_watermark": 3, "build_epoch": 6,
+                     "queue": {"storage_seq": 8}},
+                    {"id": key, "retrieval_plan": {"kind": "sync"}, "retrieval_target_seq": 8,
+                     "state": "running", "attempt": 1, "started_at_ms": 100},
+                ], repeat(failure)))
+                result = await observe(
+                    ops, "mixed", Path(directory), time.monotonic() - 0.5, 1, Mock()
+                )
+                self.assertEqual(result["error"]["type"], expected)
+                calls = [call.args[0]["op"] for call in ops.request.await_args_list]
+                self.assertEqual(calls.count("retrieval_run"), 1)
+                if expected == "TransportError":
+                    self.assertEqual(len(calls), 4)
+                self.assertIsNone(result["first_build_sample"])
+                self.assertNotIn("terminal_state", result)
 
     async def test_write_falls_within_one_native_build_after_lost_submit_reply(self):
         observed = await self.run_sync(lost_submit=True)
