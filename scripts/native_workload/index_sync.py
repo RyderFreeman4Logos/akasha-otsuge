@@ -15,6 +15,31 @@ async def observe(ops, run_id, root, start, seconds, check_daemon):
     show = {"op": "job_show", "id": job_id}
     status = {"op": "index_status", "include_build_epoch": True}
     result = {"job_id": job_id, "first_build_sample": None, "last_build_sample": None}
+
+    async def poll(command, request_id):
+        retry = 0
+        async with asyncio.timeout_at(deadline):
+            while True:
+                try:
+                    sent = time.monotonic() - start
+                    reply = await ops.request(
+                        command, f"{request_id}/retry/{retry}" if retry else request_id
+                    )
+                    return sent, reply
+                except TransportError as error:
+                    if error.cause != "TimeoutError":
+                        raise
+                    reason = str(error)
+                except OperationError as error:
+                    if error.code != "RESOURCE_BUSY":
+                        raise
+                    reason = error.code
+                misses = result.setdefault("read_misses", {}).setdefault(command["op"], {})
+                misses[reason] = misses.get(reason, 0) + 1
+                check_daemon()
+                retry += 1
+                await asyncio.sleep(0.25)
+
     try:
         await asyncio.sleep(max(0, start + seconds / 2 - time.monotonic()))
         check_daemon()
@@ -38,6 +63,7 @@ async def observe(ops, run_id, root, start, seconds, check_daemon):
         if result["offered_s"] >= seconds:
             raise TimeoutError("interval ended before index admission")
         publish(root / "concurrent-index-intent.json", result)
+        deadline = start + seconds + ops.job_timeout_s
         try:
             job = await ops.request(
                 {
@@ -51,13 +77,13 @@ async def observe(ops, run_id, root, start, seconds, check_daemon):
             if not error.effect_may_have_started:
                 raise
             result["submit_transport_error"] = str(error)
-            job = await ops.request(show, job_id + "/recover")
+            _, job = await poll(show, job_id + "/recover")
         target = job["retrieval_target_seq"]
         if type(target) is not int or target < before["queue"]["storage_seq"]:
             raise ValueError("index target does not cover the observed authority head")
         result["target"] = target
         polls = 0
-        async with asyncio.timeout_at(start + seconds + ops.job_timeout_s):
+        async with asyncio.timeout_at(deadline):
             while True:
                 if (job["id"], job["retrieval_plan"], job["retrieval_target_seq"]) != (
                     job_id,
@@ -86,8 +112,7 @@ async def observe(ops, run_id, root, start, seconds, check_daemon):
                 if state == "succeeded":
                     break
                 if state == "running" and time.monotonic() < start + seconds:
-                    sent = time.monotonic() - start
-                    progress = await ops.request(status, f"{job_id}/build/{polls}")
+                    sent, progress = await poll(status, f"{job_id}/build/{polls}")
                     sample = {
                         "sent_s": sent,
                         "received_s": time.monotonic() - start,
@@ -100,9 +125,9 @@ async def observe(ops, run_id, root, start, seconds, check_daemon):
                             result["last_build_sample"] = sample
                 await asyncio.sleep(0.25)
                 polls += 1
-                job = await ops.request(show, f"{job_id}/observe/{polls}")
+                _, job = await poll(show, f"{job_id}/observe/{polls}")
         check_daemon()
-        after = await ops.request(status, job_id + "/after")
+        _, after = await poll(status, job_id + "/after")
         result.update(
             final_epoch=after["build_epoch"], final_watermark=after["lexical_watermark"]
         )

@@ -81,6 +81,8 @@ class WorkloadMonitor(unittest.IsolatedAsyncioTestCase):
             if command["op"] == "status":
                 if request_id == f"test/metrics/{tick}":
                     self.events.write_text(f"oom_kill {oom}\nhigh 7\n")
+                    if isinstance(code, runner.TransportError):
+                        raise code
                     raise OperationError(code)
                 return {
                     "pid": self.pid,
@@ -200,6 +202,56 @@ class WorkloadMonitor(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(assessment["resource_samples"], 1)
         self.assertEqual(assessment["backlog_samples"], 2)
         self.assertEqual(assessment["queue_high_water"]["queued"], 2)
+
+    async def test_status_timeout_during_drain_keeps_outstanding_outcomes(self):
+        async def finish_after_interval(*args):
+            await asyncio.sleep(2.5)
+            return {"status": "success"}
+
+        self.execute.side_effect = finish_after_interval
+        result = await self.run_fixture(runner.TransportError("greeting", TimeoutError()), tick=2)
+        rows = list(records(self.output / "requests.jsonl"))
+        self.assertEqual(rows[-1]["event"], "drained")
+        admitted = [r["identity"] for r in rows if r["event"] == "admitted"]
+        outcomes = [r for r in rows if r["event"] == "outcome"]
+        completed = [r["identity"] for r in outcomes]
+        expired = [
+            r["identity"] for r in rows
+            if r["event"] == "not_dispatched" and r["reason"] == "admission_expired"
+        ]
+        self.assertCountEqual(admitted, completed + expired)
+        self.assertCountEqual(completed, [c.args[2] for c in self.execute.await_args_list])
+        self.assertTrue(any(not r["within_interval"] for r in outcomes))
+        self.assertNotIn("resource sample coverage", result["assessment"]["gaps"])
+        self.assertNotIn("queue and index sample coverage", result["assessment"]["gaps"])
+        sample = next(r for r in records(self.output / "metrics.jsonl") if r["number"] == 2)
+        self.assertEqual(sample["status_error"]["code"], "TimeoutError")
+        self.assertEqual(sample["status_error"]["phase"], "greeting")
+        self.assertIsNone(sample["resources"])
+        self.assertIn("oom_kill", sample["events"])
+
+    async def test_timeout_before_admission_still_refuses_the_interval(self):
+        with self.assertRaises(runner.TransportError):
+            await self.run_fixture(runner.TransportError("greeting", TimeoutError()), tick=-1)
+        self.execute.assert_not_awaited()
+
+    async def test_status_timeout_inside_interval_remains_a_coverage_gap(self):
+        result = await self.run_fixture(runner.TransportError("response", TimeoutError()))
+        assessment = result["assessment"]
+        self.assertFalse(assessment["interval_thresholds_pass"])
+        self.assertIn("resource sample coverage", assessment["gaps"])
+        self.assertIn("queue and index sample coverage", assessment["gaps"])
+
+    async def test_status_timeout_still_checks_kernel_oom(self):
+        with self.assertRaises(ExceptionGroup) as raised:
+            await self.run_fixture(runner.TransportError("response", TimeoutError()), oom=1)
+        self.assertEqual([str(e) for e in raised.exception.exceptions], ["native peak or OOM"])
+
+    async def test_status_disconnect_after_preflight_still_fails(self):
+        error = runner.TransportError("response", EOFError())
+        with self.assertRaises(ExceptionGroup) as raised:
+            await self.run_fixture(error)
+        self.assertIn(error, raised.exception.exceptions)
 
     async def test_opt_in_sync_failure_is_recorded_without_losing_offers(self):
         plan = json.loads(self.plan.read_text())

@@ -417,6 +417,15 @@ async def run(plan_path, config_path, root):
                 raise
             status = None
             status_error = {"code": error.code, "observed_monotonic_s": time.monotonic()}
+        except TransportError as error:
+            if group_path is None or error.cause != "TimeoutError":
+                raise
+            status = None
+            status_error = {
+                "code": error.cause,
+                "phase": error.phase,
+                "observed_monotonic_s": time.monotonic(),
+            }
         else:
             if status["pid"] != plan["daemon"]["pid"]:
                 raise RuntimeError("status daemon identity changed")
