@@ -489,8 +489,89 @@ impl Service {
 
 #[cfg(test)]
 mod tests {
-    use super::super::tests::fixture;
+    use super::super::tests::{fixture, service_at};
     use super::*;
+
+    #[tokio::test]
+    async fn idle_daemon_retires_an_activated_generation_after_reopen() {
+        let (fixture, service, _) = fixture("resume-retirement", "").await;
+        let config = service.config.pin();
+        let owner = service
+            .search_index
+            .lock()
+            .await
+            .owner(config.resolved())
+            .await
+            .unwrap();
+        let old = crate::retrieval::status(&service.storage).unwrap();
+        drop(
+            Index::open_generation(owner.clone(), old, false)
+                .await
+                .unwrap(),
+        );
+        let pending =
+            Index::start_rebuild(&service.storage, "new", config.generation(), &|| Ok(()))
+                .await
+                .unwrap();
+        drop(
+            Index::open_generation(owner, pending.clone(), true)
+                .await
+                .unwrap(),
+        );
+        let tables = || {
+            std::fs::read_dir(fixture.0.join("data/search"))
+                .unwrap()
+                .flatten()
+                .filter(|e| e.path().extension().is_some_and(|v| v == "lance"))
+                .count()
+        };
+        assert_eq!(tables(), 2);
+        Index::publish_rebuild(&service.storage, &pending, config.generation(), 0, &|| {
+            Ok(())
+        })
+        .await
+        .unwrap();
+        service.close(Ok(())).await.unwrap();
+        drop(service);
+
+        let (reopened, _) = service_at(&fixture.0, "").await;
+        assert_eq!(
+            crate::retrieval::status(&reopened.storage)
+                .unwrap()
+                .generation,
+            pending.generation
+        );
+        assert!(
+            crate::retrieval::pending_rebuild(&reopened.storage)
+                .unwrap()
+                .is_some()
+        );
+        let scheduler = tokio::spawn(reopened.clone().jobs());
+        let retired = tokio::time::timeout(Duration::from_secs(10), async {
+            while crate::retrieval::pending_rebuild(&reopened.storage)
+                .unwrap()
+                .is_some()
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+        reopened.stopping.store(true, Ordering::Release);
+        reopened.wake_jobs();
+        scheduler.await.unwrap().unwrap();
+        assert!(
+            retired.is_ok(),
+            "published generation was not retired after restart"
+        );
+        assert_eq!(tables(), 1);
+        assert_eq!(
+            crate::retrieval::status(&reopened.storage)
+                .unwrap()
+                .generation,
+            pending.generation
+        );
+        reopened.close(Ok(())).await.unwrap();
+    }
 
     async fn versions(table: &lancedb::Table) -> Vec<u64> {
         let mut versions = table
