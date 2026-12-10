@@ -21,9 +21,11 @@ async def observe(ops, run_id, root, start, seconds, check_daemon):
         async with asyncio.timeout_at(deadline):
             while True:
                 try:
-                    return await ops.request(
+                    sent = time.monotonic() - start
+                    reply = await ops.request(
                         command, f"{request_id}/retry/{retry}" if retry else request_id
                     )
+                    return sent, reply
                 except TransportError as error:
                     if error.cause != "TimeoutError":
                         raise
@@ -75,7 +77,7 @@ async def observe(ops, run_id, root, start, seconds, check_daemon):
             if not error.effect_may_have_started:
                 raise
             result["submit_transport_error"] = str(error)
-            job = await poll(show, job_id + "/recover")
+            _, job = await poll(show, job_id + "/recover")
         target = job["retrieval_target_seq"]
         if type(target) is not int or target < before["queue"]["storage_seq"]:
             raise ValueError("index target does not cover the observed authority head")
@@ -110,8 +112,7 @@ async def observe(ops, run_id, root, start, seconds, check_daemon):
                 if state == "succeeded":
                     break
                 if state == "running" and time.monotonic() < start + seconds:
-                    sent = time.monotonic() - start
-                    progress = await poll(status, f"{job_id}/build/{polls}")
+                    sent, progress = await poll(status, f"{job_id}/build/{polls}")
                     sample = {
                         "sent_s": sent,
                         "received_s": time.monotonic() - start,
@@ -124,9 +125,9 @@ async def observe(ops, run_id, root, start, seconds, check_daemon):
                             result["last_build_sample"] = sample
                 await asyncio.sleep(0.25)
                 polls += 1
-                job = await poll(show, f"{job_id}/observe/{polls}")
+                _, job = await poll(show, f"{job_id}/observe/{polls}")
         check_daemon()
-        after = await poll(status, job_id + "/after")
+        _, after = await poll(status, job_id + "/after")
         result.update(
             final_epoch=after["build_epoch"], final_watermark=after["lexical_watermark"]
         )

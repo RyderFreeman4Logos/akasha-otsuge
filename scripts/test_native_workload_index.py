@@ -50,10 +50,23 @@ class ConcurrentIndex(unittest.IsolatedAsyncioTestCase):
                 },
             ]
         )
+        start = time.monotonic() - 2.01
+        failed_last_probe = None
+        if missed_reads:
+            reply = ops.request
+
+            async def miss_last_probe(command, request_id):
+                nonlocal failed_last_probe
+                if request_id == key + "/build/2":
+                    failed_last_probe = time.monotonic() - start
+                    raise TransportError("response", TimeoutError())
+                return await reply(command, request_id)
+
+            ops.request = AsyncMock(side_effect=miss_last_probe)
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             observed = await observe(
-                ops, "mixed", root, time.monotonic() - 1.51, 3, Mock()
+                ops, "mixed", root, start, 4, Mock()
             )
             terminal = (root / "concurrent-index-terminal.json").read_bytes()
             self.assertEqual(json.loads(terminal), complete)
@@ -63,6 +76,15 @@ class ConcurrentIndex(unittest.IsolatedAsyncioTestCase):
         ids = [call.args[1] for call in ops.request.await_args_list]
         self.assertEqual(len(set(ids)), len(ids))
         self.assertEqual(ids.count(key + "/submit"), 1)
+        if missed_reads:
+            self.assertIsNotNone(failed_last_probe)
+            self.assertGreater(observed["last_build_sample"]["sent_s"], failed_last_probe)
+            writes = completed_writes(observed, [{
+                "event": "outcome", "kind": "correction", "identity": "inside",
+                "outcome": {"status": "success"}, "within_interval": True,
+                "dispatch_s": failed_last_probe, "finished_s": failed_last_probe,
+            }])
+            self.assertEqual(writes["counts"]["correction"], 1)
         return observed
 
     async def test_transient_read_failures_preserve_native_witness(self):
@@ -70,7 +92,7 @@ class ConcurrentIndex(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("error", observed)
         self.assertEqual(observed["read_misses"], {
             "job_show": {"RESOURCE_BUSY": 1},
-            "index_status": {"response: TimeoutError": 1},
+            "index_status": {"response: TimeoutError": 2},
         })
         self.assertEqual(observed["terminal_state"], "succeeded")
         self.assertEqual(observed["first_build_sample"]["epoch"], 7)
