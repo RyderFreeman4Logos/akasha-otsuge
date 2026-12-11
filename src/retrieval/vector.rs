@@ -720,7 +720,20 @@ fn active_key(generation: &str) -> RecordKey {
 pub(crate) fn active_vector(storage: &Storage) -> Result<Option<ActiveVector>> {
     active_vector_for(storage, &super::status(storage)?.generation)
 }
-fn active_vector_for(storage: &Storage, lexical: &str) -> Result<Option<ActiveVector>> {
+pub(super) fn published_rows(storage: &Storage, generation: &str) -> Result<usize> {
+    let row = storage
+        .current(&key(generation))?
+        .ok_or_else(|| error("INDEX_NOT_READY"))?;
+    let progress: VectorStatus = serde_json::from_str(&row.content)?;
+    if !storage.locally_written(row.commit_seq)?
+        || progress.generation != generation
+        || progress.watermark > storage.sequence()?
+    {
+        return Err(error("INDEX_CORRUPT"));
+    }
+    Ok(progress.indexed_rows)
+}
+pub(super) fn active_vector_for(storage: &Storage, lexical: &str) -> Result<Option<ActiveVector>> {
     let active = match storage.current(&active_key(lexical))? {
         Some(row) if storage.locally_written(row.commit_seq)? => {
             Some(serde_json::from_str::<ActiveVector>(&row.content)?)

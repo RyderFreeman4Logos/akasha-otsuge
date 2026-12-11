@@ -129,16 +129,17 @@ question. In `grill answers JOB_ID`, `correction_groups` lists the two roles'
 current claims, IDs and revisions. A group includes an active working choice
 for the same question and original inputs, including one made before
 `grill resume`. Review the listed decisions. To apply the same user correction
-to all of them, pass that complete group from the answer:
+to all of them, use `--correction-group` to output just the named group as JSON.
+Pass that group to the correction command.
 
 ```sh
-group=$(akasha-otsuge grill answers design-42 |
-  jq -ce '.data.correction_groups[] | select(.question_id == "format")')
+group=$(akasha-otsuge grill answers design-42 --correction-group format) &&
 akasha-otsuge decision correct TURN_ID --grill-group "$group" \
   --claim 'Use TSV for operations spreadsheets and JSON for application clients.' \
   --idempotency-key correct-format-group-42
 ```
 
+Keep the selected group for retries. Its target revisions record what you reviewed.
 The daemon checks the named job's immutable publications and the current
 revision of every listed decision before committing one patch and scheduling
 index sync. The receipt lists each target's authority and lifecycle. Manual

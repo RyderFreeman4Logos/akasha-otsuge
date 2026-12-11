@@ -85,7 +85,7 @@ struct Snapshot {
 }
 
 impl Group {
-    fn open(path: PathBuf) -> io::Result<Self> {
+    fn open(path: PathBuf, limit_access: OFlags) -> io::Result<Self> {
         let directory: File = open(
             &path,
             OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
@@ -105,8 +105,8 @@ impl Group {
         Ok(Self {
             current: file(&directory, "memory.current", OFlags::RDONLY)?,
             peak,
-            high: file(&directory, "memory.high", OFlags::RDWR)?,
-            maximum: file(&directory, "memory.max", OFlags::RDWR)?,
+            high: file(&directory, "memory.high", limit_access)?,
+            maximum: file(&directory, "memory.max", limit_access)?,
             events: file(&directory, "memory.events", OFlags::RDONLY)?,
             directory,
             path,
@@ -134,30 +134,89 @@ impl Group {
         })
     }
 
-    fn set(&self, high: u64, maximum: u64) -> io::Result<()> {
-        // Raise max first; lower high first. Callers already proved usage fits.
-        if ceiling(&self.maximum)?.is_some_and(|old| maximum > old) {
+    fn set(&self, high: u64, maximum: u64) -> io::Result<bool> {
+        let old_max = ceiling(&self.maximum)?;
+        let raise_max = old_max.is_some_and(|old| maximum > old);
+        if raise_max {
             self.maximum
                 .write_all_at(maximum.to_string().as_bytes(), 0)?;
         }
         if ceiling(&self.high)? != Some(high) {
+            if number(&self.current)? > high {
+                return Ok(false);
+            }
             self.high.write_all_at(high.to_string().as_bytes(), 0)?;
         }
-        if ceiling(&self.maximum)? != Some(maximum) {
+        if !raise_max && old_max != Some(maximum) {
+            if number(&self.current)? > high {
+                return Ok(false);
+            }
             self.maximum
                 .write_all_at(maximum.to_string().as_bytes(), 0)?;
         }
         if ceiling(&self.high)? != Some(high) || ceiling(&self.maximum)? != Some(maximum) {
             return Err(invalid());
         }
-        Ok(())
+        Ok(true)
     }
+}
+
+fn wait_membership(pid: u32, ready: impl Fn(&Path) -> io::Result<bool>) -> io::Result<PathBuf> {
+    let end = Instant::now() + Duration::from_secs(3);
+    loop {
+        let path = membership(pid)?;
+        if ready(&path)? {
+            return Ok(path);
+        }
+        if Instant::now() >= end {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "delegation readiness timeout",
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+async fn manager_call(args: &[&str]) -> io::Result<()> {
+    let mut command = tokio::process::Command::new("/usr/bin/busctl");
+    command
+        .args([
+            "--user",
+            "--timeout=3",
+            "call",
+            "org.freedesktop.systemd1",
+            "/org/freedesktop/systemd1",
+            "org.freedesktop.systemd1.Manager",
+        ])
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .process_group(0)
+        .kill_on_drop(true);
+    let mut child =
+        crate::adapter::native::OwnedChild::new(command.spawn()?).map_err(|_| invalid())?;
+    let finished = tokio::time::timeout(
+        Duration::from_secs(5),
+        crate::adapter::native::wait_for_exit(child.child()),
+    )
+    .await;
+    let status = child.reap().wait().await;
+    if !matches!(finished, Ok(Ok(()))) || !status.is_some_and(|s| s.success()) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "user delegation unavailable",
+        ));
+    }
+    Ok(())
 }
 
 #[derive(Debug)]
 pub(super) struct Managed {
     unit: String,
-    root: Group,
+    scope: Group,
+    total: Group,
     daemon: Group,
     runner: Group,
     effective: Option<MemoryLimits>,
@@ -165,111 +224,135 @@ pub(super) struct Managed {
 }
 
 impl Managed {
-    pub(super) async fn create() -> io::Result<Self> {
+    async fn prepare_scope() -> io::Result<(Self, tokio::process::Child)> {
         let unit = format!(
             "akasha-otsuge-{}-{}.scope",
             std::process::id(),
             crate::ipc::now_ms().map_err(|_| invalid())?
         );
-        let mut command = tokio::process::Command::new("/usr/bin/busctl");
-        command
-            .args([
-                "--user",
-                "--timeout=3",
-                "call",
-                "org.freedesktop.systemd1",
-                "/org/freedesktop/systemd1",
-                "org.freedesktop.systemd1.Manager",
-                "StartTransientUnit",
-                "ssa(sv)a(sa(sv))",
-                &unit,
-                "fail",
-                "4",
-                "PIDs",
-                "au",
-                "1",
-                &std::process::id().to_string(),
-                "Delegate",
-                "b",
-                "true",
-                "MemoryAccounting",
-                "b",
-                "true",
-                "CollectMode",
-                "s",
-                "inactive-or-failed",
-                "0",
-            ])
-            .stdin(Stdio::null())
+        // Hold the new scope open until its memory controller is ready. EOF releases the
+        // marker even if the enrolling daemon exits before moving into the budget.
+        let cat = if Path::new("/usr/bin/cat").is_file() {
+            "/usr/bin/cat"
+        } else {
+            "/bin/cat"
+        };
+        let marker = tokio::process::Command::new(cat)
+            .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .process_group(0)
-            .kill_on_drop(true);
-        let mut child =
-            crate::adapter::native::OwnedChild::new(command.spawn()?).map_err(|_| invalid())?;
-        let finished = tokio::time::timeout(
-            Duration::from_secs(5),
-            crate::adapter::native::wait_for_exit(child.child()),
-        )
-        .await;
-        let status = child.reap().wait().await;
-        if !matches!(finished, Ok(Ok(()))) || !status.is_some_and(|s| s.success()) {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "user delegation unavailable",
-            ));
-        }
-        tokio::task::spawn_blocking(move || {
-            // StartTransientUnit queues a job; its reply is not membership readiness.
-            let end = Instant::now() + Duration::from_secs(3);
-            let root = loop {
-                let path = membership(std::process::id())?;
-                if path.file_name().is_some_and(|name| name == unit.as_str())
-                    && path.metadata()?.uid() == rustix::process::geteuid().as_raw()
-                {
-                    let group = Group::open(path)?;
-                    file(&group.directory, "cgroup.kill", OFlags::WRONLY)?;
-                    break group;
-                }
-                if Instant::now() >= end {
-                    return Err(io::Error::new(
-                        io::ErrorKind::TimedOut,
-                        "delegation readiness timeout",
-                    ));
-                }
-                std::thread::sleep(Duration::from_millis(10));
-            };
+            .kill_on_drop(true)
+            .spawn()?;
+        let marker_pid = marker.id().ok_or_else(invalid)?;
+        manager_call(&[
+            "StartTransientUnit",
+            "ssa(sv)a(sa(sv))",
+            &unit,
+            "fail",
+            "4",
+            "PIDs",
+            "au",
+            "1",
+            &marker_pid.to_string(),
+            "Delegate",
+            "b",
+            "true",
+            "MemoryAccounting",
+            "b",
+            "true",
+            "CollectMode",
+            "s",
+            "inactive-or-failed",
+            "0",
+        ])
+        .await?;
+        let managed = tokio::task::spawn_blocking(move || {
+            let path = wait_membership(marker_pid, |path| {
+                Ok(path.file_name().is_some_and(|n| n == unit.as_str()))
+            })?;
+            let scope = Group::open(path, OFlags::RDONLY)?;
+            file(&scope.directory, "cgroup.kill", OFlags::WRONLY)?;
             let initial_rss_bytes = super::read("/proc/self/smaps_rollup")
                 .and_then(|s| super::kib(&s, "Rss:"))
                 .ok_or_else(invalid)?;
-            mkdirat(&root.directory, "daemon", Mode::from_raw_mode(0o700))?;
-            mkdirat(&root.directory, "runner", Mode::from_raw_mode(0o700))?;
-            let daemon_dir = file(
-                &root.directory,
-                "daemon",
+            mkdirat(&scope.directory, "budget", Mode::from_raw_mode(0o700))?;
+            let budget_dir = file(
+                &scope.directory,
+                "budget",
                 OFlags::RDONLY | OFlags::DIRECTORY,
             )?;
-            file(&daemon_dir, "cgroup.procs", OFlags::WRONLY)?.write_all_at(b"0", 0)?;
-            if !text(&file(&root.directory, "cgroup.procs", OFlags::RDONLY)?)?
-                .trim()
-                .is_empty()
-            {
-                return Err(invalid());
+            mkdirat(&budget_dir, "daemon", Mode::from_raw_mode(0o700))?;
+            mkdirat(&budget_dir, "runner", Mode::from_raw_mode(0o700))?;
+            let daemon_dir = file(&budget_dir, "daemon", OFlags::RDONLY | OFlags::DIRECTORY)?;
+            file(&daemon_dir, "cgroup.procs", OFlags::WRONLY)?
+                .write_all_at(marker_pid.to_string().as_bytes(), 0)?;
+            for directory in [&scope.directory, &budget_dir] {
+                file(directory, "cgroup.subtree_control", OFlags::WRONLY)?
+                    .write_all_at(b"+memory", 0)?;
             }
-            file(&root.directory, "cgroup.subtree_control", OFlags::WRONLY)?
-                .write_all_at(b"+memory", 0)?;
-            let daemon = Group::open(root.path.join("daemon"))?;
-            let runner = Group::open(root.path.join("runner"))?;
+            let total = Group::open(scope.path.join("budget"), OFlags::RDWR)?;
+            let daemon = Group::open(total.path.join("daemon"), OFlags::RDWR)?;
+            let runner = Group::open(total.path.join("runner"), OFlags::RDWR)?;
             file(&runner.directory, "cgroup.subtree_control", OFlags::WRONLY)?
                 .write_all_at(b"+memory", 0)?;
-            Ok(Self {
+            Ok::<_, io::Error>(Self {
                 unit,
-                root,
+                scope,
+                total,
                 daemon,
                 runner,
                 effective: None,
                 initial_rss_bytes,
             })
+        })
+        .await
+        .map_err(|_| invalid())??;
+        Ok((managed, marker))
+    }
+
+    pub(super) async fn create() -> io::Result<Option<Self>> {
+        let Ok((managed, mut marker)) = Self::prepare_scope().await else {
+            return Ok(None);
+        };
+        let pid = std::process::id();
+        // The manager can migrate a daemon started outside its delegated slice. Its reply
+        // can be lost after migration, so only observed membership decides ownership.
+        let _ = manager_call(&[
+            "AttachProcessesToUnit",
+            "ssau",
+            &managed.unit,
+            "/budget/daemon",
+            "1",
+            &pid.to_string(),
+        ])
+        .await;
+        let target = managed.daemon.path.clone();
+        let attached = tokio::task::spawn_blocking(move || {
+            wait_membership(pid, |actual| Ok(actual == target))
+        })
+        .await
+        .map_err(|_| invalid())?
+        .is_ok();
+        drop(marker.stdin.take());
+        if tokio::time::timeout(Duration::from_secs(1), marker.wait())
+            .await
+            .is_err()
+        {
+            let _ = marker.start_kill();
+        }
+        drop(marker);
+        if attached {
+            return Ok(Some(managed));
+        }
+        // With the marker gone, collection proves a delayed request can no longer
+        // migrate the process. An unresolved move must not start an unmanaged daemon.
+        tokio::task::spawn_blocking(move || {
+            let observed = wait_membership(pid, |actual| {
+                Ok(actual == managed.daemon.path
+                    || (!actual.starts_with(&managed.scope.path)
+                        && !managed.scope.path.try_exists()?))
+            })?;
+            Ok((observed == managed.daemon.path).then_some(managed))
         })
         .await
         .map_err(|_| invalid())?
@@ -282,7 +365,7 @@ impl Managed {
         [
             (&self.daemon, target, peak),
             (&self.runner, total - peak, total - peak),
-            (&self.root, total, total),
+            (&self.total, total, total),
         ]
     }
 
@@ -310,11 +393,15 @@ impl Managed {
         }
         // Root capacity rises before children; decreases follow their readbacks.
         let total = u64::from(limits.service_total_budget_mib) * 1024 * 1024;
-        if ceiling(&self.root.maximum)?.is_some_and(|old| total > old) {
-            self.root.set(total, total)?;
+        if ceiling(&self.total.maximum)?.is_some_and(|old| total > old)
+            && !self.total.set(total, total)?
+        {
+            return Ok(());
         }
         for (group, high, maximum) in values {
-            group.set(high, maximum)?;
+            if !group.set(high, maximum)? {
+                return Ok(());
+            }
         }
         self.effective = Some(limits);
         Ok(())
@@ -326,7 +413,7 @@ impl Managed {
         mkdirat(&parent, name.as_str(), Mode::from_raw_mode(0o700))?;
         let path = self.runner.path.join(&name);
         let result = (|| {
-            let group = Group::open(path)?;
+            let group = Group::open(path, OFlags::RDONLY)?;
             let events = file(&group.directory, "cgroup.events", OFlags::RDONLY)?;
             let kill = file(&group.directory, "cgroup.kill", OFlags::WRONLY)?;
             Ok(Run {
@@ -346,10 +433,11 @@ impl Managed {
     pub(super) fn status(&self, requested: MemoryLimits) -> io::Result<Value> {
         let daemon = self.daemon.snapshot()?;
         let runner = self.runner.snapshot()?;
-        let total = self.root.snapshot()?;
+        let total = self.total.snapshot()?;
+        let scope = self.scope.snapshot()?;
         let enforced = self.effective.is_some_and(|limits| self.matches(limits));
         Ok(
-            json!({"available":true,"complete":true,"unit":self.unit,"path":self.root.path,
+            json!({"available":true,"complete":true,"unit":self.unit,"path":self.scope.path,"systemd_scope":scope,
             "daemon_group":daemon,"runner_group":runner,"service_total":total,
             "initial_rss_bytes":self.initial_rss_bytes,"preexisting_charges_migrated":false,
             "effective":self.effective.filter(|_|enforced),"pending":self.effective!=Some(requested)||!enforced,
@@ -468,7 +556,7 @@ pub(super) fn exec(args: &[OsString]) -> io::Result<u8> {
     {
         return Err(invalid());
     }
-    let group = Group::open(path.to_owned())?;
+    let group = Group::open(path.to_owned(), OFlags::RDONLY)?;
     file(&group.directory, "cgroup.procs", OFlags::WRONLY)?.write_all_at(b"0", 0)?;
     if membership(std::process::id())? != path {
         return Err(invalid());
@@ -504,5 +592,39 @@ impl Kernel {
                 json!({"available":false,"complete":false,"enforced":false,"error":self.error.unwrap_or("CGROUP_UNAVAILABLE")})
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn counter(n: u64) -> File {
+        let field: File =
+            rustix::fs::memfd_create(c"scope-limit-test", rustix::fs::MemfdFlags::CLOEXEC)
+                .unwrap()
+                .into();
+        field.write_all_at(n.to_string().as_bytes(), 0).unwrap();
+        field
+    }
+
+    #[test]
+    fn child_with_new_charges_defers_lower_limits() {
+        let group = Group {
+            path: PathBuf::new(),
+            directory: counter(0),
+            current: counter(8500),
+            peak: None,
+            high: counter(9000),
+            maximum: counter(9900),
+            events: counter(0),
+        };
+        assert!(!group.set(8000, 9000).unwrap());
+        assert_eq!(ceiling(&group.high).unwrap(), Some(9000));
+        assert_eq!(ceiling(&group.maximum).unwrap(), Some(9900));
+        group.current.write_all_at(b"7000", 0).unwrap();
+        assert!(group.set(8000, 9000).unwrap());
+        assert_eq!(ceiling(&group.high).unwrap(), Some(8000));
+        assert_eq!(ceiling(&group.maximum).unwrap(), Some(9000));
     }
 }

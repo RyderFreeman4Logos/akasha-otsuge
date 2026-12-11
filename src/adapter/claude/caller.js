@@ -53,7 +53,7 @@ async function ensureRegistration($, state, seen = new Set()) {
 
 export function register(on) {
   on('session.start', async ($, e, next) => {
-    await $.tool.register({name:'decision', description:'Recall an existing project decision using action recall with project and query. Use grillme for a new unattended decision, with optional project and query (the design question). Apply a user correction with correct, memory_id, revision and claim. In qualifiers, supply only the conditions or assumptions lists to replace. Pass a complete grill_group from grill answers to correct its listed decisions together.',
+    await $.tool.register({name:'decision', description:'Recall an existing project decision using action recall with project and query. Use grillme for a new unattended decision, with optional project and query (the design question). To correct a decision, pass correct, claim, and either memory_id with revision or the complete grill_group from grill answers. In qualifiers, supply only the conditions or assumptions lists to replace.',
       inputSchema:{type:'object',required:['action'],properties:{action:{enum:['recall','grillme','correct']},project:{type:'string'},query:{type:'string'},memory_id:{type:'string'},revision:{type:'integer',minimum:1},claim:{type:'string'},
         grill_group:{type:'object',required:['job_id','question_id','targets'],properties:{job_id:{type:'string'},question_id:{type:'string'},
           targets:{type:'array',minItems:2,maxItems:3,items:{type:'object',required:['role','memory_id','revision','claim'],

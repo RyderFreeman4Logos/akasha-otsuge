@@ -1020,6 +1020,21 @@ fn resolved_grill_question_correction_keeps_sibling_roles_in_scope() {
 
     let current = daemon.cli(&["grill", "answers", "discussion"]);
     let group = &current["data"]["correction_groups"][0];
+    let projected = daemon.cli(&["grill", "answers", "discussion", "--correction-group", "q1"]);
+    assert_eq!(&projected, group);
+    assert_eq!(
+        command_error(
+            &daemon,
+            &[
+                "grill",
+                "answers",
+                "discussion",
+                "--correction-group",
+                "missing"
+            ]
+        ),
+        "GRILL_ANSWER_NOT_FOUND"
+    );
     assert_eq!(group["question_id"], "q1");
     assert_eq!(group["targets"][0]["revision"], receipt["revision"]);
     assert_eq!(group["targets"][1]["revision"], rev(2));
@@ -1059,7 +1074,17 @@ fn resolved_grill_question_correction_keeps_sibling_roles_in_scope() {
         correct_group(&other, "other-question")["error"]["code"],
         "REVISION_CONFLICT"
     );
-    let applied = correct_group(group, "group-q1");
+    let applied = daemon.cli(&[
+        "decision",
+        "correct",
+        turn,
+        "--grill-group",
+        &projected.to_string(),
+        "--claim",
+        group_claim,
+        "--idempotency-key",
+        "group-q1",
+    ]);
     let saved = &applied["data"];
     assert_eq!(saved["sync_state"], "succeeded", "{applied}");
     assert_eq!(saved["targets"].as_array().unwrap().len(), 2);
@@ -1149,6 +1174,13 @@ fn resolved_grill_question_correction_keeps_sibling_roles_in_scope() {
 
     daemon.cli(&["access", "revoke"]);
     assert_eq!(
+        command_error(
+            &daemon,
+            &["grill", "answers", "discussion", "--correction-group", "q1"]
+        ),
+        "READ_DENIED"
+    );
+    assert_eq!(
         correct_group(group, "group-q1")["error"]["code"],
         "READ_DENIED"
     );
@@ -1218,7 +1250,7 @@ fn resolved_resume_includes_its_existing_working_choice_in_the_bound_correction(
     );
     allow_grill_correction_turn(&daemon);
     let claim = "Use hybrid search for offline reports.";
-    let action = json!({"action":"correct","memory_id":targets[0]["memory_id"],"revision":targets[0]["revision"],"claim":claim,"grill_group":group});
+    let action = json!({"action":"correct","claim":claim,"grill_group":group});
     let event = native_decision_with_text(
         &daemon,
         "pi",
@@ -1256,6 +1288,8 @@ fn resolved_resume_includes_its_existing_working_choice_in_the_bound_correction(
         key,
     ];
     let final_receipt = daemon.cli(&args);
+    assert_eq!(final_receipt["data"]["patch_id"], receipt["patch_id"]);
+    assert_eq!(final_receipt["data"]["revision"], receipt["revision"]);
     assert_eq!(final_receipt["data"]["sync_state"], "succeeded");
     assert_eq!(
         final_receipt["data"]["targets"].as_array().unwrap().len(),
