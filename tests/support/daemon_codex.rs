@@ -228,11 +228,11 @@ fn lowering_keeps_worker(delegated: bool) {
             true
         );
         let cgroup = &status["resources"]["cgroup"];
-        let root = PathBuf::from(cgroup["path"].as_str().unwrap());
+        let runner_root = PathBuf::from(cgroup["runner_group"]["path"].as_str().unwrap());
         let membership = std::fs::read_to_string(format!("/proc/{runner}/cgroup")).unwrap();
         let path =
             PathBuf::from("/sys/fs/cgroup").join(membership.trim().strip_prefix("0::/").unwrap());
-        assert_eq!(path.parent().unwrap(), root.join("runner"));
+        assert_eq!(path.parent().unwrap(), runner_root);
         assert!(
             path.file_name()
                 .unwrap()

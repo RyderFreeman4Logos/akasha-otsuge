@@ -130,7 +130,9 @@ Do not treat a successful read as an exact instantaneous census or OOM protectio
 On Linux with an available systemd user manager, `/usr/bin/busctl`, delegated
 cgroup v2 memory control and `cgroup.kill`, the daemon creates its own transient
 scope after acquiring its socket and before opening storage. It confirms actual
-scope membership and ownership before creating `daemon` and `runner` groups.
+scope ownership before creating a delegated budget group with `daemon` and
+`runner` children. A temporary process holds the scope open while the daemon
+prepares the controllers. The daemon enters its child group before opening storage.
 The daemon and core helpers use the daemon group. A native worker and its
 preparation probes enter one reservation-owned runner leaf before executing the
 external CLI; guardians and descendants inherit that leaf. Each reservation
@@ -140,8 +142,11 @@ Only that owned leaf can be killed or removed by this cleanup.
 `resources.cgroup` reports the scope path, group paths, current charged bytes,
 kernel peaks (null when the kernel lacks the counter), `memory.high` and
 `memory.max` readbacks, and OOM-kill counters. The daemon uses target/peak as
-high/max; the runner group uses total minus daemon peak for both; the scope uses
-the total budget for both. The requested budget is separate from the read-back
+high/max. The runner group uses total minus daemon peak for both.
+`service_total.path` identifies the common budget group. Its two limits are
+the total budget and survive user-manager reloads. `cgroup.path` identifies
+the outer systemd scope. `systemd_scope` reports its separate kernel counters,
+including any setup charges. The requested budget is separate from the read-back
 `effective` budget. `pending` and top-level `draining` remain true while a new
 limit has not become effective. An incomplete read never means zero memory or
 confirmed enforcement.
