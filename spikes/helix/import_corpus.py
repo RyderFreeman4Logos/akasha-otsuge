@@ -29,22 +29,29 @@ def require_stopped(state):
                 raise ValueError("previous import unit is still live")
 
 
-def check_resume_space(database, identity, corpus):
-    # Keep the full index, scratch and overhead budgets. Credit only native
-    # content bytes already checkpointed against the same immutable manifest.
-    credit = 0
+def check_resume_space(database, identity, corpus, prior=None):
+    # Keep the full index, scratch and overhead budgets. Replay can rewrite
+    # content_bytes to zero while the already committed prefix stays in place.
+    prefix = {"documents": 0, "content_bytes": 0}
     checkpoint = database / "import-progress.json"
     if checkpoint.exists():
         progress = json.loads(checkpoint.read_bytes())
         content = progress.get("content_bytes")
+        durable = progress.get("durable_documents")
+        completed = progress.get("completed")
         if (progress.get("manifest_sha256") == identity["manifest_sha256"]
-                and type(content) is int and 0 <= content <= corpus["indexed_body_utf8_bytes"]
                 and progress.get("phase") in {"verify_prefix", "import", "import_complete"}
-                and type(progress.get("completed")) is int and type(progress.get("durable_documents")) is int
-                and 0 <= progress["completed"] <= progress["durable_documents"] <= corpus["documents"]):
-            credit = min(content, identity["disk_plan"]["authority_bytes"])
+                and type(durable) is int and type(completed) is int and 0 <= completed <= durable <= corpus["documents"]
+                and type(content) is int and 0 <= content <= corpus["indexed_body_utf8_bytes"]):
+            prefix = {"documents": completed, "content_bytes": content}
+            if (isinstance(prior, dict) and type(prior.get("documents")) is int
+                    and 0 <= prior["documents"] <= durable and type(prior.get("content_bytes")) is int
+                    and content < prior["content_bytes"] <= corpus["indexed_body_utf8_bytes"]):
+                prefix = prior
+    credit = min(prefix["content_bytes"], identity["disk_plan"]["authority_bytes"])
     if available_bytes(database) < sum(identity["disk_plan"].values()) - credit:
         raise ValueError("insufficient database headroom to resume the import")
+    return prefix
 
 
 def adopt_database(run, state, corpus, source=None):
@@ -70,7 +77,7 @@ def adopt_database(run, state, corpus, source=None):
         if old.is_symlink() or new.is_symlink():
             raise ValueError("adoption database must not be a symlink")
         if old.is_dir() and not new.exists():
-            check_resume_space(old, state["identity"], corpus)
+            state["resume_prefix"] = check_resume_space(old, state["identity"], corpus, previous.get("resume_prefix"))
         if not record:
             if not old.is_dir() or new.exists():
                 raise ValueError("adoption requires exactly one original database")
@@ -187,7 +194,8 @@ def main():
         if args.adopt_run:
             adopt_database(run, state, manifest["corpus"], args.adopt_run)
     if args.resume or args.adopt_run:
-        check_resume_space(run / "database", identity, manifest["corpus"])
+        state["resume_prefix"] = check_resume_space(run / "database", identity, manifest["corpus"],
+                                                   state.get("resume_prefix"))
     attempt_id = uuid.uuid4().hex
     attempt_dir = run / attempt_id
     attempt_dir.mkdir()

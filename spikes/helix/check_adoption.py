@@ -46,6 +46,25 @@ class Adoption(unittest.TestCase):
         with patch("import_corpus.available_bytes", return_value=129), self.assertRaisesRegex(ValueError, "headroom"):
             check_resume_space(self.source / "database", self.state["identity"], self.corpus)
 
+    def test_interrupted_verify_prefix_retains_proven_resume_credit(self):
+        db = self.source / "database"
+        with patch("import_corpus.available_bytes", return_value=98):
+            previous = check_resume_space(db, self.state["identity"], self.corpus)
+            self.assertEqual(previous, {"documents": 32, "content_bytes": 32})
+            publish(db / "import-progress.json", {"phase": "verify_prefix", "manifest_sha256": "manifest",
+                    "completed": 0, "durable_documents": 32, "content_bytes": 0})
+            self.old["resume_prefix"] = previous
+            publish(self.source / "state.json", self.old)
+            adopt_database(self.run, self.state, self.corpus, self.source)
+            saved = json.loads((self.run / "state.json").read_text())
+            self.assertEqual(check_resume_space(self.run / "database", saved["identity"],
+                             self.corpus, saved["resume_prefix"]), previous)
+            rollback = self.run / "database/import-progress.json"
+            prefix = json.loads(rollback.read_text())
+            publish(rollback, {**prefix, "durable_documents": 16})
+            with self.assertRaisesRegex(ValueError, "headroom"):
+                check_resume_space(rollback.parent, saved["identity"], self.corpus, previous)
+
     def verify_transfer(self):
         self.assertFalse((self.source / "database").exists())
         self.assertTrue((self.run / "database/import-progress.json").is_file())
