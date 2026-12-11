@@ -2,6 +2,25 @@ use super::*;
 use serde_json::{Value, json};
 use std::time::Duration;
 
+pub(super) fn parse_correction_group(input: &str) -> Result<akasha_otsuge::grill::CorrectionGroup> {
+    if let Ok(group) = serde_json::from_str(input) {
+        return Ok(group);
+    }
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Reply {
+        schema_version: u32,
+        request_id: String,
+        sequence: u64,
+        data: akasha_otsuge::grill::CorrectionGroup,
+    }
+    let reply: Reply = serde_json::from_str(input).map_err(|_| Error("INVALID_ARGUMENT"))?;
+    if reply.schema_version != ipc::VERSION || reply.sequence != 1 || reply.request_id.is_empty() {
+        return Err(Error("INVALID_ARGUMENT"));
+    }
+    Ok(reply.data)
+}
+
 pub(super) async fn finish(
     socket: &std::path::Path,
     command: &[&str],
@@ -102,12 +121,39 @@ pub(super) async fn finish(
             response["error"]["message"] = json!(ipc::INDEX_NOT_READY_HELP);
         }
     }
+    if let ["grill", "answers", job, "--correction-group", question] = command
+        && response.get("error").is_none()
+    {
+        let groups = response["data"]["correction_groups"]
+            .as_array()
+            .ok_or(Error("PROTOCOL_INVALID"))?;
+        let mut matches = groups.iter().filter(|g| g["question_id"] == *question);
+        let group = matches.next().ok_or(Error("GRILL_ANSWER_NOT_FOUND"))?;
+        if matches.next().is_some() || group["job_id"] != *job {
+            return Err(Error("PROTOCOL_INVALID"));
+        }
+        response["data"] = group.clone();
+    }
     outcome(response)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn malformed_reply_cannot_be_used_as_a_correction_group() {
+        let group = json!({"job_id":"job","question_id":"q","targets":[]});
+        let mut reply =
+            json!({"schema_version":ipc::VERSION,"request_id":"read","sequence":1,"data":group});
+        assert!(parse_correction_group(&reply.to_string()).is_ok());
+        reply["error"] = json!({"code":"READ_DENIED"});
+        assert!(parse_correction_group(&reply.to_string()).is_err());
+        assert!(
+            parse_correction_group(r#"{"job_id":"a","job_id":"b","question_id":"q","targets":[]}"#)
+                .is_err()
+        );
+    }
 
     #[test]
     fn busy_exit_distinguishes_admission_from_a_terminal_job() {
