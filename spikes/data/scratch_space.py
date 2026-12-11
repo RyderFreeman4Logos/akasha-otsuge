@@ -152,7 +152,9 @@ def fd_available(fd, proc, visible, seen):
         struct.pack_into("=Q", args, 0, int(device.name))
         fcntl.ioctl(fd, 0xD000941E, args)
         used, total = struct.unpack_from("=QQ", args, 24)
-        unallocated += total - used
+        # A single-data chunk needs space on one writable device; summing
+        # fragments across devices cannot establish that placement.
+        unallocated = max(unallocated, total - used)
 
     allocation = fs / "allocation"
     data = allocation / "data"
@@ -173,7 +175,7 @@ def fd_available(fd, proc, visible, seen):
     profiles = {entry.name for entry in data.iterdir() if entry.is_dir()}
     if len(devices) == 1 and profiles == {"dup"}:
         unallocated //= 2
-    elif len(devices) != 1 or profiles != {"single"}:
+    elif profiles != {"single"}:
         # Physical bytes across devices do not prove a writable RAID stripe.
         unallocated = 0
     free = min(free, group_free(data) + unallocated)
@@ -187,11 +189,20 @@ def fd_available(fd, proc, visible, seen):
         limits = quota_free(leaf) if leaf.is_dir() else []
         # The kernel exposes counters in sysfs but not ancestry. Ask for
         # the applicable ancestors only when a higher-level group is limited.
-        if any(read_int(q, "limit_flags") & 3 for q in groups.glob("[1-9]*_*")):
-            output = subprocess.check_output(
-                ["btrfs", "qgroup", "show", "-F", "--raw", f"/proc/self/fd/{fd}"],
-                pass_fds=(fd,), text=True, timeout=15, env={**os.environ, "LC_ALL": "C"},
-            )
+        higher = [q for q in groups.glob("[1-9]*_*") if read_int(q, "limit_flags") & 3]
+        if higher:
+            try:
+                output = subprocess.check_output(
+                    ["btrfs", "qgroup", "show", "-F", "--raw", f"/proc/self/fd/{fd}"],
+                    pass_fds=(fd,), text=True, timeout=15, env={**os.environ, "LC_ALL": "C"},
+                    stderr=subprocess.PIPE,
+                )
+            except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired):
+                # Without privileged ancestry lookup, every possible parent's
+                # headroom is a safe lower bound for this subvolume.
+                for parent in higher:
+                    limits.extend(quota_free(parent))
+                return min([free, *limits])
             ids = [line.split()[0] for line in output.splitlines()
                    if line.lstrip()[:1].isdigit()]
             if f"0/{subvolume}" not in ids:

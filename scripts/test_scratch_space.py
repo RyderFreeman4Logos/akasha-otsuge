@@ -35,10 +35,11 @@ class ScratchSpace(unittest.TestCase):
 
     def kernel(self, fd, op, arg):
         if op == 0x8400941F:
-            return struct.pack("=QQ16sI", 1, 1, self.fsid.bytes, 4) + bytes(988)
+            return struct.pack("=QQ16sI", 1, len(list((self.fs / "devinfo").iterdir())), self.fsid.bytes, 4) + bytes(988)
         if op == 0xD000941E:
-            self.assertEqual(struct.unpack_from("=Q", arg)[0], 1)
-            struct.pack_into("=QQ", arg, 24, 100 - self.raw_free, 100)
+            device = struct.unpack_from("=Q", arg)[0]
+            free = self.raw_free if device == 1 else 50
+            struct.pack_into("=QQ", arg, 24, 100 - free, 100)
             return 0
         self.assertEqual(op, 0x81F8943C)
         return struct.pack("=Q", 256) + bytes(496)
@@ -58,6 +59,13 @@ class ScratchSpace(unittest.TestCase):
         (self.fs / "allocation/data/dup").rename(self.fs / "allocation/data/raid1")
         self.assertEqual(space.available_bytes(self.root), 0)
 
+    def test_multi_device_single_uses_room_on_one_writable_device(self):
+        self.files("devinfo/2", missing=0, writeable=1)
+        self.files("allocation/data", total_bytes=200)
+        self.assertEqual(space.available_bytes(self.root), 50)
+        self.files("devinfo/2", writeable=0)
+        self.assertEqual(space.available_bytes(self.root), self.raw_free)
+
     def test_quota_uses_outstanding_reservations_and_applicable_ancestors(self):
         self.files("qgroups", inconsistent=0)
         self.files("qgroups/0_256", limit_flags=1, referenced=80, max_referenced=100,
@@ -71,6 +79,15 @@ class ScratchSpace(unittest.TestCase):
         self.files("qgroups", inconsistent=1)
         with self.assertRaisesRegex(ValueError, "inconsistent"):
             space.available_bytes(self.root)
+
+    def test_unprivileged_quota_probe_honors_every_possible_parent(self):
+        self.files("qgroups", inconsistent=0)
+        self.files("qgroups/0_256", limit_flags=0)
+        for group, limit in [("1_2", 40), ("1_3", 80)]:
+            self.files(f"qgroups/{group}", limit_flags=1, max_referenced=limit, referenced=5,
+                       rsv_data=1, rsv_meta_pertrans=1, rsv_meta_prealloc=1)
+        with patch.object(space.subprocess, "check_output", side_effect=PermissionError()):
+            self.assertEqual(space.available_bytes(self.root), 32)
 
     def test_writable_overlay_follows_the_existing_upper_ancestor_in_its_namespace(self):
         proc = self.root / "proc"

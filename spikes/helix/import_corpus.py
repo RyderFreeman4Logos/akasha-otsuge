@@ -12,7 +12,7 @@ import sys
 import time
 import uuid
 
-from run_case import digest, observer_identity, scratch_environment, process_identity, publish
+from run_case import available_bytes, digest, observer_identity, scratch_environment, process_identity, publish
 
 OWNER = "akasha-otsuge MVP-003 owned corpus import and database\n"
 
@@ -152,7 +152,7 @@ def main():
             raise ValueError("no import database to resume; inspect the failed admission")
     else:
         required = reserved_during_import + 1024**3 if args.adopt_run else sum(plan.values())
-        if shutil.disk_usage(run.parent).free < required:
+        if available_bytes(run.parent) < required:
             raise ValueError("insufficient disk for authority, two index generations, scratch and reserve")
         run.mkdir(mode=0o700)
         owner_lock = (run / "controller.lock").open("a")
@@ -177,6 +177,7 @@ def main():
     common = ["systemd-run", "--user", "--quiet", "--wait", "--pipe", "--collect", "-p", "MemorySwapMax=0", "-p", "RuntimeMaxSec=43200"]
     producer_command = common + ["--unit=" + units[0], "-p", "MemoryMax=8589934592", str(data_python), str(prepare), "stream", str(inputs), str(manifest_path)]
     consumer_command = common + [*scratch_environment(), "--unit=" + units[1], "-p", "MemoryMax=2147483648", "-p", "Environment=AKASHA_SPIKE_PROFILE=high",
+                                 "--setenv=AKASHA_MEASURE_SCRATCH_MIN_BYTES="+str(plan["scratch_bytes"] + plan["free_reserve_bytes"]),
                                  sys.executable, str(observer), str(attempt_dir / "memory.jsonl"), str(run / "probe"),
                                  str(run / "database"), "--resume-load" if args.resume or args.adopt_run else "--load", "/dev/stdin", str(manifest_path)]
     attempt.update(producer_command=producer_command, consumer_command=consumer_command)

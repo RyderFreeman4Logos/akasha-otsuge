@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Measure one engine command inside its dedicated cgroup; never touch other jobs."""
 
+from contextlib import ExitStack
 import hashlib
 import json
 import pathlib
@@ -9,8 +10,9 @@ import subprocess
 import sys
 import time
 
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "scripts"))
-from cleanup_scratch import allocate
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
+from scripts.cleanup_scratch import allocate
+from spikes.data.scratch_space import available_bytes
 
 
 def exited(pid):
@@ -82,7 +84,13 @@ def main():
     receipt = pathlib.Path(sys.argv[1])
     if receipt.exists():
         raise FileExistsError(receipt)
-    with allocate(receipt, cgroup) as (scratch, release), receipt.open("x", encoding="utf-8") as samples:
+    with ExitStack() as run:
+        scratch, release = run.enter_context(allocate(receipt, cgroup))
+        required = max(int(os.environ.get("AKASHA_MEASURE_SCRATCH_MIN_BYTES", 0)),
+                       int(os.environ.get("AKASHA_SPIKE_DISK_RESERVE_BYTES", 0)))
+        if required and available_bytes(scratch) < required:
+            raise ValueError("insufficient space for the planned native scratch and reserve")
+        samples = run.enter_context(receipt.open("x", encoding="utf-8"))
         child = None
         try:
             env = dict(os.environ, TMPDIR=str(scratch))

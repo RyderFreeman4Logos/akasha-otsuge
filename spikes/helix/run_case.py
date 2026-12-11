@@ -7,12 +7,14 @@ import hashlib
 import json
 import os
 import pathlib
-import shutil
 import subprocess
 import sys
 import time
 import tomllib
 import uuid
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2]))
+from spikes.data.scratch_space import available_bytes
 
 
 def digest(path):
@@ -28,6 +30,7 @@ def scratch_environment():
 def observer_identity(observer):
     return {"observer_sha256": digest(observer),
             "scratch_manager_sha256": digest(observer.parents[1] / "scripts/cleanup_scratch.py"),
+            "space_probe_sha256": digest(observer.parent / "data/scratch_space.py"),
             "scratch_environment": scratch_environment()}
 
 
@@ -415,7 +418,7 @@ def main():
     else:
         if args.resume or args.abandon:
             raise ValueError("cannot reconcile a nonexistent case")
-        if disk is not None and shutil.disk_usage(root).free < disk["start_bytes"]:
+        if disk is not None and available_bytes(root) < disk["start_bytes"]:
             raise ValueError("case disk reservation cannot be admitted")
         directory.mkdir(mode=0o700)
         case_id = uuid.uuid4().hex

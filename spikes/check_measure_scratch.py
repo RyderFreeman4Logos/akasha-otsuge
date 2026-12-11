@@ -91,6 +91,18 @@ raise SystemExit(int(sys.argv[2]))
     assert invalid.returncode != 0 and b'TTL must be nonnegative' in invalid.stderr, invalid
     assert not invalid_receipt.exists()
     records.append(dict(case="invalid-ttl-before-receipt", exit=invalid.returncode))
+    denied = output / 'denied.jsonl'
+    sentinel = output / 'worker-started'
+    blocked = subprocess.run(
+        ['systemd-run', '--user', '--quiet', '--wait', '--pipe', '--collect',
+         '-p', 'MemoryMax=134217728', '-p', 'MemorySwapMax=0',
+         f'--setenv=AKASHA_SCRATCH_ROOT={output / "configured-root"}',
+         '--setenv=AKASHA_SPIKE_DISK_RESERVE_BYTES=9223372036854775807', sys.executable,
+         str(pathlib.Path(__file__).with_name('measure.py')), str(denied), 'touch', str(sentinel)],
+        capture_output=True, timeout=60)
+    assert blocked.returncode != 0 and b'planned native scratch' in blocked.stderr, blocked
+    assert not sentinel.exists() and not denied.exists()
+    records.append(dict(case="denied-scratch-before-worker", exit=blocked.returncode))
     (output / 'result.json').write_text(json.dumps(dict(status='passed', cases=records), indent=2) + '\n')
     print(json.dumps(dict(status='passed', cases=len(records))))
 
