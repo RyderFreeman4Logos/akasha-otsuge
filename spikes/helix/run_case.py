@@ -7,12 +7,14 @@ import hashlib
 import json
 import os
 import pathlib
-import shutil
 import subprocess
 import sys
 import time
 import tomllib
 import uuid
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2]))
+from spikes.data.scratch_space import available_bytes
 
 
 def digest(path):
@@ -20,14 +22,18 @@ def digest(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
-def scratch_environment():
+def scratch_environment(minimum_bytes=None):
     names = ("AKASHA_SCRATCH_ROOT", "AKASHA_SCRATCH_TTL_SECONDS", "AKASHA_SCRATCH_ISSUE")
-    return [f"--setenv={name}={os.environ[name]}" for name in names if name in os.environ]
+    args = [f"--setenv={name}={os.environ[name]}" for name in names if name in os.environ]
+    if minimum_bytes is not None:
+        args.append(f"--setenv=AKASHA_MEASURE_SCRATCH_MIN_BYTES={minimum_bytes}")
+    return args
 
 
 def observer_identity(observer):
     return {"observer_sha256": digest(observer),
             "scratch_manager_sha256": digest(observer.parents[1] / "scripts/cleanup_scratch.py"),
+            "space_probe_sha256": digest(observer.parent / "data/scratch_space.py"),
             "scratch_environment": scratch_environment()}
 
 
@@ -326,7 +332,8 @@ def main():
             or 'generation' not in run or run['rebuild_generation'] == run['generation']):
         raise ValueError('rebuild must target a different positive generation')
     disk = config.get("disk")
-    minimum = 30 * 1024**3 + 4_000_000_000 + (45_000_000_000 if not run["diagnostic"] and run.get("generation") is not None else 0)
+    index_bytes = 45_000_000_000 if not run["diagnostic"] and run.get("generation") is not None else 0
+    minimum = 30 * 1024**3 + 4_000_000_000 + index_bytes
     if (not run["diagnostic"] and disk is None) or (disk is not None and (
             set(disk) != {"start_bytes", "reserve_bytes"} or any(type(v) is not int for v in disk.values())
             or not disk["start_bytes"] >= disk["reserve_bytes"] >= minimum)):
@@ -415,7 +422,7 @@ def main():
     else:
         if args.resume or args.abandon:
             raise ValueError("cannot reconcile a nonexistent case")
-        if disk is not None and shutil.disk_usage(root).free < disk["start_bytes"]:
+        if disk is not None and available_bytes(root) < disk["start_bytes"]:
             raise ValueError("case disk reservation cannot be admitted")
         directory.mkdir(mode=0o700)
         case_id = uuid.uuid4().hex
@@ -444,7 +451,8 @@ def main():
             from cold_cache import prepare
             prepare(root, directory, owner_lock)
         limit = (640 if run["profile"] == "low" else 2048) * 1024**2
-        command = ["systemd-run", "--user", "--wait", "--pipe", "--collect", "--unit=" + state["unit"], *scratch_environment(),
+        command = ["systemd-run", "--user", "--wait", "--pipe", "--collect", "--unit=" + state["unit"],
+                   *scratch_environment(disk["reserve_bytes"] - index_bytes if disk is not None else None),
                    "-p", f"MemoryMax={limit}", "-p", "MemorySwapMax=0", "-p", f"RuntimeMaxSec={max(run['seconds'], 7200 if 'rebuild_generation' in run else 0) + 900}",
                    "-p", "Environment=AKASHA_SPIKE_PROFILE=" + run["profile"],
                    "-p", "LimitNOFILE=8192",

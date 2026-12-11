@@ -13,7 +13,7 @@ import time
 import tomllib
 import uuid
 
-from run_case import digest, observer_identity, scratch_environment, generation_id, process_identity, publish
+from run_case import available_bytes, digest, observer_identity, scratch_environment, generation_id, process_identity, publish
 
 MIN_RESERVE = 30 * 1024**3 + 4_000_000_000
 OPERATIONS = {'begin_corpus', 'backfill', 'build', 'catch_up', 'activate', 'abort_index', 'seed_text', 'verify_text', 'prune_versions', 'retire_generation'}
@@ -172,7 +172,7 @@ def main():
                 os.fsync(target.fileno())
     if digest(output / 'probe') != identity['binary_sha256']:
         raise ValueError('copied binary differs from admission')
-    if shutil.disk_usage(database).free < disk['start_bytes']:
+    if available_bytes(database) < disk['start_bytes']:
         raise ValueError('insufficient disk for the admitted generation plan')
     attempt_id = uuid.uuid4().hex
     attempt_dir = output / attempt_id
@@ -191,7 +191,7 @@ def main():
             native_args.append(request['verification_id'])
     else:
         native_args = ['--generation', str(output / 'request.json')]
-    command = ['systemd-run', '--user', '--quiet', '--wait', '--pipe', '--collect', '--unit='+unit, *scratch_environment(),
+    command = ['systemd-run', '--user', '--quiet', '--wait', '--pipe', '--collect', '--unit='+unit, *scratch_environment(disk['reserve_bytes']),
                '-p', f'MemoryMax={(640 if run["profile"] == "low" else 2048)*1024**2}',
                '-p', 'MemorySwapMax=0', '-p', 'LimitNOFILE=8192',
                '-p', f'RuntimeMaxSec={run["seconds"]}',

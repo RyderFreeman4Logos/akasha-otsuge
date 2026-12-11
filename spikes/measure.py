@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Measure one engine command inside its dedicated cgroup; never touch other jobs."""
 
+from contextlib import ExitStack
 import hashlib
 import json
 import pathlib
@@ -9,8 +10,9 @@ import subprocess
 import sys
 import time
 
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "scripts"))
-from cleanup_scratch import allocate
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
+from scripts.cleanup_scratch import allocate
+from spikes.data.scratch_space import available_bytes
 
 
 def exited(pid):
@@ -65,6 +67,22 @@ def process_io(pid):
         return None
 
 
+def executable_event(child, cgroup):
+    try:
+        with open(f"/proc/{child.pid}/exe", "rb") as executable:
+            digest = hashlib.file_digest(executable, "sha256").hexdigest()
+        ticks = pathlib.Path(f"/proc/{child.pid}/stat").read_text().rsplit(")", 1)[1].split()[19]
+    except (FileNotFoundError, ProcessLookupError, PermissionError) as error:
+        # The task can lose /proc/PID/exe slightly before it becomes waitable.
+        try:
+            child.wait(timeout=0.5)
+        except subprocess.TimeoutExpired:
+            raise error
+        return {"event": "executable_unobserved", "pid": child.pid, "cgroup": str(cgroup)}
+    return {"event": "executable", "sha256": digest, "pid": child.pid,
+            "start_ticks": ticks, "cgroup": str(cgroup)}
+
+
 def main():
     if len(sys.argv) < 3:
         raise SystemExit("usage: measure.py NEW_JSONL COMMAND [ARG ...]")
@@ -82,7 +100,15 @@ def main():
     receipt = pathlib.Path(sys.argv[1])
     if receipt.exists():
         raise FileExistsError(receipt)
-    with allocate(receipt, cgroup) as (scratch, release), receipt.open("x", encoding="utf-8") as samples:
+    with ExitStack() as run:
+        scratch, release = run.enter_context(allocate(receipt, cgroup))
+        required = int(os.environ.get("AKASHA_MEASURE_SCRATCH_MIN_BYTES",
+                                      os.environ.get("AKASHA_SPIKE_DISK_RESERVE_BYTES", 0)))
+        if required < 0:
+            raise ValueError("scratch space requirement must be nonnegative")
+        if required and available_bytes(scratch) < required:
+            raise ValueError("insufficient space for the planned native scratch and reserve")
+        samples = run.enter_context(receipt.open("x", encoding="utf-8"))
         child = None
         try:
             env = dict(os.environ, TMPDIR=str(scratch))
@@ -95,13 +121,14 @@ def main():
                                           "LANCE_SHUFFLE_BATCH_BYTES",
                                           "LANCE_SHUFFLE_MAX_PRELOADED_OFFSETS_BYTES")},
                                       "command": sys.argv[2:]}) + "\n")
-            child = subprocess.Popen(sys.argv[2:], env=env)
-            with open(f"/proc/{child.pid}/exe", "rb") as executable:
-                binary_hash = hashlib.file_digest(executable, "sha256").hexdigest()
-            start_ticks = pathlib.Path(f"/proc/{child.pid}/stat").read_text().rsplit(")", 1)[1].split()[19]
-            samples.write(json.dumps({"event": "executable", "sha256": binary_hash,
-                                      "pid": child.pid, "start_ticks": start_ticks,
-                                      "cgroup": str(cgroup)}) + "\n")
+            try:
+                child = subprocess.Popen(sys.argv[2:], env=env)
+            except OSError as error:
+                samples.write(json.dumps({"event": "exit", "code": 1, "native_code": None,
+                                          "spawn_error": str(error), "scratch_cleanup": release(),
+                                          "seconds": time.monotonic() - started}) + "\n")
+                raise
+            samples.write(json.dumps(executable_event(child, cgroup)) + "\n")
             while True:
                 pids = {int(pid) for pid in (cgroup / "cgroup.procs").read_text().split()}
                 stats = [memory(pid) for pid in pids if pid != os.getpid()]

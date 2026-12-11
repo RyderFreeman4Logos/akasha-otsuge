@@ -14,6 +14,7 @@ import shutil
 import time
 import tomllib
 
+from spikes.data.scratch_space import available_bytes, daemon_path
 from spikes.helix.run_case import digest as sha
 from spikes.helix.run_case import process_identity, publish
 
@@ -48,27 +49,6 @@ def exact(identity):
         raise RuntimeError("admitted native process exited or changed")
 
 
-def daemon_path(root, path, *, existing_directory=False):
-    # An absolute symlink below /proc/PID/root otherwise jumps to the caller's mounts.
-    for _ in range(41):
-        resolved = pathlib.Path("/")
-        parts = path.parts[1:]
-        for i, part in enumerate(parts):
-            if part == "..":
-                resolved = resolved.parent
-                continue
-            resolved = resolved / part
-            entry = root / resolved.relative_to("/")
-            if entry.is_symlink():
-                path = resolved.parent.joinpath(entry.readlink(), *parts[i + 1 :])
-                break
-            if existing_directory and not entry.is_dir():
-                raise NotADirectoryError(entry)
-        else:
-            return resolved
-    raise ValueError("too many symlinks in daemon storage path")
-
-
 def check_transcript_directory(pid, directory, read_roots):
     root = pathlib.Path("/proc") / str(pid) / "root"
     visible = daemon_path(root, directory, existing_directory=True)
@@ -84,7 +64,7 @@ def check_transcript_directory(pid, directory, read_roots):
     raise ValueError("workload transcript directory is outside daemon access.read_roots")
 
 
-def storage_free_bytes(pid, data):
+def storage_free_bytes(pid, data, *, admission=False):
     if not data.is_absolute():
         raise ValueError("absolute daemon data directory required")
     proc = pathlib.Path("/proc") / str(pid)
@@ -115,9 +95,27 @@ def storage_free_bytes(pid, data):
             if parts and SEARCH_TABLE.fullmatch(parts[0]):
                 if len(parts) == 1 or parts[1] in LANCE_WRITE_DIRS:
                     paths.add(mount)
+    if admission:
+        # Nested Btrfs subvolumes have independent quotas even without another mount entry.
+        def add_directory(path):
+            visible = daemon_path(root, path)
+            if (root / visible.relative_to("/")).is_dir():
+                paths.add(visible)
+                return True
+            return False
+
+        for part in ("sstables", "vlog", "wal", "manifest"):
+            add_directory(authority / part)
+        if search in paths:
+            for entry in (root / search.relative_to("/")).iterdir():
+                if SEARCH_TABLE.fullmatch(entry.name) and add_directory(search / entry.name):
+                    for part in LANCE_WRITE_DIRS:
+                        add_directory(search / entry.name / part)
     # Project quotas can report different free bytes for paths on one device.
     return {
-        str(path): shutil.disk_usage(root / path.relative_to("/")).free for path in sorted(paths)
+        str(path): available_bytes(root / path.relative_to("/")) if admission
+        else shutil.disk_usage(root / path.relative_to("/")).free
+        for path in sorted(paths)
     }
 
 
@@ -344,8 +342,8 @@ async def run(plan_path, config_path, root):
     ops = NativeOperations(plan["socket"], 10, 600)
     effective = await ops.request({"op": "config_show"}, f"{plan['run_id']}/storage-volumes")
     data = pathlib.Path(effective["config"]["paths"]["data_dir"])
-    storage_free = await asyncio.to_thread(storage_free_bytes, plan["daemon"]["pid"], data)
-    if min(shutil.disk_usage(root.parent).free, *storage_free.values()) < 30 * 1024**3:
+    storage_free = await asyncio.to_thread(storage_free_bytes, plan["daemon"]["pid"], data, admission=True)
+    if min(available_bytes(root.parent), *storage_free.values()) < 30 * 1024**3:
         raise ValueError("free reserve on workload output or daemon storage volume")
     root.mkdir(mode=0o700)
     (root / "OWNER").write_text("akasha-otsuge:native-workload-interval\n")
@@ -377,6 +375,7 @@ async def run(plan_path, config_path, root):
         plan=plan,
         config=config,
         storage_free_bytes=storage_free,
+        space_probe_sha256=sha(MODULES.parents[1] / "spikes/data/scratch_space.py"),
         planned=sum(sum(1 for _ in offers(c, seconds)) for c in clients()),
         recovery="Existing interval roots are refused. Adopt the recorded live process or reconcile uncertain effects; never replay an interrupted continuous interval.",
         acceptance="Native interval only. Offline accepted-event, full corpus, ANN recall and recovery oracles are separate.",

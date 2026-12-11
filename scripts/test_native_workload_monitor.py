@@ -130,6 +130,7 @@ class WorkloadMonitor(unittest.IsolatedAsyncioTestCase):
             patch.object(runner, "REPO", self.root),
             patch.object(runner.NativeOperations, "request", request),
             patch.object(runner, "NativeWorkload", side_effect=workload),
+            patch.object(runner, "available_bytes", side_effect=available or (lambda path: 32 * 1024**3)),
             patch.object(runner.shutil, "disk_usage") as disk,
             patch.object(runner.resource, "getrusage") as usage,
         ):
@@ -350,6 +351,21 @@ class WorkloadMonitor(unittest.IsolatedAsyncioTestCase):
         ):
             values = runner.storage_free_bytes(self.pid, self.data)
         self.assertEqual(set(values), {str(p) for p in (authority, authority / "wal", search, nested)})
+
+    def test_admission_checks_unmounted_writable_subdirectories_for_independent_quotas(self):
+        vlog = self.data / "authority/kv/vlog"
+        index = self.data / ("search/memory_vector_" + "a" * 64 + ".lance") / "_indices"
+        vlog.mkdir()
+        index.mkdir(parents=True)
+        def available(path):
+            return 7 if Path(path).samefile(vlog) else 123
+        with patch.object(runner, "available_bytes", side_effect=available) as probe:
+            capacity = runner.storage_free_bytes(self.pid, self.data, admission=True)
+            self.assertEqual(capacity[str(vlog)], 7)
+            self.assertIn(str(index), capacity)
+            probe.reset_mock()
+            runner.storage_free_bytes(self.pid, self.data)
+            probe.assert_not_called()
 
     def test_missing_search_uses_data_volume_until_it_exists(self):
         (self.data / "search").rmdir()

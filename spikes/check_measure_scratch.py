@@ -81,6 +81,46 @@ raise SystemExit(int(sys.argv[2]))
                 (root / 'leases' / (scratch.name + '.json')).unlink()
         else:
             assert events[-1]['scratch_cleanup']['removed'] and not scratch.exists()
+    # Model /proc/exe disappearing before exit_notify makes the child waitable.
+    fast = output / 'fast-exit.jsonl'
+    barrier = output / 'fast-exit-barrier'
+    shim = """import builtins,pathlib,runpy,sys
+barrier, observer = sys.argv[1:3]
+sys.argv = sys.argv[2:]
+original = builtins.open
+def observe(name, *args, **kwargs):
+    if str(name).startswith('/proc/') and str(name).endswith('/exe'):
+        pathlib.Path(barrier).touch()
+        raise FileNotFoundError(name)
+    return original(name, *args, **kwargs)
+builtins.open = observe
+runpy.run_path(observer, run_name='__main__')
+"""
+    worker = """import pathlib,sys,time
+while not pathlib.Path(sys.argv[1]).exists():
+    time.sleep(0.01)
+time.sleep(0.1)
+raise SystemExit(7)
+"""
+    raced = subprocess.run(
+        ['systemd-run', '--user', '--quiet', '--wait', '--pipe', '--collect',
+         '-p', 'MemoryMax=134217728', '-p', 'MemorySwapMax=0', '-p', 'RuntimeMaxSec=12',
+         sys.executable, '-c', shim, str(barrier), str(pathlib.Path(__file__).with_name('measure.py')),
+         str(fast), sys.executable, '-c', worker, str(barrier)], capture_output=True, timeout=20)
+    fast_events = [json.loads(line) for line in fast.read_text().splitlines()]
+    assert raced.returncode == 7 and any(e['event'] == 'executable_unobserved' for e in fast_events), fast_events
+    assert fast_events[-1]['native_code'] == 7 and fast_events[-1]['scratch_cleanup']['removed']
+    records.append(dict(case="unobserved-executable-terminal-receipt", exit=raced.returncode))
+    missing = output / 'missing-command.jsonl'
+    failed = subprocess.run(
+        ['systemd-run', '--user', '--quiet', '--wait', '--pipe', '--collect',
+         '-p', 'MemoryMax=134217728', '-p', 'MemorySwapMax=0', sys.executable,
+         str(pathlib.Path(__file__).with_name('measure.py')), str(missing), str(output / 'absent-command')],
+        capture_output=True, timeout=60)
+    terminal = json.loads(missing.read_text().splitlines()[-1])
+    assert failed.returncode == 1 and terminal['event'] == 'exit' and terminal['native_code'] is None, terminal
+    assert terminal['scratch_cleanup']['removed'] and terminal['spawn_error']
+    records.append(dict(case="spawn-failure-receipt", exit=failed.returncode))
     invalid_receipt = output / 'invalid-ttl.jsonl'
     invalid = subprocess.run(
         ['systemd-run', '--user', '--quiet', '--wait', '--pipe', '--collect',
@@ -91,6 +131,18 @@ raise SystemExit(int(sys.argv[2]))
     assert invalid.returncode != 0 and b'TTL must be nonnegative' in invalid.stderr, invalid
     assert not invalid_receipt.exists()
     records.append(dict(case="invalid-ttl-before-receipt", exit=invalid.returncode))
+    denied = output / 'denied.jsonl'
+    sentinel = output / 'worker-started'
+    blocked = subprocess.run(
+        ['systemd-run', '--user', '--quiet', '--wait', '--pipe', '--collect',
+         '-p', 'MemoryMax=134217728', '-p', 'MemorySwapMax=0',
+         f'--setenv=AKASHA_SCRATCH_ROOT={output / "configured-root"}',
+         '--setenv=AKASHA_SPIKE_DISK_RESERVE_BYTES=9223372036854775807', sys.executable,
+         str(pathlib.Path(__file__).with_name('measure.py')), str(denied), 'touch', str(sentinel)],
+        capture_output=True, timeout=60)
+    assert blocked.returncode != 0 and b'planned native scratch' in blocked.stderr, blocked
+    assert not sentinel.exists() and not denied.exists()
+    records.append(dict(case="denied-scratch-before-worker", exit=blocked.returncode))
     (output / 'result.json').write_text(json.dumps(dict(status='passed', cases=records), indent=2) + '\n')
     print(json.dumps(dict(status='passed', cases=len(records))))
 

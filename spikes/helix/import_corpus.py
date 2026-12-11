@@ -12,7 +12,7 @@ import sys
 import time
 import uuid
 
-from run_case import digest, observer_identity, scratch_environment, process_identity, publish
+from run_case import available_bytes, digest, observer_identity, scratch_environment, process_identity, publish
 
 OWNER = "akasha-otsuge MVP-003 owned corpus import and database\n"
 
@@ -29,7 +29,70 @@ def require_stopped(state):
                 raise ValueError("previous import unit is still live")
 
 
-def adopt_database(run, state, source=None):
+def recover_prefix(identity, manifest, documents, needed):
+    # Historical verification could reset the byte count without losing rows.
+    # Reproduce only the necessary committed prefix from checksum-verified shards.
+    unit = "akasha-prefix-" + uuid.uuid4().hex
+    reader_script = pathlib.Path(__file__).resolve().parents[1] / "data/frozen_prefix.py"
+    command = ["systemd-run", "--user", "--quiet", "--wait", "--pipe", "--collect", "--unit=" + unit,
+               "-p", "MemoryMax=8589934592", "-p", "MemorySwapMax=0", "-p", "RuntimeMaxSec=43200",
+               "-p", "RuntimeDirectory=" + unit, "-p", "RuntimeDirectoryMode=0700",
+               identity["data_python"], str(reader_script), identity["input"], str(manifest), identity["manifest_sha256"]]
+    with subprocess.Popen(command, stdout=subprocess.PIPE) as reader:
+        try:
+            content = 0
+            for count in range(1, documents + 1):
+                line = reader.stdout.readline(512 * 1024 + 1)
+                if not line.endswith(b"\n") or len(line) > 512 * 1024:
+                    raise ValueError("incomplete or oversized frozen prefix record")
+                content += len(json.loads(line)["body"].encode("utf-8"))
+                if content >= needed:
+                    return {"documents": count, "content_bytes": content}
+        finally:
+            try:
+                stop(unit, reader)
+            finally:
+                reader.stdout.close()
+    raise ValueError("durable input prefix does not cover required database headroom")
+
+
+def check_resume_space(database, identity, corpus, prior=None, *, manifest=None):
+    # Keep the full index, scratch and overhead budgets. Replay can rewrite
+    # content_bytes to zero while the already committed prefix stays in place.
+    prefix = {"documents": 0, "content_bytes": 0}
+    replay_limit = 0
+    checkpoint = database / "import-progress.json"
+    if checkpoint.exists():
+        progress = json.loads(checkpoint.read_bytes())
+        content = progress.get("content_bytes")
+        durable = progress.get("durable_documents")
+        completed = progress.get("completed")
+        if (progress.get("manifest_sha256") == identity["manifest_sha256"]
+                and progress.get("phase") in {"verify_prefix", "import", "import_complete"}
+                and type(durable) is int and type(completed) is int and 0 <= completed <= durable <= corpus["documents"]
+                and type(content) is int and 0 <= content <= corpus["indexed_body_utf8_bytes"]):
+            prefix = {"documents": completed, "content_bytes": content}
+            if progress["phase"] == "verify_prefix":
+                replay_limit = durable
+            if (isinstance(prior, dict) and type(prior.get("documents")) is int
+                    and 0 <= prior["documents"] <= durable and type(prior.get("content_bytes")) is int
+                    and content < prior["content_bytes"] <= corpus["indexed_body_utf8_bytes"]):
+                prefix = prior
+    plan = identity["disk_plan"]
+    required = sum(plan.values())
+    shortfall = required - available_bytes(database)
+    if (manifest is not None and replay_limit > prefix["documents"] and
+            prefix["content_bytes"] < shortfall <= min(plan["authority_bytes"], corpus["indexed_body_utf8_bytes"])):
+        prefix = recover_prefix(identity, manifest, replay_limit, shortfall)
+        if prefix["content_bytes"] > corpus["indexed_body_utf8_bytes"]:
+            raise ValueError("reproduced prefix exceeds the frozen manifest")
+        shortfall = required - available_bytes(database)
+    if shortfall > min(prefix["content_bytes"], plan["authority_bytes"]):
+        raise ValueError("insufficient database headroom to resume the import")
+    return prefix
+
+
+def adopt_database(run, state, corpus, source=None, *, manifest=None):
     """Journal the exact prior run before a same-filesystem directory transfer."""
     record = state.get("adoption")
     source = pathlib.Path(record["run"] if record else source).resolve(strict=True)
@@ -51,6 +114,9 @@ def adopt_database(run, state, source=None):
         old, new = source / "database", run / "database"
         if old.is_symlink() or new.is_symlink():
             raise ValueError("adoption database must not be a symlink")
+        if old.is_dir() and not new.exists():
+            state["resume_prefix"] = check_resume_space(old, state["identity"], corpus, previous.get("resume_prefix"),
+                                                       manifest=manifest)
         if not record:
             if not old.is_dir() or new.exists():
                 raise ValueError("adoption requires exactly one original database")
@@ -125,7 +191,8 @@ def main():
             "free_reserve_bytes": 30 * 1024**3}
     reserved_during_import = sum(plan.values()) - plan["authority_bytes"]
     identity = {"input": str(inputs), "manifest_sha256": digest(manifest_path),
-                "preparer_sha256": digest(prepare), **observer_identity(observer),
+                "preparer_sha256": digest(prepare), "prefix_reader_sha256": digest(prepare.with_name("frozen_prefix.py")),
+                **observer_identity(observer),
                 "controller_sha256": digest(__file__), "data_python": str(data_python),
                 "profile": "high", "producer_memory_max": 8 * 1024**3,
                 "engine_memory_max": 2 * 1024**3, "runtime_max_seconds": 43200,
@@ -147,12 +214,12 @@ def main():
             print(json.dumps(state["result"]))
             return 0
         if state.get("adoption") and not state["adoption"]["complete"]:
-            adopt_database(run, state)
+            adopt_database(run, state, manifest["corpus"], manifest=manifest_path)
         if not (run / "database").exists():
             raise ValueError("no import database to resume; inspect the failed admission")
     else:
         required = reserved_during_import + 1024**3 if args.adopt_run else sum(plan.values())
-        if shutil.disk_usage(run.parent).free < required:
+        if available_bytes(run.parent) < required:
             raise ValueError("insufficient disk for authority, two index generations, scratch and reserve")
         run.mkdir(mode=0o700)
         owner_lock = (run / "controller.lock").open("a")
@@ -165,7 +232,10 @@ def main():
         state = {"identity": identity, "binary_sha256": digest(run / "probe"), "attempts": [],
                  "controller": process_identity(os.getpid()), "phase": "prepared"}
         if args.adopt_run:
-            adopt_database(run, state, args.adopt_run)
+            adopt_database(run, state, manifest["corpus"], args.adopt_run, manifest=manifest_path)
+    if args.resume or args.adopt_run:
+        state["resume_prefix"] = check_resume_space(run / "database", identity, manifest["corpus"],
+                                                   state.get("resume_prefix"), manifest=manifest_path)
     attempt_id = uuid.uuid4().hex
     attempt_dir = run / attempt_id
     attempt_dir.mkdir()
@@ -176,7 +246,7 @@ def main():
     publish(state_path, state)
     common = ["systemd-run", "--user", "--quiet", "--wait", "--pipe", "--collect", "-p", "MemorySwapMax=0", "-p", "RuntimeMaxSec=43200"]
     producer_command = common + ["--unit=" + units[0], "-p", "MemoryMax=8589934592", str(data_python), str(prepare), "stream", str(inputs), str(manifest_path)]
-    consumer_command = common + [*scratch_environment(), "--unit=" + units[1], "-p", "MemoryMax=2147483648", "-p", "Environment=AKASHA_SPIKE_PROFILE=high",
+    consumer_command = common + [*scratch_environment(plan["scratch_bytes"] + plan["free_reserve_bytes"]), "--unit=" + units[1], "-p", "MemoryMax=2147483648", "-p", "Environment=AKASHA_SPIKE_PROFILE=high",
                                  sys.executable, str(observer), str(attempt_dir / "memory.jsonl"), str(run / "probe"),
                                  str(run / "database"), "--resume-load" if args.resume or args.adopt_run else "--load", "/dev/stdin", str(manifest_path)]
     attempt.update(producer_command=producer_command, consumer_command=consumer_command)

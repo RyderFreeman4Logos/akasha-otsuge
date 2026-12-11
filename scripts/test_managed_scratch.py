@@ -55,7 +55,17 @@ with allocate(Path(sys.argv[1]), Path(sys.argv[2])) as (payload, release):
         self.assertIn("--setenv=AKASHA_SCRATCH_ROOT=" + str(self.root), args)
         self.assertIn("--setenv=AKASHA_SCRATCH_TTL_SECONDS=0", args)
         self.assertEqual(observer_identity(observer)["scratch_manager_sha256"], digest(COLLECT))
+        self.assertEqual(observer_identity(observer)["space_probe_sha256"], digest(REPO / "spikes/data/scratch_space.py"))
         self.assertEqual(observer_identity(observer)["scratch_environment"], args)
+        self.assertEqual(scratch_environment(16), args + ["--setenv=AKASHA_MEASURE_SCRATCH_MIN_BYTES=16"])
+
+    def test_fast_worker_preserves_its_exit_without_inventing_an_executable(self):
+        from spikes import measure
+        with subprocess.Popen([sys.executable, "-c", "raise SystemExit(7)"]) as child:
+            self.assertEqual(child.wait(), 7)
+            event = measure.executable_event(child, self.group)
+            self.assertEqual(event, {"event": "executable_unobserved", "pid": child.pid, "cgroup": str(self.group)})
+            self.assertEqual(child.poll(), 7)
 
     def test_full_disk_registering_rolls_back_before_the_worker_starts(self):
         with patch.object(scratch.os, "fsync", side_effect=OSError(errno.ENOSPC, "storage full")):
