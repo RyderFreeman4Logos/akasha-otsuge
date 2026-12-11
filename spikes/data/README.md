@@ -50,13 +50,19 @@ published only after size and SHA-256 validation. Existing final files are
 revalidated. The command reserves 30 GiB of free space. On Btrfs, the preflight
 checks allocated data and metadata headroom, unallocated device bytes, and
 quota limits. For multi-device Btrfs it counts only space in allocated data
-chunks because per-device totals do not establish chunk placement. Without permission to read quota ancestry, it uses the smallest
-headroom of all possible parent groups. On an overlay, the upper directory's
+chunks because per-device totals do not establish chunk placement. Without
+permission to read quota ancestry, it uses the smallest headroom of all possible parent groups. On an overlay, the upper directory's
 filesystem ID and inode must match the kernel-visible merged directory in the
 target namespace. A hidden upper, a synthetic overlay filesystem ID, or a
 lower-only bind mount can prevent verification. Use a directly mounted scratch
 volume for those configurations. The download receipt does not count
 downloaded bytes as eligible content or assert that 16 shards pass acceptance.
+
+When a legacy import checkpoint retains rows but has lost its byte count, the
+import controller can recover the required space credit from those rows. It
+uses the frozen manifest and matching preparer, and requires Linux read leases
+on the manifest and the shards it needs. Insufficient verified credit leaves
+the database at its original location.
 
 Downloads keep an fsynced `download-state.json`, per-file attempt receipts and
 `download-progress.json` in the owned corpus directory. Resume a recorded run

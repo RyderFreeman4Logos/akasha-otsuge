@@ -12,6 +12,7 @@ from unittest.mock import patch
 
 from import_corpus import OWNER, adopt_database, check_resume_space
 from run_case import digest, process_identity, publish
+from spikes.data.frozen_prefix import frozen_inputs
 
 
 class Adoption(unittest.TestCase):
@@ -79,7 +80,7 @@ class Adoption(unittest.TestCase):
         emitted = "import json; print(json.dumps({'body':'é' * 8})); print(json.dumps({'body':'0123456789abcdef'})); print('bad row')"
 
         def frozen_stream(command, **options):
-            self.assertEqual(command[-3:], ["stream", self.state["identity"]["input"], str(manifest)])
+            self.assertEqual(command[-3:], [self.state["identity"]["input"], str(manifest), digest(manifest)])
             return producer([sys.executable, "-c", emitted], **options)
 
         with patch("import_corpus.available_bytes", return_value=98), \
@@ -91,6 +92,25 @@ class Adoption(unittest.TestCase):
             check_resume_space(self.run / "database", saved["identity"], self.corpus, saved["resume_prefix"],
                                manifest=manifest)
             spawn.assert_called_once()
+
+    def test_manifest_and_shard_stay_bound_across_source_rotation(self):
+        root = self.source
+        name = "text-00000.parquet"
+        original = root / "original"
+        original.write_bytes(b"frozen data")
+        replacement = root / "replacement"
+        replacement.write_bytes(b"new data")
+        (root / name).symlink_to(original)
+        manifest = root / "manifest.json"
+        manifest.write_text(json.dumps({"corpus": {"inputs": [{"file": name}]}}))
+        checksum = digest(manifest)
+        with frozen_inputs(root, manifest, checksum) as (view, frozen):
+            alternate = root / "next"
+            alternate.symlink_to(replacement)
+            alternate.replace(root / name)
+            self.assertEqual((view / name).read_bytes(), b"frozen data")
+            self.assertEqual((root / name).read_bytes(), b"new data")
+            self.assertEqual(digest(frozen), checksum)
 
     def verify_transfer(self):
         self.assertFalse((self.source / "database").exists())

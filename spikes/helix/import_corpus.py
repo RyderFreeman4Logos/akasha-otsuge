@@ -32,13 +32,12 @@ def require_stopped(state):
 def recover_prefix(identity, manifest, documents, needed):
     # Historical verification could reset the byte count without losing rows.
     # Reproduce only the necessary committed prefix from checksum-verified shards.
-    if digest(manifest) != identity["manifest_sha256"]:
-        raise ValueError("frozen prefix manifest changed")
     unit = "akasha-prefix-" + uuid.uuid4().hex
-    prepare = pathlib.Path(__file__).resolve().parents[1] / "data/prepare_corpus.py"
+    reader_script = pathlib.Path(__file__).resolve().parents[1] / "data/frozen_prefix.py"
     command = ["systemd-run", "--user", "--quiet", "--wait", "--pipe", "--collect", "--unit=" + unit,
                "-p", "MemoryMax=8589934592", "-p", "MemorySwapMax=0", "-p", "RuntimeMaxSec=43200",
-               identity["data_python"], str(prepare), "stream", identity["input"], str(manifest)]
+               "-p", "RuntimeDirectory=" + unit, "-p", "RuntimeDirectoryMode=0700",
+               identity["data_python"], str(reader_script), identity["input"], str(manifest), identity["manifest_sha256"]]
     with subprocess.Popen(command, stdout=subprocess.PIPE) as reader:
         try:
             content = 0
@@ -192,7 +191,8 @@ def main():
             "free_reserve_bytes": 30 * 1024**3}
     reserved_during_import = sum(plan.values()) - plan["authority_bytes"]
     identity = {"input": str(inputs), "manifest_sha256": digest(manifest_path),
-                "preparer_sha256": digest(prepare), **observer_identity(observer),
+                "preparer_sha256": digest(prepare), "prefix_reader_sha256": digest(prepare.with_name("frozen_prefix.py")),
+                **observer_identity(observer),
                 "controller_sha256": digest(__file__), "data_python": str(data_python),
                 "profile": "high", "producer_memory_max": 8 * 1024**3,
                 "engine_memory_max": 2 * 1024**3, "runtime_max_seconds": 43200,
