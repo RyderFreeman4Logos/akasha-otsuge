@@ -114,15 +114,18 @@ fn assert_groups(status: &Value, target: u64, peak: u64, total: u64) -> PathBuf 
         root.metadata().unwrap().uid(),
         rustix::process::geteuid().as_raw()
     );
+    let budget = PathBuf::from(cgroup["service_total"]["path"].as_str().unwrap());
+    assert_eq!(budget.parent(), Some(root.as_path()));
+    assert_eq!(cgroup["systemd_scope"]["path"], root.to_str().unwrap());
     for (name, path, high, maximum) in [
-        ("daemon_group", root.join("daemon"), target, peak),
+        ("daemon_group", budget.join("daemon"), target, peak),
         (
             "runner_group",
-            root.join("runner"),
+            budget.join("runner"),
             total - peak,
             total - peak,
         ),
-        ("service_total", root.clone(), total, total),
+        ("service_total", budget.clone(), total, total),
     ] {
         let group = &cgroup[name];
         assert_eq!(group["path"], path.to_str().unwrap());
@@ -135,13 +138,13 @@ fn assert_groups(status: &Value, target: u64, peak: u64, total: u64) -> PathBuf 
     }
     let pid = status["pid"].as_u64().unwrap();
     assert_eq!(
-        std::fs::read_to_string(root.join("daemon/cgroup.procs"))
+        std::fs::read_to_string(budget.join("daemon/cgroup.procs"))
             .unwrap()
             .trim(),
         pid.to_string()
     );
     assert!(
-        std::fs::read_to_string(root.join("runner/cgroup.procs"))
+        std::fs::read_to_string(budget.join("runner/cgroup.procs"))
             .unwrap()
             .trim()
             .is_empty()
@@ -159,10 +162,10 @@ fn owned_cgroup_limits_survive_reopen_and_collect_after_normal_stop() {
     let first = daemon.cli(&["daemon", "status"])["data"].clone();
     let root = assert_groups(&first, 512, 640, 2048);
     let events = std::fs::File::open(root.join("cgroup.events")).unwrap();
-    daemon.configure("[runtime]\nmemory_budget_mib=1024\n");
+    daemon.configure("[runtime]\nmemory_budget_mib=1024\nservice_total_budget_mib=3072\n");
     daemon.cli(&["config", "reload"]);
     let raised = wait_for_storage_budget(&daemon, 1024);
-    assert_eq!(assert_groups(&raised, 1024, 1280, 2048), root);
+    assert_eq!(assert_groups(&raised, 1024, 1280, 3072), root);
     daemon.configure("[runtime]\nmemory_budget_mib=512\n");
     daemon.cli(&["config", "reload"]);
     let lowered = wait_for_storage_budget(&daemon, 512);

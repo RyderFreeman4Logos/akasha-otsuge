@@ -118,7 +118,7 @@ pub async fn run() -> Result<()> {
         config_file,
         None,
         None,
-        Arc::new(resources::Resources::open().await),
+        Arc::new(resources::Resources::open().await?),
         0,
     )
     .await?;
