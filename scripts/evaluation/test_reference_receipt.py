@@ -32,6 +32,80 @@ class ReceiptTests(unittest.TestCase):
         flags = [part for name in names for part in ("--" + name, str(self.root))]
         return ["reference_direct", *flags, "--output", str(self.output)]
 
+    def test_key_only_auth_uses_one_private_snapshot_for_the_two_hosts(self):
+        source = self.root / "auth.json"
+        source.write_text('{"OPENAI_API_KEY":"fixture-key"}')
+        credential = driver.api_key_auth(source)
+        source.write_text("{}")
+        launches = []
+
+        async def read_mount(*command, pass_fds):
+            self.assertNotIn("fixture-key", str(command))
+            (fd,) = pass_fds
+            self.assertEqual(command[command.index("--ro-bind-data") + 1], str(fd))
+            launches.append(os.read(fd, 4096))
+
+        cmd = ["bwrap", "--", "/host/codex"]
+        with patch.object(asyncio, "create_subprocess_exec", read_mount):
+            for _ in range(2):
+                asyncio.run(driver.launch(cmd, credential))
+        self.assertEqual(launches, [b'{"OPENAI_API_KEY":"fixture-key"}'] * 2)
+        for invalid in (
+            '{"OPENAI_API_KEY":"a","OPENAI_API_KEY":"b"}',
+            '{"OPENAI_API_KEY":"a","tokens":{}}',
+            '{"OPENAI_API_KEY":" "}',
+            '{"OPENAI_API_KEY":null}',
+        ):
+            source.write_text(invalid)
+            with self.assertRaises(ValueError):
+                driver.api_key_auth(source)
+        source.write_text('{"OPENAI_API_KEY":"fixture-key"}')
+        source.chmod(0o644)
+        with self.assertRaises(ValueError):
+            driver.api_key_auth(source)
+        link = self.root / "link"
+        link.symlink_to(source)
+        with self.assertRaises(OSError):
+            driver.api_key_auth(link)
+
+    def test_offline_preflight_refuses_api_key_mode_before_claim(self):
+        with (
+            patch.object(sys, "argv", [*self.args(), "--preflight", "--api-key-auth"]),
+            contextlib.redirect_stderr(io.StringIO()),
+            self.assertRaises(SystemExit),
+        ):
+            driver.main()
+        self.assertFalse(self.output.exists())
+
+    def test_api_claim_preserves_usage_and_redacts_structured_errors(self):
+        auth = self.root / "auth.json"
+        auth.write_text('{"OPENAI_API_KEY":"fixture-key"}')
+        pin = driver.digest(driver.api_key_auth(auth))
+        argv = [*self.args(), "--auth", str(auth), "--api-key-auth"]
+
+        async def interrupted(args, private, result):
+            marker = json.loads(self.output.read_bytes())
+            self.assertEqual(marker["api_key_sha256"], pin)
+            self.assertEqual(marker["driver_sha256"], driver.sha(Path(driver.__file__)))
+            self.assertNotIn(
+                "fixture", driver.clean_error("x" * 1393 + "fixture-key", args.credential)
+            )
+            result["reported_token_usage"] = {"total": {"totalTokens": 42}}
+            result["native_errors"] = [{"info": {"detail": "fixture-key"}}]
+            driver.publish(args, result)
+            raise asyncio.CancelledError
+
+        with (
+            patch.object(sys, "argv", argv),
+            patch.object(driver, "run", interrupted),
+            self.assertRaises(asyncio.CancelledError),
+        ):
+            driver.main()
+        row = json.loads(self.output.read_bytes())
+        self.assertEqual(row["status"], "IN_PROGRESS")
+        self.assertEqual(row["reported_token_usage"]["total"]["totalTokens"], 42)
+        self.assertNotIn("fixture-key", self.output.read_text())
+
     def test_main_answer_resolves_stream_and_terminal_without_scoring_commentary(self):
         comment = {"type": "agentMessage", "phase": "commentary", "text": "Working."}
         final = {"type": "agentMessage", "phase": "final_answer", "text": "Resolved."}
@@ -583,7 +657,11 @@ class ReceiptTests(unittest.TestCase):
             },
         )
         args = SimpleNamespace(
-            strategy="direct", observer_build=build, observer=observer, codex=observer
+            strategy="direct",
+            observer_build=build,
+            observer=observer,
+            codex=observer,
+            credential=None,
         )
         result = {}
         with (

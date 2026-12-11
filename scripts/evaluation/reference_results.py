@@ -6,7 +6,8 @@ import json
 from collections import Counter
 from pathlib import Path
 
-from build_reference import add_product_argument, observer_digest
+from build_reference import add_product_argument
+from reference_direct import receipt_key, verify_drivers
 from reference_suite import (
     BASE,
     ERRATA_MANIFEST_SHA256,
@@ -321,20 +322,11 @@ def verify_model_arm(row, task, name, product, profile, profile_hash):
             "model_provider": "openai",
             "model_reasoning_effort": profile["reasoning_effort"],
         }
-        and row["auth"]["type"] == "chatgpt"
+        and row["auth"]["type"] == ("apiKey" if receipt_key(row) else "chatgpt")
         and row["incremental_billed_cost"] is None,
         "receipt does not match registered model arm",
     )
-    if product != BASE:
-        for field, driver in (
-            ("driver_sha256", "reference_direct.py"),
-            ("episode_driver_sha256", "reference_episode.py"),
-            ("consult_driver_sha256", "reference_consult.py"),
-        ):
-            require(
-                row[field] == observer_digest(product, driver),
-                "model-arm driver commit mismatch",
-            )
+    verify_drivers(row, product)
     return frozen
 
 
@@ -435,7 +427,16 @@ def historical(task, profile_hash):
     return out
 
 
-def unfinished(task, name, path, product, profile, profile_hash):
+def model_identity(row):
+    return (
+        receipt_key(row),
+        row.get("codex_sha256"),
+        row.get("config_sha256"),
+        row.get("sanitized_model_catalog_sha256"),
+    )
+
+
+def unfinished(task, name, path, product, profile, profile_hash, identities=None):
     """Retain a missing arm or an interrupted attempt without interpreting private error text."""
     kind = "model_arm"
     if not path.exists():
@@ -463,6 +464,8 @@ def unfinished(task, name, path, product, profile, profile_hash):
             row["registered_input_sha256"] == plan(task)["subject_sha256"],
             "attempt input mismatch",
         )
+    if kind == "model_arm" and identities is not None:
+        identities.add(model_identity(row))
     if (
         kind == "model_arm"
         and row.get("terminal", {}).get("status") == "completed"
@@ -495,12 +498,23 @@ def unfinished(task, name, path, product, profile, profile_hash):
     }
     if row.get("terminal"):
         out.update(terminal_fields(row, name))
-    if usage := row.get("reported_token_usage"):
-        out["observed_main_tokens"] = token_counts(usage["total"])
+    for field, label in (
+        ("reported_token_usage", "observed_main_tokens"),
+        ("provisional_token_usage", "provisional_main_tokens"),
+    ):
+        if usage := row.get(field):
+            require(
+                kind == "model_arm" and row.get("git_source") == product,
+                "unbound token usage",
+            )
+            verify_drivers(row, product)
+            out[label] = token_counts(usage["total"])
     for key in ("model_turn_submitted", "model_turn_accepted"):
         if key in row:
             require(type(row[key]) is bool, "invalid turn marker")
             out[key] = row[key]
+    if row.get("submission_pending") is True:
+        out["submission_pending"] = True
     if kind == "model_arm" and name == "consult" and "consult_terminal" in row:
         try:
             frozen = verify_model_arm(row, task, name, product, profile, profile_hash)
@@ -563,7 +577,9 @@ def main():
     )
     rows = []
     cohort = None
+    identities = set()
     if args.with_public_h01:
+        identities.add((None, None, None, None))
         require("H01" not in args.episodes, "duplicate H01")
         rows.append(historical(catalog["H01"], profile_hash))
     for task_id in sorted(args.episodes):
@@ -574,7 +590,13 @@ def main():
             path = args.receipt_dir / f"mvp027-real-{task_id}-{name}-v1.json"
             if args.all_tasks:
                 pending = unfinished(
-                    task, name, path, args.product_commit, profile, profile_hash
+                    task,
+                    name,
+                    path,
+                    args.product_commit,
+                    profile,
+                    profile_hash,
+                    identities,
                 )
                 if pending is not None:
                     row[name] = pending
@@ -582,19 +604,10 @@ def main():
             private, row[name] = arm(
                 task, name, path, profile, profile_hash, args.product_commit
             )
-            identity = tuple(
-                private[k]
-                for k in (
-                    "codex_sha256",
-                    "config_sha256",
-                    "sanitized_model_catalog_sha256",
-                )
-            )
-            if cohort is None:
-                cohort = identity
-            require(
-                cohort == identity, "mixed model installation or catalog across arms"
-            )
+            identity = model_identity(private)
+            identities.add(identity)
+            cohort = identity[1:]
+            require(all(cohort), "missing model installation or catalog")
             if task["hint"] is not None:
                 require(
                     private["hint_sha256"] == plan(task)["hint_sha256"]
@@ -624,6 +637,13 @@ def main():
             "arms do not share registered input and main model settings",
         )
         rows.append(row)
+    credentials = {identity[0] for identity in identities}
+    require(len(credentials) <= 1, "mixed credential routes or API keys")
+    for field in range(1, 4):
+        values = {
+            identity[field] for identity in identities if identity[field] is not None
+        }
+        require(len(values) <= 1, "mixed model installation or catalog across attempts")
     for row in rows:
         if any("main_tokens" not in row[name] for name in ("direct", "consult")):
             continue
@@ -646,6 +666,8 @@ def main():
         "monetary_charge": None,
         "account_quota_delta": None,
     }
+    if credentials and None not in credentials:
+        report["auth_type"] = "apiKey"
     if args.all_tasks:
         report["cohort"] = (
             dict(zip(("codex_sha256", "config_sha256", "model_catalog_sha256"), cohort))
