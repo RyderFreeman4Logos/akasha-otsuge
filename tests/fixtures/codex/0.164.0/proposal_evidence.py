@@ -10,8 +10,16 @@ def investigate(root, tool, send, supports_proposals):
         if not supports_proposals:
             observations[phase] = {"handles": []}
             return []
-        response = tool("memory_search", {"query": query, "proposals": True})
+        args = {"query": query, "proposals": True}
+        response = tool("memory_search", args)
         proposals = response["value"].get("proposals", [])
+        while cursor := response["value"].get("next"):
+            if phase == "complete" and not proposals:
+                observations["empty_before_next"] = True
+                if (root / "stop-on-empty").exists():
+                    break
+            response = tool("memory_search", {**args, "cursor": cursor})
+            proposals.extend(response["value"].get("proposals", []))
         observations[phase] = {
             "kind": response["kind"],
             "error": response["value"].get("code"),

@@ -177,6 +177,10 @@ if scenario in ('research', 'code_policy') or scenario.startswith(('delegate_', 
         assert empty['value'] == {'proposals':[], 'next':None}
     if scenario == 'conclusion_proposal_evidence':
         from proposal_evidence import investigate
+        instructions = request['params']['baseInstructions']
+        assert 'context_read to cover its original spans in full' in instructions
+        assert 'pass value.next as cursor with the same query and proposals=true' in instructions
+        assert 'cite their revisions in memories as candidate evidence only' in instructions
         schema = next(t["inputSchema"] for t in request["params"]["dynamicTools"] if t["name"] == "memory_search")
         investigate(root, tool, send, "proposals" in schema["properties"])
         assert sys.stdin.read() == ''
@@ -461,6 +465,9 @@ if scenario.startswith('conclusion_') or 'status' in turn_request['params']['out
         status='found' if seen_sources or seen_memories else 'incomplete', sources=seen_sources,
         memories=seen_memories, conditions=[], conflicts=[], gaps=[] if seen_sources or seen_memories else ['no_evidence'])
     if scenario in ('conclusion_applicability', 'conclusion_context_gap'):
+        instructions = request['params']['baseInstructions']
+        assert 'put application caveats in the answer' in instructions
+        assert 'report missing checks as gaps' in instructions
         fields = turn_request['params']['outputSchema']['properties']
         assert 'For incomplete, include at least one gap or conflict' in fields['status']['description']
         assert 'Every gap makes publication incomplete' in fields['gaps']['description']
