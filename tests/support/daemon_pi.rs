@@ -141,7 +141,14 @@ fn pi_registration_binding_and_backfill_survive_restart_with_current_grants() {
     assert_eq!(public["data"]["status"], "error", "{public}");
     assert_eq!(public["data"]["error"]["code"], "ADAPTER_UNSUPPORTED");
     let extra = json!({"type":"message","id":"recovered","parentId":manifest["ids"]["tool"],"timestamp":"2026-10-29T00:00:00Z","message":{"role":"user","content":user["message"]["content"],"timestamp":1793232000000_i64}});
-    std::fs::write(&transcript, format!("{original}{extra}\n")).unwrap();
+    // The restarted capture job may already be checking the existing prefix.
+    let mut transcript_file = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&transcript)
+        .unwrap();
+    transcript_file
+        .write_all(format!("{extra}\n").as_bytes())
+        .unwrap();
     let mut wait = super::job_wait::JobWait::default();
     loop {
         let job = daemon.cli(&["job", "show", job_id]);
@@ -169,10 +176,6 @@ fn pi_registration_binding_and_backfill_survive_restart_with_current_grants() {
         "message":{"role":"toolResult","toolCallId":"run","toolName":"bash","content":"fixture output"}});
     let bang = json!({"type":"message","id":"bang","parentId":"recovered",
         "message":{"role":"bashExecution","command":"pwd","output":"fixture output"}});
-    let mut transcript_file = std::fs::OpenOptions::new()
-        .append(true)
-        .open(&transcript)
-        .unwrap();
     for event in [previous, result, bang] {
         writeln!(transcript_file, "{event}").unwrap();
     }
