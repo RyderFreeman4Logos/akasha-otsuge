@@ -1021,7 +1021,7 @@ fn resolved_grill_question_correction_keeps_sibling_roles_in_scope() {
     let current = daemon.cli(&["grill", "answers", "discussion"]);
     let group = &current["data"]["correction_groups"][0];
     let projected = daemon.cli(&["grill", "answers", "discussion", "--correction-group", "q1"]);
-    assert_eq!(&projected["data"], group);
+    assert_eq!(&projected, group);
     assert_eq!(
         command_error(
             &daemon,

@@ -129,7 +129,8 @@ question. In `grill answers JOB_ID`, `correction_groups` lists the two roles'
 current claims, IDs and revisions. A group includes an active working choice
 for the same question and original inputs, including one made before
 `grill resume`. Review the listed decisions. To apply the same user correction
-to all of them, pass that complete group from the answer:
+to all of them, use `--correction-group` to output just the named group as JSON.
+Pass that group to the correction command.
 
 ```sh
 group=$(akasha-otsuge grill answers design-42 --correction-group format) &&

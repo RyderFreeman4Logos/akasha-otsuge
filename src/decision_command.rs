@@ -2,29 +2,6 @@ use super::*;
 use serde_json::{Value, json};
 use std::time::Duration;
 
-pub(super) fn parse_correction_group(input: &str) -> Result<akasha_otsuge::grill::CorrectionGroup> {
-    // Serde also accepts positional arrays for structs; the CLI accepts JSON objects.
-    if !input.trim_start().starts_with('{') {
-        return Err(Error("INVALID_ARGUMENT"));
-    }
-    if let Ok(group) = serde_json::from_str(input) {
-        return Ok(group);
-    }
-    #[derive(serde::Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct Reply {
-        schema_version: u32,
-        request_id: String,
-        sequence: u64,
-        data: akasha_otsuge::grill::CorrectionGroup,
-    }
-    let reply: Reply = serde_json::from_str(input).map_err(|_| Error("INVALID_ARGUMENT"))?;
-    if reply.schema_version != ipc::VERSION || reply.sequence != 1 || reply.request_id.is_empty() {
-        return Err(Error("INVALID_ARGUMENT"));
-    }
-    Ok(reply.data)
-}
-
 pub(super) async fn finish(
     socket: &std::path::Path,
     command: &[&str],
@@ -128,7 +105,10 @@ pub(super) async fn finish(
     if let ["grill", "answers", job, "--correction-group", question] = command
         && response.get("error").is_none()
     {
-        response["data"] = select_correction_group(&response["data"], job, question)?;
+        return Ok((
+            select_correction_group(&response["data"], job, question)?,
+            0,
+        ));
     }
     outcome(response)
 }
@@ -144,7 +124,10 @@ fn select_correction_group(data: &Value, job: &str, question: &str) -> Result<Va
     if matches.next().is_some() || group.job_id != job || !(2..=3).contains(&group.targets.len()) {
         return Err(Error("PROTOCOL_INVALID"));
     }
-    Ok(serde_json::to_value(group)?)
+    if serde_json::to_value(group)? != *value {
+        return Err(Error("PROTOCOL_INVALID"));
+    }
+    Ok(value.clone())
 }
 
 #[cfg(test)]
@@ -152,28 +135,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn malformed_reply_cannot_be_used_as_a_correction_group() {
-        let group = json!({"job_id":"job","question_id":"q","targets":[]});
-        let mut reply =
-            json!({"schema_version":ipc::VERSION,"request_id":"read","sequence":1,"data":group});
-        assert!(parse_correction_group(&reply.to_string()).is_ok());
-        assert!(
-            parse_correction_group(&json!([ipc::VERSION, "read", 1, group]).to_string()).is_err()
-        );
-        assert!(
-            select_correction_group(
-                &json!({"correction_groups":[{"job_id":"job","question_id":"q","targets":{}}]}),
-                "job",
-                "q"
-            )
-            .is_err()
-        );
-        reply["error"] = json!({"code":"READ_DENIED"});
-        assert!(parse_correction_group(&reply.to_string()).is_err());
-        assert!(
-            parse_correction_group(r#"{"job_id":"a","job_id":"b","question_id":"q","targets":[]}"#)
-                .is_err()
-        );
+    fn projection_rejects_malformed_or_duplicate_groups() {
+        let target = json!({"role":"expert","memory_id":"m","revision":1,"claim":"x"});
+        let group = json!({"job_id":"job","question_id":"q","targets":[target,target]});
+        for invalid in [
+            json!([group, group]),
+            json!([{"job_id":"job","question_id":"q","targets":{}}]),
+            json!([{"job_id":"job","question_id":"q","targets":[["expert","m",1,"x"],target]}]),
+        ] {
+            assert_eq!(
+                select_correction_group(&json!({"correction_groups":invalid}), "job", "q")
+                    .unwrap_err()
+                    .0,
+                "PROTOCOL_INVALID"
+            );
+        }
     }
 
     #[test]

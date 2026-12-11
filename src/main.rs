@@ -504,7 +504,7 @@ async fn execute(args: Vec<std::ffi::OsString>) -> Result<u8> {
             )?;
             let grill_group: Option<akasha_otsuge::grill::CorrectionGroup> = flags
                 .get("--grill-group")
-                .map(|input| decision_command::parse_correction_group(input))
+                .map(|input| serde_json::from_str(input).map_err(|_| Error("INVALID_ARGUMENT")))
                 .transpose()?;
             let (memory_id, expected_revision) = if group_only {
                 if flags.contains_key("--revision") {
