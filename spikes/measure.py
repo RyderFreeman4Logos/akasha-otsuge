@@ -86,8 +86,10 @@ def main():
         raise FileExistsError(receipt)
     with ExitStack() as run:
         scratch, release = run.enter_context(allocate(receipt, cgroup))
-        required = max(int(os.environ.get("AKASHA_MEASURE_SCRATCH_MIN_BYTES", 0)),
-                       int(os.environ.get("AKASHA_SPIKE_DISK_RESERVE_BYTES", 0)))
+        required = int(os.environ.get("AKASHA_MEASURE_SCRATCH_MIN_BYTES",
+                                      os.environ.get("AKASHA_SPIKE_DISK_RESERVE_BYTES", 0)))
+        if required < 0:
+            raise ValueError("scratch space requirement must be nonnegative")
         if required and available_bytes(scratch) < required:
             raise ValueError("insufficient space for the planned native scratch and reserve")
         samples = run.enter_context(receipt.open("x", encoding="utf-8"))

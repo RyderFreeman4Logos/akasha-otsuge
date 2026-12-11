@@ -176,8 +176,7 @@ def main():
     publish(state_path, state)
     common = ["systemd-run", "--user", "--quiet", "--wait", "--pipe", "--collect", "-p", "MemorySwapMax=0", "-p", "RuntimeMaxSec=43200"]
     producer_command = common + ["--unit=" + units[0], "-p", "MemoryMax=8589934592", str(data_python), str(prepare), "stream", str(inputs), str(manifest_path)]
-    consumer_command = common + [*scratch_environment(), "--unit=" + units[1], "-p", "MemoryMax=2147483648", "-p", "Environment=AKASHA_SPIKE_PROFILE=high",
-                                 "--setenv=AKASHA_MEASURE_SCRATCH_MIN_BYTES="+str(plan["scratch_bytes"] + plan["free_reserve_bytes"]),
+    consumer_command = common + [*scratch_environment(plan["scratch_bytes"] + plan["free_reserve_bytes"]), "--unit=" + units[1], "-p", "MemoryMax=2147483648", "-p", "Environment=AKASHA_SPIKE_PROFILE=high",
                                  sys.executable, str(observer), str(attempt_dir / "memory.jsonl"), str(run / "probe"),
                                  str(run / "database"), "--resume-load" if args.resume or args.adopt_run else "--load", "/dev/stdin", str(manifest_path)]
     attempt.update(producer_command=producer_command, consumer_command=consumer_command)

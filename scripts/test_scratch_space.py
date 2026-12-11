@@ -17,6 +17,7 @@ class ScratchSpace(unittest.TestCase):
         self.fsid = uuid.uuid4()
         self.fs = self.root / str(self.fsid)
         self.raw_free = 10
+        self.root_flags = 0
         self.files("devinfo/1", missing=0, writeable=1)
         for kind in ("data", "metadata"):
             self.files(f"allocation/{kind}", total_bytes=1000, bytes_used=100,
@@ -25,6 +26,8 @@ class ScratchSpace(unittest.TestCase):
         self.files("allocation/metadata", chunk_size=16)
         (self.fs / "allocation/metadata/dup").mkdir()
         self.enterContext(patch.object(space, "BTRFS_SYSFS", self.root))
+        self.verify_sysfs = space.verify_sysfs
+        self.enterContext(patch.object(space, "verify_sysfs"))
         self.ioctl = self.enterContext(patch.object(space.fcntl, "ioctl", side_effect=self.kernel))
 
     def files(self, group, **values):
@@ -42,7 +45,7 @@ class ScratchSpace(unittest.TestCase):
             struct.pack_into("=QQ", arg, 24, 100 - free, 100)
             return 0
         self.assertEqual(op, 0x81F8943C)
-        return struct.pack("=Q", 256) + bytes(496)
+        return struct.pack("=Q280xQ208x", 256, self.root_flags)
 
     def test_already_allocated_space_and_metadata_exhaustion(self):
         self.assertEqual(space.available_bytes(self.root), 810)
@@ -59,12 +62,12 @@ class ScratchSpace(unittest.TestCase):
         (self.fs / "allocation/data/dup").rename(self.fs / "allocation/data/raid1")
         self.assertEqual(space.available_bytes(self.root), 0)
 
-    def test_multi_device_single_uses_room_on_one_writable_device(self):
+    def test_multi_device_single_excludes_unverified_chunk_placement(self):
         self.files("devinfo/2", missing=0, writeable=1)
-        self.files("allocation/data", total_bytes=200)
-        self.assertEqual(space.available_bytes(self.root), 50)
+        self.files("allocation/data", total_bytes=230)
+        self.assertEqual(space.available_bytes(self.root), 30)
         self.files("devinfo/2", writeable=0)
-        self.assertEqual(space.available_bytes(self.root), self.raw_free)
+        self.assertEqual(space.available_bytes(self.root), 30)
 
     def test_quota_uses_outstanding_reservations_and_applicable_ancestors(self):
         self.files("qgroups", inconsistent=0)
@@ -78,6 +81,11 @@ class ScratchSpace(unittest.TestCase):
             self.assertEqual(space.available_bytes(self.root), 7)
         self.files("qgroups", inconsistent=1)
         with self.assertRaisesRegex(ValueError, "inconsistent"):
+            space.available_bytes(self.root)
+
+    def test_missing_leaf_in_enabled_quota_tree_is_not_unlimited(self):
+        self.files("qgroups", inconsistent=0)
+        with self.assertRaises(FileNotFoundError):
             space.available_bytes(self.root)
 
     def test_unprivileged_quota_probe_honors_every_possible_parent(self):
@@ -115,11 +123,35 @@ class ScratchSpace(unittest.TestCase):
         with self.assertRaises((ValueError, NotADirectoryError)):
             space.overlay_available(fd, proc, Path("/overlay/inside/lower-only"), set(), 100)
 
+    def test_unmasked_kernel_quota_directory_and_read_only_subvolume(self):
+        fs = Path("/sys/fs/btrfs/") / str(self.fsid)
+        mounts = b"1 0 0:2 / /sys ro - sysfs sysfs ro\n"
+        with patch.object(Path, "read_bytes", return_value=mounts):
+            self.verify_sysfs(fs)
+        for masked in (b"2 1 0:3 / /sys ro - tmpfs tmp ro",
+                       f"2 1 0:3 / {fs}/qgroups ro - tmpfs tmp ro".encode()):
+            with patch.object(Path, "read_bytes", return_value=mounts + masked):
+                with self.assertRaisesRegex(ValueError, "Btrfs counter"):
+                    self.verify_sysfs(fs)
+        self.root_flags = 1
+        self.assertEqual(space.available_bytes(self.root), 0)
+
     def test_other_filesystem_uses_its_normal_available_space(self):
         self.ioctl.side_effect = OSError(errno.ENOTTY, "unsupported")
-        stat = space.os.statvfs(self.root)
-        with patch.object(space.os, "fstatvfs", return_value=stat):
-            self.assertEqual(space.available_bytes(self.root), stat.f_frsize * stat.f_bavail)
+        fd = space.os.open(self.root, space.os.O_RDONLY)
+        self.addCleanup(space.os.close, fd)
+        mount = next(line.split()[1] for line in Path(f"/proc/self/fdinfo/{fd}").read_text().splitlines()
+                     if line.startswith("mnt_id:"))
+        stat = space.os.fstatvfs(fd)
+        row = self.root / "mountinfo"
+        row.write_text(f"{mount} 1 0:2 / / rw - ext4 disk rw")
+        self.assertEqual(space.fd_available(fd, self.root, Path("/"), set()), stat.f_frsize * stat.f_bavail)
+        row.write_text(f"{mount} 1 0:2 / / rw - btrfs disk rw")
+        with self.assertRaisesRegex(ValueError, "accounting ioctl unavailable"):
+            space.fd_available(fd, self.root, Path("/"), set())
+        with patch.object(space.os, "fstatvfs") as status:
+            status.return_value.f_flag = space.os.ST_RDONLY
+            self.assertEqual(space.fd_available(fd, self.root, Path("/"), set()), 0)
         self.ioctl.side_effect = PermissionError(errno.EPERM, "denied")
         with self.assertRaises(PermissionError):
             space.available_bytes(self.root)

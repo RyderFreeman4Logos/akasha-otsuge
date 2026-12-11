@@ -191,7 +191,7 @@ def main():
             native_args.append(request['verification_id'])
     else:
         native_args = ['--generation', str(output / 'request.json')]
-    command = ['systemd-run', '--user', '--quiet', '--wait', '--pipe', '--collect', '--unit='+unit, *scratch_environment(),
+    command = ['systemd-run', '--user', '--quiet', '--wait', '--pipe', '--collect', '--unit='+unit, *scratch_environment(disk['reserve_bytes']),
                '-p', f'MemoryMax={(640 if run["profile"] == "low" else 2048)*1024**2}',
                '-p', 'MemorySwapMax=0', '-p', 'LimitNOFILE=8192',
                '-p', f'RuntimeMaxSec={run["seconds"]}',

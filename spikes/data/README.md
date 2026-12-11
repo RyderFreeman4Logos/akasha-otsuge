@@ -49,7 +49,8 @@ must have an `OWNER` marker. Partial transfers are resumed; final names are
 published only after size and SHA-256 validation. Existing final files are
 revalidated. The command reserves 30 GiB of free space. On Btrfs, the preflight
 checks allocated data and metadata headroom, unallocated device bytes, and
-quota limits. Without permission to read quota ancestry, it uses the smallest
+quota limits. For multi-device Btrfs it counts only space in allocated data
+chunks because per-device totals do not establish chunk placement. Without permission to read quota ancestry, it uses the smallest
 headroom of all possible parent groups. On an overlay, the upper directory's
 filesystem ID and inode must match the kernel-visible merged directory in the
 target namespace. A hidden upper, a synthetic overlay filesystem ID, or a

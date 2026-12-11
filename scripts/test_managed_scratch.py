@@ -57,6 +57,7 @@ with allocate(Path(sys.argv[1]), Path(sys.argv[2])) as (payload, release):
         self.assertEqual(observer_identity(observer)["scratch_manager_sha256"], digest(COLLECT))
         self.assertEqual(observer_identity(observer)["space_probe_sha256"], digest(REPO / "spikes/data/scratch_space.py"))
         self.assertEqual(observer_identity(observer)["scratch_environment"], args)
+        self.assertEqual(scratch_environment(16), args + ["--setenv=AKASHA_MEASURE_SCRATCH_MIN_BYTES=16"])
 
     def test_configured_scratch_quota_checked_before_receipt_and_worker(self):
         from spikes import measure
@@ -74,7 +75,7 @@ with allocate(Path(sys.argv[1]), Path(sys.argv[2])) as (payload, release):
                 return group_files[path.name]
             return read_text(path, *args, **kwargs)
 
-        with patch.dict(os.environ, AKASHA_SPIKE_DISK_RESERVE_BYTES="16", AKASHA_MEASURE_SCRATCH_MIN_BYTES="1"), \
+        with patch.dict(os.environ, AKASHA_SPIKE_DISK_RESERVE_BYTES="80", AKASHA_MEASURE_SCRATCH_MIN_BYTES="16"), \
                 patch.object(Path, "read_text", read), patch.object(sys, "argv", ["measure", str(receipt), "false"]), \
                 patch.object(measure, "available_bytes", side_effect=quota) as capacity, \
                 patch.object(measure.subprocess, "Popen") as spawn:

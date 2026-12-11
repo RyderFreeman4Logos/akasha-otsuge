@@ -56,6 +56,24 @@ def daemon_path(root, path, *, existing_directory=False):
     raise ValueError("too many symlinks in daemon storage path")
 
 
+def verify_sysfs(fs):
+    # A masked FSID or quota subtree must never look like quotas are disabled.
+    candidates = []
+    for line in Path("/proc/self/mountinfo").read_bytes().splitlines():
+        before, _, after = line.partition(b" - ")
+        fields = before.split()
+        path = Path(os.fsdecode(fields[4]))
+        if fs.is_relative_to(path):
+            origin = Path(os.fsdecode(fields[3])) / fs.relative_to(path)
+            candidates.append((len(path.parts), origin, after.split()[0]))
+        elif path.is_relative_to(fs):
+            raise ValueError("Btrfs counter subtree is overmounted")
+    depth = max((entry[0] for entry in candidates), default=0)
+    matches = [entry for entry in candidates if entry[0] == depth]
+    if len(matches) != 1 or matches[0][1:] != (Path("/") / fs.relative_to("/sys"), b"sysfs"):
+        raise ValueError("Btrfs counters are not visible in kernel sysfs")
+
+
 def verify_upper(fd, merged):
     stat = merged.stat()
     if (stat.st_ino, os.statvfs(merged).f_fsid) != (os.fstat(fd).st_ino, os.fstatvfs(fd).f_fsid):
@@ -73,6 +91,8 @@ def overlay_available(fd, proc, visible, seen, free):
         if fields[0] != mount_id:
             continue
         kind, _, options = after.split(maxsplit=2)
+        if kind == b"btrfs":
+            raise ValueError("Btrfs accounting ioctl unavailable")
         if kind != b"overlay":
             return free
         def decode(raw):
@@ -132,6 +152,8 @@ def available_bytes(path):
 
 def fd_available(fd, proc, visible, seen):
     stat = os.fstatvfs(fd)
+    if stat.f_flag & os.ST_RDONLY:
+        return 0
     free = stat.f_bavail * stat.f_frsize
     # linux/btrfs.h: BTRFS_IOC_FS_INFO, DEV_INFO and GET_SUBVOL_INFO.
     try:
@@ -140,7 +162,13 @@ def fd_available(fd, proc, visible, seen):
         if exc.errno == errno.ENOTTY:
             return overlay_available(fd, proc, visible, seen, free)
         raise
+    subvolume = fcntl.ioctl(fd, 0x81F8943C, bytes(504))
+    # GET_SUBVOL_INFO exposes the on-disk root flags. A snapshot can be
+    # read-only inside a writable mount and lack statvfs ST_RDONLY.
+    if struct.unpack_from("=Q", subvolume, 288)[0] & 1:
+        return 0
     fs = BTRFS_SYSFS / str(uuid.UUID(bytes=info[16:32]))
+    verify_sysfs(fs)
     devices = list((fs / "devinfo").iterdir())
     if len(devices) != struct.unpack_from("=Q", info, 8)[0]:
         raise ValueError("Btrfs device set changed during scratch preflight")
@@ -175,21 +203,25 @@ def fd_available(fd, proc, visible, seen):
     profiles = {entry.name for entry in data.iterdir() if entry.is_dir()}
     if len(devices) == 1 and profiles == {"dup"}:
         unallocated //= 2
-    elif profiles != {"single"}:
-        # Physical bytes across devices do not prove a writable RAID stripe.
+    elif len(devices) != 1 or profiles != {"single"}:
+        # Per-device totals alone cannot establish usable chunk placement on
+        # multiple devices, even for a single-profile data block group.
         unallocated = 0
     free = min(free, group_free(data) + unallocated)
 
     groups = fs / "qgroups"
-    if groups.is_dir():
+    # The kernel creates the qgroups directory when enabling quotas. Enumerate
+    # the verified FSID directory so permission and other I/O errors propagate.
+    if groups in fs.iterdir():
         if read_int(groups, "inconsistent"):
             raise ValueError("Btrfs quota counters are inconsistent")
-        subvolume = struct.unpack_from("=Q", fcntl.ioctl(fd, 0x81F8943C, bytes(504)))[0]
-        leaf = groups / f"0_{subvolume}"
-        limits = quota_free(leaf) if leaf.is_dir() else []
+        subvolume_id = struct.unpack_from("=Q", subvolume)[0]
+        leaf = groups / f"0_{subvolume_id}"
+        limits = quota_free(leaf)
         # The kernel exposes counters in sysfs but not ancestry. Ask for
         # the applicable ancestors only when a higher-level group is limited.
-        higher = [q for q in groups.glob("[1-9]*_*") if read_int(q, "limit_flags") & 3]
+        higher = [q for q in groups.iterdir() if re.fullmatch(r"[1-9][0-9]*_[0-9]+", q.name)
+                  and read_int(q, "limit_flags") & 3]
         if higher:
             try:
                 output = subprocess.check_output(
@@ -205,7 +237,7 @@ def fd_available(fd, proc, visible, seen):
                 return min([free, *limits])
             ids = [line.split()[0] for line in output.splitlines()
                    if line.lstrip()[:1].isdigit()]
-            if f"0/{subvolume}" not in ids:
+            if f"0/{subvolume_id}" not in ids:
                 raise ValueError("Btrfs quota ancestry could not be verified")
             for group_id in ids:
                 level, number = group_id.split("/")
