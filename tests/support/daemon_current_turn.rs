@@ -1020,6 +1020,21 @@ fn resolved_grill_question_correction_keeps_sibling_roles_in_scope() {
 
     let current = daemon.cli(&["grill", "answers", "discussion"]);
     let group = &current["data"]["correction_groups"][0];
+    let projected = daemon.cli(&["grill", "answers", "discussion", "--correction-group", "q1"]);
+    assert_eq!(&projected, group);
+    assert_eq!(
+        command_error(
+            &daemon,
+            &[
+                "grill",
+                "answers",
+                "discussion",
+                "--correction-group",
+                "missing"
+            ]
+        ),
+        "GRILL_ANSWER_NOT_FOUND"
+    );
     assert_eq!(group["question_id"], "q1");
     assert_eq!(group["targets"][0]["revision"], receipt["revision"]);
     assert_eq!(group["targets"][1]["revision"], rev(2));
@@ -1059,7 +1074,17 @@ fn resolved_grill_question_correction_keeps_sibling_roles_in_scope() {
         correct_group(&other, "other-question")["error"]["code"],
         "REVISION_CONFLICT"
     );
-    let applied = correct_group(group, "group-q1");
+    let applied = daemon.cli(&[
+        "decision",
+        "correct",
+        turn,
+        "--grill-group",
+        &projected.to_string(),
+        "--claim",
+        group_claim,
+        "--idempotency-key",
+        "group-q1",
+    ]);
     let saved = &applied["data"];
     assert_eq!(saved["sync_state"], "succeeded", "{applied}");
     assert_eq!(saved["targets"].as_array().unwrap().len(), 2);
@@ -1148,6 +1173,13 @@ fn resolved_grill_question_correction_keeps_sibling_roles_in_scope() {
     );
 
     daemon.cli(&["access", "revoke"]);
+    assert_eq!(
+        command_error(
+            &daemon,
+            &["grill", "answers", "discussion", "--correction-group", "q1"]
+        ),
+        "READ_DENIED"
+    );
     assert_eq!(
         correct_group(group, "group-q1")["error"]["code"],
         "READ_DENIED"

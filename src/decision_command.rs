@@ -102,12 +102,55 @@ pub(super) async fn finish(
             response["error"]["message"] = json!(ipc::INDEX_NOT_READY_HELP);
         }
     }
+    if let ["grill", "answers", job, "--correction-group", question] = command
+        && response.get("error").is_none()
+    {
+        return Ok((
+            select_correction_group(&response["data"], job, question)?,
+            0,
+        ));
+    }
     outcome(response)
+}
+
+fn select_correction_group(data: &Value, job: &str, question: &str) -> Result<Value> {
+    let groups = data["correction_groups"]
+        .as_array()
+        .ok_or(Error("PROTOCOL_INVALID"))?;
+    let mut matches = groups.iter().filter(|g| g["question_id"] == question);
+    let value = matches.next().ok_or(Error("GRILL_ANSWER_NOT_FOUND"))?;
+    let group: akasha_otsuge::grill::CorrectionGroup =
+        serde_json::from_value(value.clone()).map_err(|_| Error("PROTOCOL_INVALID"))?;
+    if matches.next().is_some() || group.job_id != job || !(2..=3).contains(&group.targets.len()) {
+        return Err(Error("PROTOCOL_INVALID"));
+    }
+    if serde_json::to_value(group)? != *value {
+        return Err(Error("PROTOCOL_INVALID"));
+    }
+    Ok(value.clone())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn projection_rejects_malformed_or_duplicate_groups() {
+        let target = json!({"role":"expert","memory_id":"m","revision":1,"claim":"x"});
+        let group = json!({"job_id":"job","question_id":"q","targets":[target,target]});
+        for invalid in [
+            json!([group, group]),
+            json!([{"job_id":"job","question_id":"q","targets":{}}]),
+            json!([{"job_id":"job","question_id":"q","targets":[["expert","m",1,"x"],target]}]),
+        ] {
+            assert_eq!(
+                select_correction_group(&json!({"correction_groups":invalid}), "job", "q")
+                    .unwrap_err()
+                    .0,
+                "PROTOCOL_INVALID"
+            );
+        }
+    }
 
     #[test]
     fn busy_exit_distinguishes_admission_from_a_terminal_job() {

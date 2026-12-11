@@ -36,7 +36,7 @@ Commands:
   extract run PLAN_JSON --idempotency-key ID
   grill run PLAN_JSON --idempotency-key ID
   grill start INVOCATION_ID [--project PROJECT] [--question TEXT] --idempotency-key ID
-  grill answers JOB_ID
+  grill answers JOB_ID [--correction-group QUESTION_ID]
   grill choose JOB_ID QUESTION_ID expert|reviewer --reason TEXT --idempotency-key ID
   grill resume JOB_ID --idempotency-key ID
   index sync --idempotency-key ID
@@ -483,9 +483,11 @@ async fn execute(args: Vec<std::ffi::OsString>) -> Result<u8> {
                 .into(),
             })
         }
-        ["grill", "answers", id] => Some(Command::GrillAnswers {
-            job_id: (*id).into(),
-        }),
+        ["grill", "answers", id] | ["grill", "answers", id, "--correction-group", _] => {
+            Some(Command::GrillAnswers {
+                job_id: (*id).into(),
+            })
+        }
         ["decision", "correct", invocation, first, rest @ ..] => {
             let group_only = *first == "--grill-group"
                 && rest.first().is_some_and(|value| !value.starts_with("--"));
