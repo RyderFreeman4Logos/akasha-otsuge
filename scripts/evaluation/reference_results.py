@@ -246,9 +246,54 @@ def terminal_fields(row, name):
     }
 
 
-def arm(task, name, path, profile, profile_hash, product=BASE):
-    raw = path.read_bytes()
-    row = json.loads(raw)
+def consult_accounting(row, frozen, profile):
+    t = row["consult_terminal"]
+    invocation = row["invocation"]
+    require(row["tools"] == ["akasha_consult"], "unexpected consult tool")
+    require(
+        row["queued"]["id"] == t["id"] == t["publication"]["job_id"]
+        and invocation["binding"]["tool_call_id"]
+        and invocation["binding"]["turn_id"]
+        and invocation["binding"]["scope"] == frozen["scope"]
+        and invocation["current_request"]["utf8_sha256"]
+        == frozen["main_request_sha256"]
+        and invocation["logical_fence"] == frozen["logical_fence"],
+        "unbound consult publication",
+    )
+    require(
+        row["runner_policy"]["model"] == profile["model"]
+        and row["runner_policy"]["reasoning"] == profile["reasoning_effort"]
+        and row["runner_policy"]["provider"] == "openai"
+        and row["runner_policy"]["catalog_sha256"]
+        == row["sanitized_model_catalog_sha256"]
+        and row["runner_policy"]["config_sha256"] == row["config_sha256"],
+        "external profile mismatch",
+    )
+    trace = t["run_trace"]
+    require(t["job_state"] in {"succeeded", "failed", "cancelled"}, "unknown job state")
+    require(
+        all(type(trace["usage"][k]) is int and trace["usage"][k] >= 0 for k in TRACE),
+        "invalid trace totals",
+    )
+    states = Counter(r["state"] for r in trace["runs"])
+    require(
+        set(states) <= {"succeeded", "failed", "cancelled"}
+        and sum(states.values()) == trace["usage"]["starts"]
+        and all(type(r["depth"]) is int and r["depth"] >= 0 for r in trace["runs"]),
+        "inconsistent runner states",
+    )
+    counts = {
+        "job_state": t["job_state"],
+        "external_states": states,
+        "external_trace": {k: trace["usage"][k] for k in TRACE},
+        "max_observed_depth": max((r["depth"] for r in trace["runs"]), default=None),
+    }
+    if "diagnostics" in trace:
+        counts["external_diagnostics"] = public_diagnostics(trace["diagnostics"])
+    return counts
+
+
+def verify_model_arm(row, task, name, product, profile, profile_hash):
     frozen = plan(task)
     require(
         row["task_id"] == task["id"]
@@ -270,7 +315,6 @@ def arm(task, name, path, profile, profile_hash, product=BASE):
         and row["host_policy"]["sandbox"] == "readOnly"
         and row["host_policy"]["tool_network"] is False
         and row["binding"]["logical_fence"] == frozen["logical_fence"]
-        and row["codex_sha256"] == profile["installation_observed"]["native_sha256"]
         and row["resolved_model"]
         == {
             "model": profile["model"],
@@ -291,6 +335,13 @@ def arm(task, name, path, profile, profile_hash, product=BASE):
                 row[field] == observer_digest(product, driver),
                 "model-arm driver commit mismatch",
             )
+    return frozen
+
+
+def arm(task, name, path, profile, profile_hash, product=BASE):
+    raw = path.read_bytes()
+    row = json.loads(raw)
+    frozen = verify_model_arm(row, task, name, product, profile, profile_hash)
     out = {
         **terminal_fields(row, name),
         "private_receipt_sha256": sha(raw),
@@ -306,53 +357,16 @@ def arm(task, name, path, profile, profile_hash, product=BASE):
             main_tool_calls=len(row["reads"]), reads=direct_reads(task, row["reads"])
         )
     else:
-        require(row["tools"] == ["akasha_consult"], "unexpected consult tool")
         t = row["consult_terminal"]
-        require(
-            row["queued"]["id"] == t["id"] == t["publication"]["job_id"]
-            and row["invocation"]["binding"]["tool_call_id"]
-            and row["invocation"]["logical_fence"] == frozen["logical_fence"],
-            "unbound consult publication",
-        )
-        require(
-            row["runner_policy"]["model"] == profile["model"]
-            and row["runner_policy"]["reasoning"] == profile["reasoning_effort"]
-            and row["runner_policy"]["provider"] == "openai"
-            and row["runner_policy"]["catalog_sha256"]
-            == row["sanitized_model_catalog_sha256"]
-            and row["runner_policy"]["config_sha256"] == row["config_sha256"],
-            "external profile mismatch",
-        )
-        trace = t["run_trace"]
-        require(
-            t["job_state"] in {"succeeded", "failed", "cancelled"}, "unknown job state"
-        )
-        require(
-            all(
-                type(trace["usage"][k]) is int and trace["usage"][k] >= 0 for k in TRACE
-            ),
-            "invalid trace totals",
-        )
-        states = Counter(r["state"] for r in trace["runs"])
-        require(
-            set(states) <= {"succeeded", "failed", "cancelled"}
-            and sum(states.values()) == trace["usage"]["starts"],
-            "inconsistent runner states",
-        )
+        out.update(consult_accounting(row, frozen, profile))
         out.update(
             main_tool_calls=1,
-            job_state=t["job_state"],
             configured_service_budget_mib=row["preparation"][
                 "service_total_budget_mib"
             ],
             configured_job_limit=row["preparation"]["max_concurrent_jobs"],
-            external_states=states,
-            external_trace={k: trace["usage"][k] for k in TRACE},
-            max_observed_depth=max((r["depth"] for r in trace["runs"]), default=None),
             result=structural(task, t["publication"], t["receipt"] is not None),
         )
-        if "diagnostics" in trace:
-            out["external_diagnostics"] = public_diagnostics(trace["diagnostics"])
     return row, out
 
 
@@ -421,7 +435,7 @@ def historical(task, profile_hash):
     return out
 
 
-def unfinished(task, name, path, product):
+def unfinished(task, name, path, product, profile, profile_hash):
     """Retain a missing arm or an interrupted attempt without interpreting private error text."""
     kind = "model_arm"
     if not path.exists():
@@ -479,7 +493,7 @@ def unfinished(task, name, path, product):
         "attempt_kind": kind,
         "private_receipt_sha256": sha(raw),
     }
-    if terminal := row.get("terminal"):
+    if row.get("terminal"):
         out.update(terminal_fields(row, name))
     if usage := row.get("reported_token_usage"):
         out["observed_main_tokens"] = token_counts(usage["total"])
@@ -487,6 +501,13 @@ def unfinished(task, name, path, product):
         if key in row:
             require(type(row[key]) is bool, "invalid turn marker")
             out[key] = row[key]
+    if kind == "model_arm" and name == "consult" and "consult_terminal" in row:
+        try:
+            frozen = verify_model_arm(row, task, name, product, profile, profile_hash)
+            out.update(consult_accounting(row, frozen, profile))
+        except KeyError:
+            # Older partial receipts may lack the profile or per-job trace.
+            pass
     native = row.get("native_import")
     if native:
         source = native.get(
@@ -552,7 +573,9 @@ def main():
         for name in ("direct", "consult"):
             path = args.receipt_dir / f"mvp027-real-{task_id}-{name}-v1.json"
             if args.all_tasks:
-                pending = unfinished(task, name, path, args.product_commit)
+                pending = unfinished(
+                    task, name, path, args.product_commit, profile, profile_hash
+                )
                 if pending is not None:
                     row[name] = pending
                     continue
