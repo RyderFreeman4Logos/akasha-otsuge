@@ -140,6 +140,27 @@ pub struct Status {
     discarding: bool,
 }
 
+fn publication_key(generation: &str) -> RecordKey {
+    RecordKey {
+        kind: RecordKind::State,
+        id: format!("search/native-publication/{}", hash(generation.as_bytes())),
+    }
+}
+
+type NativePublication = std::collections::BTreeMap<String, (u64, String)>;
+
+pub(crate) fn publication(
+    storage: &Storage,
+    generation: &str,
+) -> Result<Option<NativePublication>> {
+    match storage.current(&publication_key(generation))? {
+        Some(row) if storage.locally_written(row.commit_seq)? => {
+            Ok(Some(serde_json::from_str(&row.content)?))
+        }
+        _ => Ok(None),
+    }
+}
+
 fn pending_key() -> RecordKey {
     RecordKey {
         kind: RecordKind::State,
@@ -263,6 +284,41 @@ pub struct Index {
     vector: tokio::sync::Mutex<Option<Arc<vector::VectorIndex>>>,
 }
 impl IndexOwner {
+    async fn manifest(
+        table: &Table,
+        authorize: &(impl Fn() -> Result<()> + Sync),
+    ) -> Result<(u64, String)> {
+        use sha2::{Digest, Sha256};
+        let dataset = table
+            .dataset()
+            .ok_or_else(|| error("INDEX_CORRUPT"))?
+            .get()
+            .await
+            .map_err(index_error)?;
+        let location = dataset.manifest_location();
+        let store = dataset.object_store(None).await.map_err(index_error)?;
+        let reader = store.open(&location.path).await.map_err(index_error)?;
+        let size = reader.size().await.map_err(index_error)?;
+        let mut digest = Sha256::new();
+        for start in (0..size).step_by(65536) {
+            authorize()?;
+            digest.update(
+                reader
+                    .get_range(start..start.saturating_add(65536).min(size))
+                    .await
+                    .map_err(index_error)?,
+            );
+        }
+        Ok((
+            location.version,
+            digest
+                .finalize()
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect(),
+        ))
+    }
+
     // The daemon holds exclusive cache ownership before discarding any old native table.
     pub(crate) async fn finish_retirement(
         &self,
@@ -270,20 +326,59 @@ impl IndexOwner {
         config_generation: u64,
         authorize: &(impl Fn() -> Result<()> + Sync),
     ) -> Result<()> {
-        let published = status(storage)?.generation;
-        if pending_rebuild(storage)?.is_none_or(|p| p.generation != published) {
+        let row = storage
+            .current(&state_key())?
+            .ok_or_else(|| error("INDEX_NOT_READY"))?;
+        let published: Status = serde_json::from_str(&row.content)?;
+        validate_progress(storage, &published)?;
+        if !storage.locally_written(row.commit_seq)?
+            || pending_rebuild(storage)?.is_none_or(|p| p.generation != published.generation)
+        {
             return Err(error("INDEX_NOT_READY"));
         }
-        let current = table_name(&published);
-        let vector_table =
-            active_vector(storage)?.map(|v| format!("memory_vector_{}", v.generation));
-        for name in self
+        let current = table_name(&published.generation);
+        let vector = active_vector(storage)?;
+        let vector_table = vector
+            .as_ref()
+            .map(|v| format!("memory_vector_{}", v.generation));
+        let proof =
+            publication(storage, &published.generation)?.ok_or_else(|| error("INDEX_NOT_READY"))?;
+        if proof.len() != 1 + usize::from(vector_table.is_some()) {
+            return Err(error("INDEX_CORRUPT"));
+        }
+        let names = self
             .connection
             .table_names()
             .execute()
             .await
-            .map_err(index_error)?
-        {
+            .map_err(index_error)?;
+        // Recovery may follow an unclean stop long after the pre-publication file check.
+        for name in std::iter::once(&current).chain(&vector_table) {
+            authorize()?;
+            if !names.contains(name) {
+                return Err(error("INDEX_MISSING"));
+            }
+            let table = self
+                .connection
+                .open_table(name)
+                .execute()
+                .await
+                .map_err(index_error)?;
+            if proof.get(name) != Some(&Self::manifest(&table, authorize).await?) {
+                return Err(error("INDEX_CORRUPT"));
+            }
+            let expected = match &vector {
+                Some(active) if name != &current => {
+                    vector::published_rows(storage, &active.generation)?
+                }
+                _ => published.indexed_rows,
+            };
+            if table.count_rows(None).await.map_err(index_error)? != expected {
+                return Err(error("INDEX_CORRUPT"));
+            }
+            Index::check_table_files(&table, authorize).await?;
+        }
+        for name in names {
             let derived = name == TABLE
                 || [format!("{TABLE}_"), "memory_vector_".into()]
                     .iter()
@@ -362,62 +457,70 @@ impl Index {
         &self,
         authorize: &(impl Fn() -> Result<()> + Sync),
     ) -> Result<()> {
-        use lance::index::DatasetIndexExt;
         let vector = self.vector.lock().await.clone();
         for table in std::iter::once(&self.table).chain(vector.as_ref().map(|v| &v.table)) {
+            Self::check_table_files(table, authorize).await?;
+        }
+        Ok(())
+    }
+
+    async fn check_table_files(
+        table: &Table,
+        authorize: &(impl Fn() -> Result<()> + Sync),
+    ) -> Result<()> {
+        use lance::index::DatasetIndexExt;
+        authorize()?;
+        let dataset = table
+            .dataset()
+            .ok_or_else(|| error("INDEX_CORRUPT"))?
+            .get()
+            .await
+            .map_err(index_error)?;
+        let store = dataset.object_store(None).await.map_err(index_error)?;
+        for fragment in dataset.iter_fragments() {
             authorize()?;
-            let dataset = table
-                .dataset()
-                .ok_or_else(|| error("INDEX_CORRUPT"))?
-                .get()
-                .await
-                .map_err(index_error)?;
-            let store = dataset.object_store(None).await.map_err(index_error)?;
-            for fragment in dataset.iter_fragments() {
-                authorize()?;
-                if fragment.deletion_file.is_some()
-                    || fragment
-                        .referenced_lance_files()
-                        .any(|f| f.base_id.is_some())
-                {
-                    let fragment = dataset
-                        .get_fragment(fragment.id as usize)
-                        .ok_or_else(|| error("INDEX_CORRUPT"))?;
-                    fragment.validate().await.map_err(index_error)?;
-                }
-                for file in fragment
+            if fragment.deletion_file.is_some()
+                || fragment
                     .referenced_lance_files()
-                    .filter(|f| f.base_id.is_none())
-                {
-                    authorize()?;
-                    let size = store
-                        .size(&dataset.data_dir().join(file.path.as_str()))
-                        .await
-                        .map_err(index_error)?;
-                    if file.file_size_bytes.get().is_some_and(|n| n.get() != size) {
-                        return Err(error("INDEX_CORRUPT"));
-                    }
-                }
-            }
-            for segment in dataset.load_indices().await.map_err(index_error)?.iter() {
-                authorize()?;
-                let files = segment
-                    .files
-                    .as_ref()
+                    .any(|f| f.base_id.is_some())
+            {
+                let fragment = dataset
+                    .get_fragment(fragment.id as usize)
                     .ok_or_else(|| error("INDEX_CORRUPT"))?;
-                if segment.base_id.is_some() {
+                fragment.validate().await.map_err(index_error)?;
+            }
+            for file in fragment
+                .referenced_lance_files()
+                .filter(|f| f.base_id.is_none())
+            {
+                authorize()?;
+                let size = store
+                    .size(&dataset.data_dir().join(file.path.as_str()))
+                    .await
+                    .map_err(index_error)?;
+                if file.file_size_bytes.get().is_some_and(|n| n.get() != size) {
                     return Err(error("INDEX_CORRUPT"));
                 }
-                let directory = dataset.indices_dir().join(segment.uuid.to_string());
-                for file in files {
-                    authorize()?;
-                    let size = store
-                        .size(&directory.clone().join(file.path.as_str()))
-                        .await
-                        .map_err(index_error)?;
-                    if size != file.size_bytes {
-                        return Err(error("INDEX_CORRUPT"));
-                    }
+            }
+        }
+        for segment in dataset.load_indices().await.map_err(index_error)?.iter() {
+            authorize()?;
+            let files = segment
+                .files
+                .as_ref()
+                .ok_or_else(|| error("INDEX_CORRUPT"))?;
+            if segment.base_id.is_some() {
+                return Err(error("INDEX_CORRUPT"));
+            }
+            let directory = dataset.indices_dir().join(segment.uuid.to_string());
+            for file in files {
+                authorize()?;
+                let size = store
+                    .size(&directory.clone().join(file.path.as_str()))
+                    .await
+                    .map_err(index_error)?;
+                if size != file.size_bytes {
+                    return Err(error("INDEX_CORRUPT"));
                 }
             }
         }
@@ -503,6 +606,16 @@ impl Index {
             }
             return Ok(pending);
         }
+        Self::fresh_rebuild(storage, id, config_generation, authorize).await
+    }
+
+    pub(crate) async fn fresh_rebuild(
+        storage: &Storage,
+        id: &str,
+        config_generation: u64,
+        authorize: &(impl Fn() -> Result<()> + Sync),
+    ) -> Result<Status> {
+        let published = status(storage)?.generation;
         let suffix = hash(&serde_json::to_vec(&("rebuild", published, id))?);
         let progress = empty_progress(format!("{GENERATION}-{suffix}"));
         save_pending(storage, config_generation, Some(&progress), authorize).await?;
@@ -617,6 +730,7 @@ impl Index {
     }
 
     pub(crate) async fn publish_rebuild(
+        owner: &IndexOwner,
         storage: &Storage,
         progress: &Status,
         config_generation: u64,
@@ -634,6 +748,26 @@ impl Index {
         {
             return Err(error("INDEX_NOT_READY"));
         }
+        let mut proof = std::collections::BTreeMap::new();
+        let lexical = table_name(&pending.generation);
+        let vector = vector::active_vector_for(storage, &pending.generation)?
+            .map(|v| format!("memory_vector_{}", v.generation));
+        for name in std::iter::once(lexical).chain(vector) {
+            authorize()?;
+            let table = owner
+                .connection
+                .open_table(&name)
+                .execute()
+                .await
+                .map_err(index_error)?;
+            proof.insert(name, IndexOwner::manifest(&table, authorize).await?);
+        }
+        let key = publication_key(&pending.generation);
+        let witness = Change {
+            expected_revision: storage.current(&key)?.map(|r| r.commit_seq),
+            key,
+            content: serde_json::to_string(&proof)?,
+        };
         pending.candidate_vector = None;
         #[cfg(test)]
         crate::storage::crash_tests::checkpoint("rebuild-before-activation");
@@ -642,7 +776,7 @@ impl Index {
             state_key(),
             config_generation,
             &pending,
-            vec![],
+            vec![witness],
             authorize,
         )
         .await?;
