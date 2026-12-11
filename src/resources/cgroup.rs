@@ -134,23 +134,30 @@ impl Group {
         })
     }
 
-    fn set(&self, high: u64, maximum: u64) -> io::Result<()> {
-        // Raise max first; lower high first. Callers already proved usage fits.
-        if ceiling(&self.maximum)?.is_some_and(|old| maximum > old) {
+    fn set(&self, high: u64, maximum: u64) -> Result<bool, LimitError> {
+        let old_max = ceiling(&self.maximum)?;
+        let raise_max = old_max.is_some_and(|old| maximum > old);
+        if raise_max {
             self.maximum
                 .write_all_at(maximum.to_string().as_bytes(), 0)?;
         }
         if ceiling(&self.high)? != Some(high) {
+            if number(&self.current)? > high {
+                return Ok(false);
+            }
             self.high.write_all_at(high.to_string().as_bytes(), 0)?;
         }
-        if ceiling(&self.maximum)? != Some(maximum) {
+        if !raise_max && old_max != Some(maximum) {
+            if number(&self.current)? > high {
+                return Ok(false);
+            }
             self.maximum
                 .write_all_at(maximum.to_string().as_bytes(), 0)?;
         }
         if ceiling(&self.high)? != Some(high) || ceiling(&self.maximum)? != Some(maximum) {
-            return Err(invalid());
+            return Err(LimitError::Readback);
         }
-        Ok(())
+        Ok(true)
     }
 }
 
@@ -200,6 +207,7 @@ impl LimitError {
 pub(super) struct Managed {
     unit: String,
     bus: Option<zbus::Connection>,
+    confirmed_scope_total: Option<u64>,
     root: Group,
     daemon: Group,
     runner: Group,
@@ -242,7 +250,7 @@ impl Managed {
                 if path.file_name().is_some_and(|name| name == unit.as_str())
                     && path.metadata()?.uid() == rustix::process::geteuid().as_raw()
                 {
-                    let group = Group::open(path, OFlags::RDONLY)?;
+                    let group = Group::open(path, OFlags::RDWR)?;
                     file(&group.directory, "cgroup.kill", OFlags::WRONLY)?;
                     break group;
                 }
@@ -280,6 +288,7 @@ impl Managed {
             Ok(Self {
                 unit,
                 bus: Some(bus),
+                confirmed_scope_total: None,
                 root,
                 daemon,
                 runner,
@@ -302,7 +311,19 @@ impl Managed {
         ]
     }
 
-    fn set_scope_total(&mut self, total: u64) -> Result<(), LimitError> {
+    fn set_scope_total(&mut self, total: u64) -> Result<bool, LimitError> {
+        let high = ceiling(&self.root.high)?;
+        let max = ceiling(&self.root.maximum)?;
+        if self.confirmed_scope_total == Some(total) && high == Some(total) && max == Some(total) {
+            return Ok(true);
+        }
+        self.confirmed_scope_total = None;
+        // Enforce a decrease at the checked kernel write, before waiting for systemd.
+        if (high.is_none_or(|old| total < old) || max.is_none_or(|old| total < old))
+            && !self.root.set(total, total)?
+        {
+            return Ok(false);
+        }
         // Use the manager connection opened before delegation, including when the old scope is full.
         let result = tokio::runtime::Handle::current().block_on(async {
             tokio::time::timeout(MANAGER_TIMEOUT, async {
@@ -323,7 +344,8 @@ impl Managed {
         if ceiling(&self.root.high)? != Some(total) || ceiling(&self.root.maximum)? != Some(total) {
             return Err(LimitError::Readback);
         }
-        Ok(())
+        self.confirmed_scope_total = Some(total);
+        Ok(true)
     }
 
     pub(super) fn apply(&mut self, limits: MemoryLimits, drained: bool) -> Result<(), LimitError> {
@@ -360,16 +382,16 @@ impl Managed {
         let raise_root = ceiling(&self.root.maximum)?.is_some_and(|old| total > old);
         // A failed call may have reached the manager even when its reply or kernel readback failed.
         self.effective = None;
-        if raise_root {
-            self.set_scope_total(total)?;
+        if raise_root && !self.set_scope_total(total)? {
+            return Ok(());
         }
-        self.daemon.set(daemon_high, daemon_max)?;
-        self.runner.set(runner_high, runner_max)?;
-        if !raise_root {
-            if number(&self.root.current)? > total {
-                return Ok(());
-            }
-            self.set_scope_total(total)?;
+        if !self.daemon.set(daemon_high, daemon_max)?
+            || !self.runner.set(runner_high, runner_max)?
+        {
+            return Ok(());
+        }
+        if !raise_root && !self.set_scope_total(total)? {
+            return Ok(());
         }
         self.effective = Some(limits);
         Ok(())
@@ -559,5 +581,39 @@ impl Kernel {
                 json!({"available":false,"complete":false,"enforced":false,"error":self.error.unwrap_or("CGROUP_UNAVAILABLE")})
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn counter(n: u64) -> File {
+        let field: File =
+            rustix::fs::memfd_create(c"scope-limit-test", rustix::fs::MemfdFlags::CLOEXEC)
+                .unwrap()
+                .into();
+        field.write_all_at(n.to_string().as_bytes(), 0).unwrap();
+        field
+    }
+
+    #[test]
+    fn child_with_new_charges_defers_lower_limits() {
+        let group = Group {
+            path: PathBuf::new(),
+            directory: counter(0),
+            current: counter(8500),
+            peak: None,
+            high: counter(9000),
+            maximum: counter(9900),
+            events: counter(0),
+        };
+        assert!(!group.set(8000, 9000).unwrap());
+        assert_eq!(ceiling(&group.high).unwrap(), Some(9000));
+        assert_eq!(ceiling(&group.maximum).unwrap(), Some(9900));
+        group.current.write_all_at(b"7000", 0).unwrap();
+        assert!(group.set(8000, 9000).unwrap());
+        assert_eq!(ceiling(&group.high).unwrap(), Some(8000));
+        assert_eq!(ceiling(&group.maximum).unwrap(), Some(9000));
     }
 }

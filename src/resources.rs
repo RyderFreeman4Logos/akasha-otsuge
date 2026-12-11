@@ -251,6 +251,7 @@ impl Resources {
     }
 
     pub(crate) async fn apply_kernel(&self, limits: crate::config::MemoryLimits, drained: bool) {
+        let _admission = self.admission.lock().await;
         let mut kernel = self.kernel.clone().lock_owned().await;
         if kernel.managed.is_none() {
             return;
@@ -403,16 +404,16 @@ impl Resources {
         };
         let kernel = self.kernel.clone().lock_owned().await;
         let group = if kernel.managed.is_some() {
-            tokio::task::spawn_blocking(move || {
-                kernel
-                    .managed
-                    .as_ref()
-                    .map(|managed| managed.runner(id).map(Arc::new))
-                    .transpose()
-            })
-            .await
-            .ok()?
-            .ok()?
+            Some(
+                tokio::task::spawn_blocking(move || {
+                    if !kernel.ready(limits) {
+                        return None;
+                    }
+                    kernel.managed.as_ref()?.runner(id).ok().map(Arc::new)
+                })
+                .await
+                .ok()??,
+            )
         } else {
             None
         };
