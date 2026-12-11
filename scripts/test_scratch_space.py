@@ -79,8 +79,10 @@ class ScratchSpace(unittest.TestCase):
         self.files("qgroups/1_5", limit_flags=2, exclusive=90, max_exclusive=100,
                    rsv_data=1, rsv_meta_pertrans=1, rsv_meta_prealloc=1)
         self.files("qgroups/1_6", limit_flags=2)
-        with patch.object(space.subprocess, "check_output", return_value="0/256 80 0 1/5 subvolume\n1/5 80 0 - <1 member group>"):
-            self.assertEqual(space.available_bytes(self.root), 7)
+        for empty in ("-", "---"):
+            report = f"0/256 80 0 1/5 subvolume\n1/5 80 0 {empty} <1 member group>"
+            with patch.object(space.subprocess, "check_output", return_value=report):
+                self.assertEqual(space.available_bytes(self.root), 7)
         self.files("qgroups", inconsistent=1)
         with self.assertRaisesRegex(ValueError, "inconsistent"):
             space.available_bytes(self.root)
@@ -194,7 +196,8 @@ class ScratchSpace(unittest.TestCase):
         stat = space.os.fstatvfs(fd)
         row = self.root / "mountinfo"
         row.write_text(f"{mount} 1 0:2 / / rw - ext4 disk rw")
-        self.assertEqual(space.fd_available(fd, self.root, Path("/"), set()), stat.f_frsize * stat.f_bavail)
+        with patch.object(space.os, "fstatvfs", return_value=stat):
+            self.assertEqual(space.fd_available(fd, self.root, Path("/"), set()), stat.f_frsize * stat.f_bavail)
         row.write_text(f"{mount} 1 0:2 / / rw - btrfs disk rw")
         with self.assertRaisesRegex(ValueError, "accounting ioctl unavailable"):
             space.fd_available(fd, self.root, Path("/"), set())

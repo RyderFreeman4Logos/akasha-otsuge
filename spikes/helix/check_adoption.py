@@ -8,7 +8,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from import_corpus import OWNER, adopt_database
+from import_corpus import OWNER, adopt_database, check_resume_space
 from run_case import digest, process_identity, publish
 
 
@@ -23,14 +23,28 @@ class Adoption(unittest.TestCase):
             (directory / "OWNER").write_text(OWNER)
             (directory / "probe").write_bytes(directory.name.encode())
         (self.source / "database").mkdir()
-        publish(self.source / "database/import-progress.json", {"completed": 32, "total": 1057})
+        self.corpus = {"documents": 1057, "indexed_body_utf8_bytes": 100}
+        publish(self.source / "database/import-progress.json",
+                {"phase": "import", "manifest_sha256": "manifest", "content_bytes": 32,
+                 "completed": 32, "durable_documents": 32, "total": 1057})
         identity = dict(input="verified-input", manifest_sha256="manifest", preparer_sha256="source",
-                        data_python="python", disk_plan={"reserve": 30 * 1024**3})
+                        data_python="python", disk_plan={"authority_bytes": 100, "free_reserve_bytes": 30})
         self.old = dict(identity=identity, binary_sha256=digest(self.source / "probe"), attempts=[],
                         controller={"pid": 2147483647, "start_ticks": "0"}, phase="failed")
         publish(self.source / "state.json", self.old)
         self.state = dict(identity=identity, binary_sha256=digest(self.run / "probe"), attempts=[],
                           controller=process_identity(os.getpid()), phase="prepared")
+
+    def test_remaining_authority_budget_checked_before_transfer(self):
+        with patch("import_corpus.available_bytes", return_value=97), self.assertRaisesRegex(ValueError, "headroom"):
+            adopt_database(self.run, self.state, self.corpus, self.source)
+        self.assertTrue((self.source / "database").is_dir())
+        self.assertFalse((self.run / "origin-progress.json").exists())
+        with patch("import_corpus.available_bytes", return_value=98):
+            check_resume_space(self.source / "database", self.state["identity"], self.corpus)
+        publish(self.source / "database/import-progress.json", {"manifest_sha256": "other", "content_bytes": 100})
+        with patch("import_corpus.available_bytes", return_value=129), self.assertRaisesRegex(ValueError, "headroom"):
+            check_resume_space(self.source / "database", self.state["identity"], self.corpus)
 
     def verify_transfer(self):
         self.assertFalse((self.source / "database").exists())
@@ -39,7 +53,7 @@ class Adoption(unittest.TestCase):
         self.assertTrue(json.loads((self.run / "state.json").read_text())["adoption"]["complete"])
 
     def test_transfer_preserves_origin_receipts(self):
-        adopt_database(self.run, self.state, self.source)
+        adopt_database(self.run, self.state, self.corpus, self.source)
         self.verify_transfer()
 
     def test_resume_before_and_after_atomic_rename(self):
@@ -52,10 +66,10 @@ class Adoption(unittest.TestCase):
                     raise OSError("simulated controller interruption")
                 with patch("import_corpus.os.rename", side_effect=interrupted):
                     with self.assertRaisesRegex(OSError, "interruption"):
-                        adopt_database(self.run, self.state, self.source)
+                        adopt_database(self.run, self.state, self.corpus, self.source)
                 saved = json.loads((self.run / "state.json").read_text())
                 self.assertFalse(saved["adoption"]["complete"])
-                adopt_database(self.run, saved)
+                adopt_database(self.run, saved, self.corpus)
                 self.verify_transfer()
                 if not after:
                     rename(self.run / "database", self.source / "database")
@@ -67,23 +81,23 @@ class Adoption(unittest.TestCase):
     def test_changed_origin_refused_after_interruption(self):
         with patch("import_corpus.os.rename", side_effect=OSError("interrupted")):
             with self.assertRaises(OSError):
-                adopt_database(self.run, self.state, self.source)
+                adopt_database(self.run, self.state, self.corpus, self.source)
         self.old["phase"] = "changed"
         publish(self.source / "state.json", self.old)
         with self.assertRaisesRegex(ValueError, "origin evidence changed"):
-            adopt_database(self.run, self.state)
+            adopt_database(self.run, self.state, self.corpus)
         self.assertTrue((self.source / "database").exists())
 
     def test_live_owner_and_binary_drift_refused_before_transfer(self):
         self.old["controller"] = process_identity(os.getpid())
         publish(self.source / "state.json", self.old)
         with self.assertRaisesRegex(ValueError, "controller is live"):
-            adopt_database(self.run, self.state, self.source)
+            adopt_database(self.run, self.state, self.corpus, self.source)
         self.old["controller"] = {"pid": 2147483647, "start_ticks": "0"}
         publish(self.source / "state.json", self.old)
         (self.source / "probe").write_bytes(b"changed")
         with self.assertRaisesRegex(ValueError, "binary changed"):
-            adopt_database(self.run, self.state, self.source)
+            adopt_database(self.run, self.state, self.corpus, self.source)
         self.assertFalse((self.run / "state.json").exists())
 
     def test_live_unit_and_duplicate_database_refused(self):
@@ -92,12 +106,12 @@ class Adoption(unittest.TestCase):
         with patch("import_corpus.subprocess.run") as systemctl:
             systemctl.return_value.stdout = "active\n"
             with self.assertRaisesRegex(ValueError, "unit is still live"):
-                adopt_database(self.run, self.state, self.source)
+                adopt_database(self.run, self.state, self.corpus, self.source)
         self.old["attempts"] = []
         publish(self.source / "state.json", self.old)
         (self.run / "database").mkdir()
         with self.assertRaisesRegex(ValueError, "exactly one original"):
-            adopt_database(self.run, self.state, self.source)
+            adopt_database(self.run, self.state, self.corpus, self.source)
 
 
 if __name__ == "__main__":

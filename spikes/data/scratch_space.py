@@ -46,11 +46,11 @@ def quota_ancestors(fd, subvolume_id):
         line = line.strip()
         if not line or line.lower().startswith("qgroupid ") or not line.strip("- "):
             continue
-        row = re.match(r"(\d+/\d+)\s+\d+\s+\d+\s+(-|\d+/\d+(?:,\d+/\d+)*)(?:\s|$)", line)
+        row = re.match(r"(\d+/\d+)\s+\d+\s+\d+\s+(-+|\d+/\d+(?:,\d+/\d+)*)(?:\s|$)", line)
         if not row:
             raise ValueError("unrecognized Btrfs quota ancestry row")
         groups.add(row[1])
-        if row[2] != "-":
+        if row[2].strip("-"):
             parents.update(row[2].split(","))
     if f"0/{subvolume_id}" not in groups or not parents.issubset(groups):
         raise ValueError("incomplete Btrfs quota ancestry")

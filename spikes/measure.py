@@ -72,9 +72,12 @@ def executable_event(child, cgroup):
         with open(f"/proc/{child.pid}/exe", "rb") as executable:
             digest = hashlib.file_digest(executable, "sha256").hexdigest()
         ticks = pathlib.Path(f"/proc/{child.pid}/stat").read_text().rsplit(")", 1)[1].split()[19]
-    except (FileNotFoundError, ProcessLookupError, PermissionError):
-        if child.poll() is None:
-            raise
+    except (FileNotFoundError, ProcessLookupError, PermissionError) as error:
+        # The task can lose /proc/PID/exe slightly before it becomes waitable.
+        try:
+            child.wait(timeout=0.5)
+        except subprocess.TimeoutExpired:
+            raise error
         return {"event": "executable_unobserved", "pid": child.pid, "cgroup": str(cgroup)}
     return {"event": "executable", "sha256": digest, "pid": child.pid,
             "start_ticks": ticks, "cgroup": str(cgroup)}

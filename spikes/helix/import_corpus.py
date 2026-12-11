@@ -29,7 +29,25 @@ def require_stopped(state):
                 raise ValueError("previous import unit is still live")
 
 
-def adopt_database(run, state, source=None):
+def check_resume_space(database, identity, corpus):
+    # Keep the full index, scratch and overhead budgets. Credit only native
+    # content bytes already checkpointed against the same immutable manifest.
+    credit = 0
+    checkpoint = database / "import-progress.json"
+    if checkpoint.exists():
+        progress = json.loads(checkpoint.read_bytes())
+        content = progress.get("content_bytes")
+        if (progress.get("manifest_sha256") == identity["manifest_sha256"]
+                and type(content) is int and 0 <= content <= corpus["indexed_body_utf8_bytes"]
+                and progress.get("phase") in {"verify_prefix", "import", "import_complete"}
+                and type(progress.get("completed")) is int and type(progress.get("durable_documents")) is int
+                and 0 <= progress["completed"] <= progress["durable_documents"] <= corpus["documents"]):
+            credit = min(content, identity["disk_plan"]["authority_bytes"])
+    if available_bytes(database) < sum(identity["disk_plan"].values()) - credit:
+        raise ValueError("insufficient database headroom to resume the import")
+
+
+def adopt_database(run, state, corpus, source=None):
     """Journal the exact prior run before a same-filesystem directory transfer."""
     record = state.get("adoption")
     source = pathlib.Path(record["run"] if record else source).resolve(strict=True)
@@ -51,6 +69,8 @@ def adopt_database(run, state, source=None):
         old, new = source / "database", run / "database"
         if old.is_symlink() or new.is_symlink():
             raise ValueError("adoption database must not be a symlink")
+        if old.is_dir() and not new.exists():
+            check_resume_space(old, state["identity"], corpus)
         if not record:
             if not old.is_dir() or new.exists():
                 raise ValueError("adoption requires exactly one original database")
@@ -147,7 +167,7 @@ def main():
             print(json.dumps(state["result"]))
             return 0
         if state.get("adoption") and not state["adoption"]["complete"]:
-            adopt_database(run, state)
+            adopt_database(run, state, manifest["corpus"])
         if not (run / "database").exists():
             raise ValueError("no import database to resume; inspect the failed admission")
     else:
@@ -165,10 +185,9 @@ def main():
         state = {"identity": identity, "binary_sha256": digest(run / "probe"), "attempts": [],
                  "controller": process_identity(os.getpid()), "phase": "prepared"}
         if args.adopt_run:
-            adopt_database(run, state, args.adopt_run)
+            adopt_database(run, state, manifest["corpus"], args.adopt_run)
     if args.resume or args.adopt_run:
-        if available_bytes(run / "database") < reserved_during_import:
-            raise ValueError("insufficient database headroom to resume the import")
+        check_resume_space(run / "database", identity, manifest["corpus"])
     attempt_id = uuid.uuid4().hex
     attempt_dir = run / attempt_id
     attempt_dir.mkdir()

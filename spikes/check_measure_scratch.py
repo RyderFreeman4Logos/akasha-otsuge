@@ -81,6 +81,36 @@ raise SystemExit(int(sys.argv[2]))
                 (root / 'leases' / (scratch.name + '.json')).unlink()
         else:
             assert events[-1]['scratch_cleanup']['removed'] and not scratch.exists()
+    # Model /proc/exe disappearing before exit_notify makes the child waitable.
+    fast = output / 'fast-exit.jsonl'
+    barrier = output / 'fast-exit-barrier'
+    shim = """import builtins,pathlib,runpy,sys
+barrier, observer = sys.argv[1:3]
+sys.argv = sys.argv[2:]
+original = builtins.open
+def observe(name, *args, **kwargs):
+    if str(name).startswith('/proc/') and str(name).endswith('/exe'):
+        pathlib.Path(barrier).touch()
+        raise FileNotFoundError(name)
+    return original(name, *args, **kwargs)
+builtins.open = observe
+runpy.run_path(observer, run_name='__main__')
+"""
+    worker = """import pathlib,sys,time
+while not pathlib.Path(sys.argv[1]).exists():
+    time.sleep(0.01)
+time.sleep(0.1)
+raise SystemExit(7)
+"""
+    raced = subprocess.run(
+        ['systemd-run', '--user', '--quiet', '--wait', '--pipe', '--collect',
+         '-p', 'MemoryMax=134217728', '-p', 'MemorySwapMax=0', '-p', 'RuntimeMaxSec=12',
+         sys.executable, '-c', shim, str(barrier), str(pathlib.Path(__file__).with_name('measure.py')),
+         str(fast), sys.executable, '-c', worker, str(barrier)], capture_output=True, timeout=20)
+    fast_events = [json.loads(line) for line in fast.read_text().splitlines()]
+    assert raced.returncode == 7 and any(e['event'] == 'executable_unobserved' for e in fast_events), fast_events
+    assert fast_events[-1]['native_code'] == 7 and fast_events[-1]['scratch_cleanup']['removed']
+    records.append(dict(case="unobserved-executable-terminal-receipt", exit=raced.returncode))
     missing = output / 'missing-command.jsonl'
     failed = subprocess.run(
         ['systemd-run', '--user', '--quiet', '--wait', '--pipe', '--collect',
