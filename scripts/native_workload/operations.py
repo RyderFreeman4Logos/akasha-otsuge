@@ -74,6 +74,9 @@ class NativeOperations:
                         # The job was acknowledged. Its read-only observation can wait for capacity.
                         if error.code != "RESOURCE_BUSY":
                             raise
+                    except TransportError as error:
+                        if error.cause != "TimeoutError":
+                            raise
         except (OperationError, TransportError) as error:
             if not submitted and not getattr(error, "effect_may_have_started", False):
                 raise

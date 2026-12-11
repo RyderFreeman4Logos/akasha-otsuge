@@ -7,7 +7,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock
 
 from scripts.native_workload import __main__ as runner
-from scripts.native_workload.ipc import TransportError
+from scripts.native_workload.ipc import ProtocolError, TransportError
 from scripts.native_workload.journal import Journal, records
 from scripts.native_workload.operations import NativeOperations, OperationError
 from scripts.native_workload.schedule import run_schedule, summarize
@@ -331,14 +331,16 @@ class WorkloadBounds(unittest.IsolatedAsyncioTestCase):
 
 
 class AdmissionEvidence(unittest.IsolatedAsyncioTestCase):
-    async def test_busy_poll_resumes_the_same_job_until_terminal(self):
+    async def test_busy_or_timed_out_poll_resumes_the_same_job_until_terminal(self):
         ops = NativeOperations("unused", job_timeout_s=2)
         command = dict(op="reconcile", idempotency_key="one")
         final = dict(id="one", state="succeeded")
         ops.request = AsyncMock(side_effect=[
             dict(id="one", state="queued"),
             OperationError("RESOURCE_BUSY"),
+            TransportError("greeting", TimeoutError()),
             dict(id="one", state="running"),
+            TransportError("response", TimeoutError()),
             OperationError("RESOURCE_BUSY"),
             final,
         ])
@@ -347,8 +349,25 @@ class AdmissionEvidence(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(ops.request.await_args_list[0].args, (command, "one/submit"))
         self.assertEqual(
             [call.args for call in ops.request.await_args_list[1:]],
-            [(dict(op="job_show", id="one"), f"one/observe/{n}") for n in range(1, 5)],
+            [(dict(op="job_show", id="one"), f"one/observe/{n}") for n in range(1, 7)],
         )
+
+    async def test_ambiguous_submission_and_malformed_poll_are_not_retried(self):
+        command = dict(op="reconcile", idempotency_key="one")
+        for replies, calls, code in [
+            ([TransportError("response", TimeoutError())], ["reconcile"], "TRANSPORT_RESPONSE"),
+            ([dict(id="one", state="running"), TransportError("response", ProtocolError())],
+             ["reconcile", "job_show"], "TRANSPORT_RESPONSE"),
+            ([dict(id="one", state="running"), OperationError("READ_DENIED")],
+             ["reconcile", "job_show"], "READ_DENIED"),
+        ]:
+            with self.subTest(calls=calls):
+                ops = NativeOperations("unused")
+                ops.request = AsyncMock(side_effect=replies)
+                with self.assertRaises(OperationError) as raised:
+                    await ops.job(command, "one")
+                self.assertEqual(raised.exception.code, code)
+                self.assertEqual([call.args[0]["op"] for call in ops.request.await_args_list], calls)
 
     async def test_busy_submission_is_returned_without_a_poll(self):
         ops = NativeOperations("unused")
@@ -364,7 +383,7 @@ class AdmissionEvidence(unittest.IsolatedAsyncioTestCase):
     async def test_unobserved_retrieval_blocks_next_offer(self):
         from scripts.native_workload.operations_by_role import NativeWorkload
 
-        for poll in ("timeout", "refused", "transport"):
+        for poll in ("timeout", "refused", "transport", "read_timeout"):
             with self.subTest(poll=poll), tempfile.TemporaryDirectory() as temp:
                 events = []
                 submitted = []
@@ -375,9 +394,9 @@ class AdmissionEvidence(unittest.IsolatedAsyncioTestCase):
                         submitted.append(cmd["idempotency_key"])
                         return dict(id=submitted[-1], state="running")
                     if poll == "transport":
-                        from scripts.native_workload.ipc import TransportError
-
                         raise TransportError("connect", OSError())
+                    if poll == "read_timeout":
+                        raise TransportError("response", TimeoutError())
                     if poll == "refused":
                         raise OperationError("RESOURCE_BUSY")
                     await asyncio.Event().wait()
@@ -406,6 +425,8 @@ class AdmissionEvidence(unittest.IsolatedAsyncioTestCase):
                 outcome = next(r["outcome"] for r in events if r["event"] == "outcome")
                 self.assertTrue(outcome["effect_may_have_started"])
                 self.assertEqual(outcome["detail"]["job_id"], submitted[0])
+                if poll == "read_timeout":
+                    self.assertEqual(outcome["code"], "JOB_COMPLETION_TIMEOUT")
 
     def test_full_interval_rejects_double_winners_and_stalled_tail(self):
         from scripts.native_workload.schedule import clients, offers
