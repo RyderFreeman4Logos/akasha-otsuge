@@ -1,4 +1,4 @@
-"""Run either registered reference strategy against a scoped service using an existing Codex subscription."""
+"""Run a registered reference strategy against a scoped service with a pinned Codex host."""
 
 import argparse
 import asyncio
@@ -77,14 +77,96 @@ def digest(value):
     return hashlib.sha256(value).hexdigest()
 
 
+def api_key_auth(path):
+    """Only a key-only Codex auth.json may enter both private host namespaces."""
+    with os.fdopen(
+        os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb"
+    ) as f:
+        info = os.fstat(f.fileno())
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or info.st_uid != os.getuid()
+            or info.st_mode & 0o077
+        ):
+            raise ValueError("expected a private user-owned API credential file")
+        raw = f.read(4097)
+    if len(raw) > 4096:
+        raise ValueError("oversized API credential")
+    fields = json.loads(raw, object_pairs_hook=tuple)
+    if (
+        not isinstance(fields, tuple)
+        or len(fields) != 1
+        or fields[0][0] != "OPENAI_API_KEY"
+        or not isinstance(fields[0][1], str)
+        or not re.fullmatch(r"[A-Za-z0-9_.-]{10,}", fields[0][1])
+    ):
+        raise ValueError("expected a key-only Codex auth.json")
+    return encoded(dict(fields))
+
+
+def receipt_key(row):
+    """An absent key pin identifies the original subscription cohort."""
+    pin = row.get("api_key_sha256")
+    if "api_key_sha256" in row and (
+        not isinstance(pin, str) or not re.fullmatch("[0-9a-f]{64}", pin)
+    ):
+        raise ValueError("invalid API credential pin")
+    expected = "apiKey" if pin else "chatgpt"
+    if (row.get("model_turn_submitted") or row.get("model_turn_accepted")) and (
+        pin or "auth" in row
+    ):
+        if row.get("auth", {}).get("type") != expected:
+            raise ValueError("model receipt authentication mismatch")
+    return pin
+
+
+def verify_drivers(row, product):
+    if product == BASE:
+        return
+    for field, driver in (
+        ("driver_sha256", "reference_direct.py"),
+        ("episode_driver_sha256", "reference_episode.py"),
+        ("consult_driver_sha256", "reference_consult.py"),
+    ):
+        if row.get(field) != observer_digest(product, driver):
+            raise ValueError("model-arm driver commit mismatch")
+
+
+async def launch(command, credential, **kwargs):
+    if credential is None:
+        return await asyncio.create_subprocess_exec(*command, **kwargs)
+    # Give each bwrap process its own read offset on the same in-memory snapshot.
+    with tempfile.TemporaryFile(dir="/dev/shm") as auth:
+        auth.write(credential)
+        auth.seek(0)
+        cmd = command.copy()
+        end = cmd.index("--")
+        cmd[end:end] = [
+            "--perms",
+            "0600",
+            "--ro-bind-data",
+            str(auth.fileno()),
+            "/home/fixture/.codex/auth.json",
+        ]
+        return await asyncio.create_subprocess_exec(
+            *cmd, pass_fds=(auth.fileno(),), **kwargs
+        )
+
+
 def dump(path, value):
     with path.open("x") as out:
         json.dump(value, out, indent=2, ensure_ascii=False)
         out.write("\n")
 
 
-def clean_error(message):
-    text = str(message)
+def redact(text, credential):
+    if credential:
+        return text.replace(json.loads(credential)["OPENAI_API_KEY"], "[redacted]")
+    return text
+
+
+def clean_error(message, credential=None):
+    text = redact(str(message), credential)
     # The native service occasionally includes remote request IDs in plain-text diagnostics.
     text = re.sub(r"(?i)(bearer\s+|(?:sk-|eyJ))[^\s,;]+", "[redacted]", text)
     text = re.sub(
@@ -136,26 +218,7 @@ def main_answer(streamed, completed):
     return answers[0] if answers else None
 
 
-def sandbox(args, private, profile):
-    home = private / "home"
-    codex_home = home / ".codex"
-    codex_home.mkdir(mode=0o700, parents=True)
-    (private / "work").mkdir(mode=0o700)
-    if not args.preflight:
-        auth_stat = args.auth.lstat()
-        if (
-            not stat.S_ISREG(auth_stat.st_mode)
-            or auth_stat.st_uid != os.getuid()
-            or auth_stat.st_mode & 0o077
-        ):
-            raise ValueError("host auth path must be a private user-owned regular file")
-    catalog_data = model_catalog(profile, None if args.preflight else args.catalog)
-    with (private / "catalog.json").open("xb") as stream:
-        stream.write(catalog_data)
-    catalog_sha = digest(catalog_data)
-    expected = getattr(args, "expected_catalog_sha256", None)
-    if expected is not None and catalog_sha != expected:
-        raise ValueError(f"sanitized model catalog SHA-256 differs: {catalog_sha}")
+def host_config():
     policy = (ROOT / FROZEN_CODEX_POLICY).read_text()
     disabled = re.findall(
         r'"([^"]+)"',
@@ -176,7 +239,30 @@ def sandbox(args, private, profile):
         "features.skip_host_skill_discovery=true",
         *[f"features.{name}=false" for name in disabled],
     ]
-    (codex_home / "config.toml").write_text("\n".join(settings) + "\n")
+    return ("\n".join(settings) + "\n").encode()
+
+
+def sandbox(args, private, profile):
+    home = private / "home"
+    codex_home = home / ".codex"
+    codex_home.mkdir(mode=0o700, parents=True)
+    (private / "work").mkdir(mode=0o700)
+    if not args.preflight and not args.api_key:
+        auth_stat = args.auth.lstat()
+        if (
+            not stat.S_ISREG(auth_stat.st_mode)
+            or auth_stat.st_uid != os.getuid()
+            or auth_stat.st_mode & 0o077
+        ):
+            raise ValueError("host auth path must be a private user-owned regular file")
+    catalog_data = model_catalog(profile, None if args.preflight else args.catalog)
+    with (private / "catalog.json").open("xb") as stream:
+        stream.write(catalog_data)
+    catalog_sha = digest(catalog_data)
+    expected = getattr(args, "expected_catalog_sha256", None)
+    if expected is not None and catalog_sha != expected:
+        raise ValueError(f"sanitized model catalog SHA-256 differs: {catalog_sha}")
+    (codex_home / "config.toml").write_bytes(host_config())
     identities = profile["installation_observed"]
     binary = args.codex.resolve(strict=True)
     assert sha(binary) == identities["native_sha256"]
@@ -202,7 +288,7 @@ def sandbox(args, private, profile):
         "/home/fixture",
         *(
             []
-            if args.preflight
+            if args.preflight or args.api_key
             else ["--ro-bind", str(args.auth), "/home/fixture/.codex/auth.json"]
         ),
         "--ro-bind",
@@ -291,6 +377,7 @@ async def run(args, private, result):
     if task is None:
         raise reference_episode.EpisodeUnavailable("unknown frozen task ID " + task_id)
     case, area = reference_episode.prepare(task, args, private, result)
+    credential = args.credential
     profile = json.loads(
         (ROOT / "docs/evaluation/reference-v1/profile.json").read_bytes()
     )
@@ -335,6 +422,11 @@ async def run(args, private, result):
         profile=profile["model"],
         reasoning=profile["reasoning_effort"],
     )
+
+    def checkpoint():
+        if credential:
+            publish(args, result)
+
     state = host = None
     streamed_messages = []
     error_stream = []
@@ -350,17 +442,40 @@ async def run(args, private, result):
 
     async def rpc(id, method, params):
         await send(host, {"id": id, "method": method, "params": params})
+        usage_turn = None
+        if method == "turn/start":
+            result["model_turn_submitted"] = True
+            result.pop("submission_pending", None)
+            checkpoint()
         while True:
             value = await frame()
+            if (
+                method == "turn/start"
+                and value.get("method") == "thread/tokenUsage/updated"
+            ):
+                usage = value["params"]
+                if usage["threadId"] != params["threadId"] or (
+                    usage_turn and usage["turnId"] != usage_turn
+                ):
+                    raise ValueError("unexpected native usage identity")
+                usage_turn = usage["turnId"]
+                result["provisional_token_usage"] = usage["tokenUsage"]
+                checkpoint()
             if value.get("id") == id and "method" not in value:
                 if "error" in value:
                     error = value["error"]
                     result["rpc_error"] = {
                         "method": method,
                         "code": error.get("code"),
-                        "message": clean_error(error.get("message", "")),
+                        "message": clean_error(error.get("message", ""), credential),
                     }
                     raise RuntimeError("native RPC error")
+                if usage_turn:
+                    if value["result"]["turn"]["id"] != usage_turn:
+                        raise ValueError("unexpected native usage identity")
+                    result["reported_token_usage"] = result.pop(
+                        "provisional_token_usage"
+                    )
                 return value["result"]
 
     async def scoped(q):
@@ -400,8 +515,9 @@ async def run(args, private, result):
                 str(area / "episode.json"),
                 str(area),
             ]
-        state = await asyncio.create_subprocess_exec(
-            *state_cmd,
+        state = await launch(
+            state_cmd,
+            credential if consult else None,
             env={
                 "PATH": "/usr/bin:/bin",
                 "HOME": str(private),
@@ -447,8 +563,9 @@ async def run(args, private, result):
                     result["unmatched_query_read"] = miss
                 result["status"] = "SYNTHETIC_DIRECT_READ_NO_MODEL_TURN"
                 return
-        host = await asyncio.create_subprocess_exec(
-            *native_cmd,
+        host = await launch(
+            native_cmd,
+            credential,
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
@@ -469,9 +586,8 @@ async def run(args, private, result):
         account = await rpc(2, "account/read", {"refreshToken": False})
         auth = account.get("account") or {}
         result["auth"] = {"type": auth.get("type"), "plan": auth.get("planType")}
-        assert auth.get("type") == "chatgpt", (
-            "Subscription authentication is unavailable"
-        )
+        if auth.get("type") != ("apiKey" if args.api_key else "chatgpt"):
+            raise ValueError("Codex authentication does not match the selected route")
         config = (await rpc(3, "config/read", {"includeLayers": False}))["config"]
         actual = {
             k: config.get(k)
@@ -518,9 +634,17 @@ async def run(args, private, result):
         }
         timers["setup_s"] = clock() - started
         if args.setup_only:
-            result["status"] = "SUBSCRIPTION_HOST_READY_NO_MODEL_TURN"
+            result["status"] = (
+                "API_KEY_HOST_READY_NO_MODEL_TURN"
+                if args.api_key
+                else "SUBSCRIPTION_HOST_READY_NO_MODEL_TURN"
+            )
             return
-        result["model_turn_submitted"] = True
+        if credential:
+            result["submission_pending"] = True
+            checkpoint()
+        else:
+            result["model_turn_submitted"] = True
         t = clock()
         turn = await rpc(
             5,
@@ -534,6 +658,7 @@ async def run(args, private, result):
         )
         turnid = turn["turn"]["id"]
         result["model_turn_accepted"] = True
+        checkpoint()
         while True:
             value = await frame()
             params = value.get("params") or {}
@@ -561,6 +686,7 @@ async def run(args, private, result):
                         turnid,
                         params["callId"],
                         supplied,
+                        checkpoint=checkpoint,
                     )
                 else:
                     assert (
@@ -587,6 +713,7 @@ async def run(args, private, result):
                 raise ValueError("unexpected native tool request")
             elif method == "thread/tokenUsage/updated":
                 result["reported_token_usage"] = params["tokenUsage"]
+                checkpoint()
             elif (
                 method == "item/completed" and params["item"]["type"] == "agentMessage"
             ):
@@ -597,7 +724,7 @@ async def run(args, private, result):
                 err = params.get("error") or {}
                 result["native_errors"].append(
                     {
-                        "message": clean_error(err.get("message", "")),
+                        "message": clean_error(err.get("message", ""), credential),
                         "info": err.get("codexErrorInfo"),
                         "will_retry": params.get("willRetry"),
                     }
@@ -608,7 +735,7 @@ async def run(args, private, result):
                 err = terminal.get("error") or {}
                 result["terminal"] = {
                     "status": terminal["status"],
-                    "message": clean_error(err.get("message", "")),
+                    "message": clean_error(err.get("message", ""), credential),
                     "info": err.get("codexErrorInfo"),
                 }
                 result["final_answer"] = main_answer(
@@ -628,7 +755,7 @@ async def run(args, private, result):
         except Exception as err:
             result["cleanup_failure"] = {
                 "class": type(err).__name__,
-                "message": clean_error(err),
+                "message": clean_error(err, args.credential),
             }
         result["native_stderr"] = error_stream
         result["timing"] = dict(timers, total_s=clock() - started)
@@ -667,8 +794,15 @@ def main():
     )
     parser.add_argument("--strategy", choices=("direct", "consult"), default="direct")
     parser.add_argument(
-        "--auth", type=Path, help="private subscription credential for model turns"
+        "--auth", type=Path, help="private Codex auth.json for model turns"
     )
+    parser.add_argument(
+        "--api-key-auth",
+        action="store_true",
+        dest="api_key",
+        help="require a key-only Codex auth.json",
+    )
+    parser.add_argument("--expected-key-sha256", help="campaign credential pin")
     parser.add_argument(
         "--catalog", type=Path, help="native model cache for model turns"
     )
@@ -680,6 +814,10 @@ def main():
     )
     add_product_argument(parser)
     args = parser.parse_args()
+    if (args.api_key and args.preflight) or (
+        args.expected_key_sha256 and not args.api_key
+    ):
+        parser.error("API credentials require --api-key-auth and an online attempt")
     if args.preflight and args.setup_only:
         parser.error("--preflight and --setup-only are mutually exclusive")
     if not args.preflight and (args.auth is None or args.catalog is None):
@@ -696,7 +834,9 @@ def main():
     elif args.setup_only:
         attempt_kind = "setup_only"
 
+    args.credential = api_key_auth(args.auth) if args.api_key else None
     result = {
+        "status": "IN_PROGRESS",
         "utc": datetime.datetime.now(datetime.UTC).isoformat(),
         "strategy": args.strategy,
         "task_id": args.task,
@@ -712,47 +852,30 @@ def main():
         "incremental_billed_cost": None,
         "incremental_cost_visibility": "No per-turn monetary invoice or account-level quota delta is exposed by this harness.",
     }
-    # Claim once before any account access. A killed process leaves this receipt for inspection.
+    if args.credential:
+        pin = digest(args.credential)
+        if args.expected_key_sha256 and pin != args.expected_key_sha256:
+            parser.error("campaign API credential changed")
+        result["api_key_sha256"] = pin
+    result["driver_sha256"] = sha(Path(__file__))
+    result["consult_driver_sha256"] = sha(Path(reference_consult.__file__))
+    result["episode_driver_sha256"] = sha(Path(reference_episode.__file__))
+    # Claim once before a host starts. A killed process leaves the attempt unresolved.
     try:
         claim = args.output.open("x")
     except OSError as err:
         parser.exit(2, f"Cannot reserve receipt {args.output}: {err.strerror}\n")
     with claim as claimed:
-        json.dump(
-            {
-                "status": "IN_PROGRESS",
-                "requested_product_commit": args.product_commit,
-                "task_id": args.task,
-                "utc": result["utc"],
-                "strategy": args.strategy,
-                "attempt_kind": result["attempt_kind"],
-            },
-            claimed,
-        )
+        json.dump(result, claimed)
         claimed.write("\n")
         claimed.flush()
         os.fsync(claimed.fileno())
 
-    # Allocate the sibling before the turn and publish atomically over our own claim.
-    with tempfile.NamedTemporaryFile(
-        mode="w",
-        dir=args.output.parent,
-        prefix="." + args.output.name + "-",
-        delete=False,
-    ) as final:
-        pending = Path(final.name)
-        try:
-            finish_attempt(args, result)
-            result.setdefault("timing", {})["invocation_wall_s"] = (
-                time.monotonic() - invocation_start
-            )
-            json.dump(result, final, indent=2, ensure_ascii=False)
-            final.write("\n")
-            final.flush()
-            os.fsync(final.fileno())
-            os.replace(pending, args.output)
-        finally:
-            pending.unlink(missing_ok=True)
+    finish_attempt(args, result)
+    result.setdefault("timing", {})["invocation_wall_s"] = (
+        time.monotonic() - invocation_start
+    )
+    publish(args, result)
     print(result["status"], sha(args.output))
     if (
         result.get("cleanup_failure")
@@ -764,6 +887,25 @@ def main():
         or ("terminal" in result and result["terminal"]["status"] != "completed")
     ):
         raise SystemExit(1)
+
+
+def publish(args, result):
+    data = json.dumps(result, indent=2, ensure_ascii=False)
+    with tempfile.NamedTemporaryFile(
+        mode="w",
+        dir=args.output.parent,
+        prefix="." + args.output.name + "-",
+        delete=False,
+    ) as final:
+        pending = Path(final.name)
+        try:
+            final.write(redact(data, args.credential))
+            final.write("\n")
+            final.flush()
+            os.fsync(final.fileno())
+            os.replace(pending, args.output)
+        finally:
+            pending.unlink(missing_ok=True)
 
 
 def finish_attempt(args, result):
@@ -779,12 +921,9 @@ def finish_attempt(args, result):
         )
         result["failure"] = {
             "class": type(err).__name__,
-            "message": clean_error(err),
+            "message": clean_error(err, args.credential),
         }
     result["private_scratch_removed"] = d is None or not Path(d).exists()
-    result["driver_sha256"] = sha(Path(__file__))
-    result["consult_driver_sha256"] = sha(Path(reference_consult.__file__))
-    result["episode_driver_sha256"] = sha(Path(reference_episode.__file__))
 
 
 if __name__ == "__main__":

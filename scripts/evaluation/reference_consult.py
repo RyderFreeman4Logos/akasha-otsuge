@@ -1,4 +1,4 @@
-"""Run the registered scoped subscription comparison through the frozen daemon's consult service."""
+"""Run the registered scoped comparison through the frozen daemon's consult service."""
 
 import json
 import re
@@ -61,6 +61,7 @@ def service_command(args, private, case, profile, sandbox, sha):
         "--",
         "/host/reference-service",
     ]
+    credential = "API key" if args.api_key else "subscription credential"
     return command, {
         "version": version,
         "config_sha256": config_sha,
@@ -72,14 +73,23 @@ def service_command(args, private, case, profile, sandbox, sha):
         "route_validation": "isolated config, exclusive catalog; native runner checks returned model against catalog",
         "global_auth": "absent"
         if args.preflight
-        else "read-only subscription credential shared by the service observer and its native client in their OS namespace",
+        else f"read-only {credential} shared by the service observer and its native client in their OS namespace",
         "workspace": "/work",
         "history_count": len(case["sources"]),
     }
 
 
 async def submit(
-    state, send, case, result, tid, turnid, callid, arguments, preflight=False
+    state,
+    send,
+    case,
+    result,
+    tid,
+    turnid,
+    callid,
+    arguments,
+    preflight=False,
+    checkpoint=None,
 ):
     assert not result.get("invocation"), "duplicate consult"
     assert all(isinstance(x, str) and 0 < len(x) <= 256 for x in (tid, turnid, callid))
@@ -146,5 +156,7 @@ async def submit(
     terminal = await next_line()
     assert terminal["type"] == "terminal" and queued["id"] == terminal["id"]
     result["consult_terminal"] = terminal
+    if checkpoint:
+        checkpoint()
     assert await state.wait() == 0
     return terminal["publication"]

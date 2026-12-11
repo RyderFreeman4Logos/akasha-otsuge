@@ -152,6 +152,68 @@ class PublicResults(unittest.TestCase):
             self.assertNotIn("main_tokens", arm)
             self.assertNotIn("result", arm)
 
+            key_pin = "f" * 64
+            api_row = {**row, "api_key_sha256": key_pin, "auth": {"type": "apiKey"}}
+            path.write_text(json.dumps(api_row))
+            api_report = path.with_name("api.json")
+            with patch(
+                "sys.argv",
+                ["reference_results", d, "--all-tasks", "--output", str(api_report)],
+            ):
+                report_results()
+            self.assertNotIn(key_pin, api_report.read_text())
+            self.assertEqual(json.loads(api_report.read_bytes())["auth_type"], "apiKey")
+            with (
+                patch(
+                    "sys.argv",
+                    [
+                        "reference_results",
+                        d,
+                        "--all-tasks",
+                        "--with-public-h01",
+                        "--output",
+                        str(api_report),
+                    ],
+                ),
+                self.assertRaisesRegex(ValueError, "mixed credential"),
+            ):
+                report_results()
+
+            product = "a" * 40
+            api_row.pop("terminal")
+            api_row.update(
+                requested_product_commit=product,
+                git_source=product,
+                status="IN_PROGRESS",
+                driver_sha256="driver",
+                consult_driver_sha256="driver",
+                episode_driver_sha256="driver",
+            )
+            api_row["provisional_token_usage"] = {
+                "total": {
+                    "inputTokens": 7,
+                    "outputTokens": 4,
+                    "totalTokens": 11,
+                    "cachedInputTokens": 0,
+                    "reasoningOutputTokens": 2,
+                }
+            }
+            path.write_text(json.dumps(api_row))
+            with patch("reference_direct.observer_digest", return_value="driver"):
+                pending_api = unfinished(
+                    self.task, "consult", path, product, profile, self.profile_hash
+                )
+            self.assertEqual(pending_api["external_trace"], usage)
+            self.assertEqual(pending_api["provisional_main_tokens"]["totalTokens"], 11)
+            self.assertNotIn("main_tokens", pending_api)
+            with (
+                patch("reference_direct.observer_digest", return_value="other"),
+                self.assertRaisesRegex(ValueError, "driver commit mismatch"),
+            ):
+                unfinished(
+                    self.task, "consult", path, product, profile, self.profile_hash
+                )
+
             row["profile_sha256"] = "wrong"
             with self.assertRaisesRegex(ValueError, "registered model arm"):
                 pending()
@@ -275,6 +337,29 @@ class PublicResults(unittest.TestCase):
             target.write_text(json.dumps(row))
             with self.assertRaisesRegex(ValueError, "different product"):
                 status(target, self.task, "direct", BASE, "preflight", pins)
+
+            row.update(
+                git_source=BASE,
+                attempt_kind="model_arm",
+                status="NATIVE_DIRECT_TERMINAL_COMPLETED",
+                auth={"type": "apiKey"},
+                api_key_sha256="a" * 64,
+                sanitized_model_catalog_sha256="catalog",
+                model_turn_submitted=True,
+                model_turn_accepted=True,
+            )
+            target.write_text(json.dumps(row))
+            checks = (target, self.task, "direct", BASE, "model", pins)
+            self.assertEqual(status(*checks, "a" * 64), row["status"])
+            for pin in (None, "b" * 64):
+                with self.assertRaisesRegex(ValueError, "credential mismatch"):
+                    status(*checks, pin)
+            with self.assertRaisesRegex(ValueError, "catalog mismatch"):
+                status(*checks, "a" * 64, "other-catalog")
+            row["auth"] = {"type": "chatgpt"}
+            target.write_text(json.dumps(row))
+            with self.assertRaisesRegex(ValueError, "authentication mismatch"):
+                status(*checks, "a" * 64)
 
     def test_typed_diagnostics_preserve_reason_without_freeform_fields(self):
         item = {

@@ -9,7 +9,15 @@ import sys
 from pathlib import Path
 
 from build_reference import BASE, observer_digest, product_commit, verify_observer
-from reference_direct import ROOT, digest, model_catalog
+from reference_direct import (
+    ROOT,
+    api_key_auth,
+    digest,
+    host_config,
+    model_catalog,
+    receipt_key,
+    verify_drivers,
+)
 from reference_suite import file_hash, plan, read_reference
 
 PREFLIGHT = {
@@ -22,7 +30,7 @@ OBSERVERS = {
 }
 
 
-def status(path, task, arm, product, phase, inputs):
+def status(path, task, arm, product, phase, inputs, key_pin=None, catalog_sha=None):
     row = json.loads(path.read_bytes())
     expected = (
         task["id"],
@@ -38,11 +46,26 @@ def status(path, task, arm, product, phase, inputs):
         raise ValueError(f"receipt identity mismatch: {path}")
     if row["status"] == "IN_PROGRESS":
         raise ValueError(f"unresolved attempt: {path}")
+    if phase == "model" and receipt_key(row) != key_pin:
+        raise ValueError(f"campaign credential mismatch: {path}")
+    if (
+        phase == "model"
+        and catalog_sha
+        and (row.get("model_turn_submitted") or "sanitized_model_catalog_sha256" in row)
+        and row.get("sanitized_model_catalog_sha256") != catalog_sha
+    ):
+        raise ValueError(f"model catalog mismatch: {path}")
     if row.get("registered_input_sha256") != plan(task)["subject_sha256"]:
         raise ValueError(f"registered input mismatch: {path}")
-    if row["status"] in PREFLIGHT.values() and row.get("git_source") != product:
-        raise ValueError(f"preflight used a different product: {path}")
     started = row["status"] in PREFLIGHT.values() or row.get("model_turn_submitted")
+    if started and row.get("git_source") != product:
+        raise ValueError(f"attempt used a different product: {path}")
+    if phase == "model" and product != BASE and started:
+        if row.get("config_sha256") != digest(host_config()):
+            raise ValueError(f"model config mismatch: {path}")
+        verify_drivers(row, product)
+    if key_pin and (row.get("cleanup_failure") or row.get("submission_pending")):
+        raise ValueError(f"unresolved model attempt: {path}")
     for field, expected_hash in (
         ("authority_build", inputs["observers"][OBSERVERS[arm][0]]),
         ("codex_sha256", inputs["codex"]),
@@ -84,9 +107,12 @@ def main():
     for key in ("codex", "observers", "receipts", "scratch"):
         parser.add_argument("--" + key, required=True, type=Path)
     parser.add_argument("--auth", type=Path)
+    parser.add_argument("--api-key-auth", action="store_true")
     parser.add_argument("--catalog", type=Path)
     parser.add_argument("--expected-catalog-sha256")
     args = parser.parse_args()
+    if args.api_key_auth and args.phase != "model":
+        parser.error("--api-key-auth requires the model phase")
     if args.product_commit == BASE:
         parser.error("use a new candidate commit and a new private receipt directory")
     if args.phase == "model" and not all(
@@ -136,11 +162,28 @@ def main():
     with (args.receipts / "campaign.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         pin(args.receipts / "campaign.json", inputs)
+        key_pin = None
         if args.phase == "model":
-            pin(
-                args.receipts / "catalog.json",
-                {"expected_sha256": args.expected_catalog_sha256},
-            )
+            catalog = {"expected_sha256": args.expected_catalog_sha256}
+            if args.api_key_auth:
+                key_pin = digest(api_key_auth(args.auth))
+                catalog["api_key_sha256"] = key_pin
+            # Check both arms before a missing direct arm can incur any new usage.
+            for task in tasks:
+                for arm in OBSERVERS:
+                    existing = args.receipts / f"mvp027-real-{task['id']}-{arm}-v1.json"
+                    if existing.exists():
+                        status(
+                            existing,
+                            task,
+                            arm,
+                            args.product_commit,
+                            args.phase,
+                            inputs,
+                            key_pin,
+                            args.expected_catalog_sha256,
+                        )
+            pin(args.receipts / "catalog.json", catalog)
         for task in tasks:
             task_id = task["id"]
             if args.phase == "model":
@@ -205,9 +248,22 @@ def main():
                                 args.expected_catalog_sha256,
                             ]
                         )
-                    subprocess.run(cmd, check=False)
+                        if key_pin:
+                            cmd.extend(
+                                ["--api-key-auth", "--expected-key-sha256", key_pin]
+                            )
+                    child = subprocess.run(cmd, check=False)
+                    if key_pin and child.returncode:
+                        return 1
                 current = status(
-                    dest, task, arm, args.product_commit, args.phase, inputs
+                    dest,
+                    task,
+                    arm,
+                    args.product_commit,
+                    args.phase,
+                    inputs,
+                    key_pin,
+                    args.expected_catalog_sha256,
                 )
                 print(task_id, arm, current, flush=True)
                 expected = (
@@ -216,6 +272,8 @@ def main():
                     else f"NATIVE_{arm.upper()}_TERMINAL_COMPLETED"
                 )
                 blocked += int(current != expected)
+                if key_pin and current != expected:
+                    return 1
     return int(blocked > 0)
 
 
