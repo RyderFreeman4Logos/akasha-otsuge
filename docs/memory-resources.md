@@ -127,7 +127,7 @@ exit or change memory during observation. Linux documents these limitations of
 [children and smaps_rollup](https://docs.kernel.org/filesystems/proc.html).
 Do not treat a successful read as an exact instantaneous census or OOM protection.
 
-On Linux with an available systemd user manager, `/usr/bin/busctl`, delegated
+On Linux with an available systemd user manager, `/usr/bin/busctl`, `cat` in `/usr/bin` or `/bin`, delegated
 cgroup v2 memory control and `cgroup.kill`, the daemon creates its own transient
 scope after acquiring its socket and before opening storage. It confirms actual
 scope ownership before creating a delegated budget group with `daemon` and
@@ -164,7 +164,9 @@ the empty owned scope.
 `managed_cgroup_limits` flag is true only when the installed owned limits can be
 read back; pending lowering can still have the older limits enforced. If initial
 delegation is unavailable, `resources.cgroup.available=false` reports the error
-and software admission/procfs measurement continue. Parent/system restrictions
+and software admission/procfs measurement continue. If the manager may have
+moved the daemon and neither membership nor scope collection can be confirmed,
+startup returns `CGROUP_ENROLLMENT_UNCONFIRMED`. Parent/system restrictions
 may still apply; these flags do not describe those externally managed limits.
 
 Kernel charged bytes include page cache and kernel allocations, unlike RSS/PSS.

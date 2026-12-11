@@ -756,7 +756,11 @@ pub async fn run(
 ) -> Result<()> {
     private_dir(&config.config().paths.data_dir)?;
     let (listener, _owner) = listen(&config.config().paths.socket_path)?;
-    let resources = Arc::new(resources::Resources::open().await);
+    let resources = Arc::new(
+        resources::Resources::open()
+            .await
+            .map_err(|_| Error("CGROUP_ENROLLMENT_UNCONFIRMED"))?,
+    );
     let service = open_service(config, config_path, profile, None, resources, 0).await?;
     serve(service, || listener.accept()).await
 }

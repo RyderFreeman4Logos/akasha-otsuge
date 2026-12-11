@@ -233,21 +233,21 @@ impl Resources {
             }
         }
     }
-    pub(crate) async fn open() -> Self {
-        let kernel = match cgroup::Managed::create().await {
-            Ok(managed) => cgroup::Kernel {
+    pub(crate) async fn open() -> std::io::Result<Self> {
+        let kernel = match cgroup::Managed::create().await? {
+            Some(managed) => cgroup::Kernel {
                 managed: Some(managed),
                 error: None,
             },
-            Err(_) => cgroup::Kernel {
+            None => cgroup::Kernel {
                 managed: None,
                 error: Some("CGROUP_DELEGATION_UNAVAILABLE"),
             },
         };
-        Self {
+        Ok(Self {
             kernel: Arc::new(tokio::sync::Mutex::new(kernel)),
             ..Self::default()
-        }
+        })
     }
 
     pub(crate) async fn apply_kernel(&self, limits: crate::config::MemoryLimits, drained: bool) {

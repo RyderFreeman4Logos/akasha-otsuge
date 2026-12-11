@@ -161,11 +161,11 @@ impl Group {
     }
 }
 
-fn wait_membership(pid: u32, ready: impl Fn(&Path) -> bool) -> io::Result<PathBuf> {
+fn wait_membership(pid: u32, ready: impl Fn(&Path) -> io::Result<bool>) -> io::Result<PathBuf> {
     let end = Instant::now() + Duration::from_secs(3);
     loop {
         let path = membership(pid)?;
-        if ready(&path) {
+        if ready(&path)? {
             return Ok(path);
         }
         if Instant::now() >= end {
@@ -224,7 +224,7 @@ pub(super) struct Managed {
 }
 
 impl Managed {
-    pub(super) async fn create() -> io::Result<Self> {
+    async fn prepare_scope() -> io::Result<(Self, tokio::process::Child)> {
         let unit = format!(
             "akasha-otsuge-{}-{}.scope",
             std::process::id(),
@@ -232,7 +232,12 @@ impl Managed {
         );
         // Hold the new scope open until its memory controller is ready. EOF releases the
         // marker even if the enrolling daemon exits before moving into the budget.
-        let mut marker = tokio::process::Command::new("/usr/bin/cat")
+        let cat = if Path::new("/usr/bin/cat").is_file() {
+            "/usr/bin/cat"
+        } else {
+            "/bin/cat"
+        };
+        let marker = tokio::process::Command::new(cat)
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -263,7 +268,7 @@ impl Managed {
         .await?;
         let managed = tokio::task::spawn_blocking(move || {
             let path = wait_membership(marker_pid, |path| {
-                path.file_name().is_some_and(|n| n == unit.as_str())
+                Ok(path.file_name().is_some_and(|n| n == unit.as_str()))
             })?;
             let scope = Group::open(path, OFlags::RDONLY)?;
             file(&scope.directory, "cgroup.kill", OFlags::WRONLY)?;
@@ -302,9 +307,17 @@ impl Managed {
         })
         .await
         .map_err(|_| invalid())??;
+        Ok((managed, marker))
+    }
+
+    pub(super) async fn create() -> io::Result<Option<Self>> {
+        let Ok((managed, mut marker)) = Self::prepare_scope().await else {
+            return Ok(None);
+        };
         let pid = std::process::id();
-        // The manager can migrate a daemon started outside the user's delegated slice.
-        manager_call(&[
+        // The manager can migrate a daemon started outside its delegated slice. Its reply
+        // can be lost after migration, so only observed membership decides ownership.
+        let _ = manager_call(&[
             "AttachProcessesToUnit",
             "ssau",
             &managed.unit,
@@ -312,19 +325,37 @@ impl Managed {
             "1",
             &pid.to_string(),
         ])
-        .await?;
-        let path = managed.daemon.path.clone();
-        tokio::task::spawn_blocking(move || wait_membership(pid, |actual| actual == path))
-            .await
-            .map_err(|_| invalid())??;
+        .await;
+        let target = managed.daemon.path.clone();
+        let attached = tokio::task::spawn_blocking(move || {
+            wait_membership(pid, |actual| Ok(actual == target))
+        })
+        .await
+        .map_err(|_| invalid())?
+        .is_ok();
         drop(marker.stdin.take());
-        let status = tokio::time::timeout(Duration::from_secs(3), marker.wait())
+        if tokio::time::timeout(Duration::from_secs(1), marker.wait())
             .await
-            .map_err(|_| invalid())??;
-        if !status.success() {
-            return Err(invalid());
+            .is_err()
+        {
+            let _ = marker.start_kill();
         }
-        Ok(managed)
+        drop(marker);
+        if attached {
+            return Ok(Some(managed));
+        }
+        // With the marker gone, collection proves a delayed request can no longer
+        // migrate the process. An unresolved move must not start an unmanaged daemon.
+        tokio::task::spawn_blocking(move || {
+            let observed = wait_membership(pid, |actual| {
+                Ok(actual == managed.daemon.path
+                    || (!actual.starts_with(&managed.scope.path)
+                        && !managed.scope.path.try_exists()?))
+            })?;
+            Ok((observed == managed.daemon.path).then_some(managed))
+        })
+        .await
+        .map_err(|_| invalid())?
     }
 
     fn values(&self, limits: MemoryLimits) -> [(&Group, u64, u64); 3] {
