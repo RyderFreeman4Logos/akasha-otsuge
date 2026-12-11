@@ -201,7 +201,7 @@ class HermesPlugin(unittest.TestCase):
             {'hint': 'preferences'} if args is None else args, **kwargs))
 
     def test_decision_waits_for_the_approved_tool_handler(self):
-        action={'action':'correct','claim':'Use TSV','memory_id':'choice','revision':7,
+        action={'action':'correct','claim':'Use TSV',
                 'qualifiers':{'conditions':['Spreadsheet only']},
                 'grill_group':{'job_id':'discussion','question_id':'format','targets':[
                     {'role':'expert','memory_id':'choice','revision':7,'claim':'Use CSV.'},

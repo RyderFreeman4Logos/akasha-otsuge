@@ -1250,7 +1250,7 @@ fn resolved_resume_includes_its_existing_working_choice_in_the_bound_correction(
     );
     allow_grill_correction_turn(&daemon);
     let claim = "Use hybrid search for offline reports.";
-    let action = json!({"action":"correct","memory_id":targets[0]["memory_id"],"revision":targets[0]["revision"],"claim":claim,"grill_group":group});
+    let action = json!({"action":"correct","claim":claim,"grill_group":group});
     let event = native_decision_with_text(
         &daemon,
         "pi",
@@ -1288,6 +1288,8 @@ fn resolved_resume_includes_its_existing_working_choice_in_the_bound_correction(
         key,
     ];
     let final_receipt = daemon.cli(&args);
+    assert_eq!(final_receipt["data"]["patch_id"], receipt["patch_id"]);
+    assert_eq!(final_receipt["data"]["revision"], receipt["revision"]);
     assert_eq!(final_receipt["data"]["sync_state"], "succeeded");
     assert_eq!(
         final_receipt["data"]["targets"].as_array().unwrap().len(),
