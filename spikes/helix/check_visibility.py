@@ -10,7 +10,7 @@ import tempfile
 import time
 import uuid
 
-from run_case import digest, process_identity, publish
+from run_case import digest, scratch_environment, process_identity, publish
 
 
 def main():
@@ -59,7 +59,7 @@ def main():
             elapsed=time.monotonic()-started
             publish(output/"progress.json",{"phase":name,"completed":index,"total":4,"elapsed_s":elapsed,"rate_per_s":index/elapsed,"eta_s":None})
             unit=f"akasha-visibility-{attempt}-{name}"
-            command=["systemd-run","--user","--quiet","--wait","--pipe","--collect","--unit="+unit,
+            command=["systemd-run","--user","--quiet","--wait","--pipe","--collect","--unit="+unit, *scratch_environment(),
                      "-p","MemoryMax=671088640","-p","MemorySwapMax=0","-p","RuntimeMaxSec=600",
                      "-p","Environment=AKASHA_SPIKE_PROFILE=low",sys.executable,str(observer),
                      str(output/(name+"-memory.jsonl")),str(binary),str(database),*args]
