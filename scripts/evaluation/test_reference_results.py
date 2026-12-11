@@ -1,33 +1,42 @@
 """Structural reporting must preserve a model terminal and omit unrestricted text."""
 
 import json
-import unittest
 import tempfile
+import unittest
 from pathlib import Path
+from unittest.mock import patch
 
-from reference_results import (
-    direct_reads,
-    structural,
-    terminal_fields,
-    public_diagnostics,
-    unfinished,
-)
-from build_reference import verify_observer, BASE
+from build_reference import BASE, verify_observer
 from reference_campaign import PREFLIGHT, status
 from reference_judgment import blind_packet
+from reference_results import (
+    direct_reads,
+    public_diagnostics,
+    structural,
+    terminal_fields,
+    unfinished,
+)
+from reference_results import (
+    main as report_results,
+)
 from reference_suite import (
     ERRATA_MANIFEST_SHA256,
     FROZEN_MANIFEST_SHA256,
+    ROOT,
     file_hash,
     plan,
+    read_reference,
 )
-from reference_suite import read_reference
 
 
 class PublicResults(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        _, tasks = read_reference()
+        manifest, tasks = read_reference()
+        cls.profile = json.loads(
+            (ROOT / "docs/evaluation/reference-v1/profile.json").read_bytes()
+        )
+        cls.profile_hash = manifest["files"]["profile.json"]
         cls.task = next(t for t in tasks if t["id"] == "A01")
 
     def test_failed_direct_main_keeps_its_terminal_without_inventing_usage(self):
@@ -46,9 +55,124 @@ class PublicResults(unittest.TestCase):
                 "model_turn_submitted": True,
             }
             path.write_text(json.dumps(row))
-            pending = unfinished(self.task, "direct", path, BASE)
+            pending = unfinished(
+                self.task, "direct", path, BASE, self.profile, self.profile_hash
+            )
             self.assertEqual(pending["model_terminal"], "interrupted")
             self.assertNotIn("main_tokens", pending)
+
+    def test_interrupted_main_keeps_only_observed_cost_from_its_own_consult(self):
+        profile = self.profile
+        frozen = plan(self.task)
+        usage = {
+            "starts": 1,
+            "reads": 2,
+            "read_bytes": 83,
+            "output_bytes": 19,
+            "tokens": 721,
+        }
+        row = {
+            "task_id": self.task["id"],
+            "strategy": "consult",
+            "attempt_kind": "model_arm",
+            "requested_product_commit": BASE,
+            "git_source": BASE,
+            "registered_input_sha256": plan(self.task)["subject_sha256"],
+            "reference_manifest_sha256": FROZEN_MANIFEST_SHA256,
+            "errata_manifest_sha256": ERRATA_MANIFEST_SHA256,
+            "profile_sha256": self.profile_hash,
+            "episode_input_sha256": frozen["subject_sha256"],
+            "task_utf8_sha256": frozen["main_request_sha256"],
+            "codex_sha256": profile["installation_observed"]["native_sha256"],
+            "binding": {k: frozen[k] for k in ("scope", "thread", "logical_fence")},
+            "host_policy": {"sandbox": "readOnly", "tool_network": False},
+            "resolved_model": {
+                "model": profile["model"],
+                "model_provider": "openai",
+                "model_reasoning_effort": profile["reasoning_effort"],
+            },
+            "auth": {"type": "chatgpt"},
+            "incremental_billed_cost": None,
+            "tools": ["akasha_consult"],
+            "status": "NATIVE_CONSULT_TERMINAL_INTERRUPTED",
+            "terminal": {"status": "interrupted"},
+            "model_turn_accepted": True,
+            "model_turn_submitted": True,
+            "queued": {"id": "job-1"},
+            "invocation": {
+                "binding": {
+                    "tool_call_id": "call-1",
+                    "turn_id": "turn-1",
+                    "scope": frozen["scope"],
+                },
+                "current_request": {"utf8_sha256": frozen["main_request_sha256"]},
+                "logical_fence": plan(self.task)["logical_fence"],
+            },
+            "runner_policy": {
+                "model": profile["model"],
+                "reasoning": profile["reasoning_effort"],
+                "provider": "openai",
+                "catalog_sha256": "catalog",
+                "config_sha256": "config",
+            },
+            "sanitized_model_catalog_sha256": "catalog",
+            "config_sha256": "config",
+            "consult_terminal": {
+                "id": "job-1",
+                "job_state": "succeeded",
+                "publication": {"job_id": "job-1"},
+                "run_trace": {
+                    "usage": usage,
+                    "runs": [{"state": "succeeded", "depth": 0}],
+                },
+            },
+        }
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "mvp027-real-A01-consult-v1.json"
+
+            def pending():
+                path.write_text(json.dumps(row))
+                return unfinished(
+                    self.task, "consult", path, BASE, profile, self.profile_hash
+                )
+
+            path.write_text(json.dumps(row))
+            report = path.with_name("report.json")
+            with patch(
+                "sys.argv",
+                ["reference_results", d, "--all-tasks", "--output", str(report)],
+            ):
+                report_results()
+            observed = json.loads(report.read_bytes())
+            self.assertEqual(observed["terminal_pairs"], 0)
+            self.assertEqual(observed["incomplete_pairs"], 60)
+            arm = next(r for r in observed["pairs"] if r["id"] == "A01")["consult"]
+            self.assertEqual(arm["model_terminal"], "interrupted")
+            self.assertEqual(arm["external_trace"], usage)
+            self.assertNotIn("main_tokens", arm)
+            self.assertNotIn("result", arm)
+
+            row["profile_sha256"] = "wrong"
+            with self.assertRaisesRegex(ValueError, "registered model arm"):
+                pending()
+            row["profile_sha256"] = self.profile_hash
+            row["queued"]["id"] = "other-job"
+            with self.assertRaisesRegex(ValueError, "unbound"):
+                pending()
+            row["queued"]["id"] = "job-1"
+            trace = row["consult_terminal"]["run_trace"]
+            trace["runs"][0]["depth"] = "unrestricted private string"
+            with self.assertRaisesRegex(ValueError, "inconsistent runner"):
+                pending()
+            trace.update(runs=[], usage=dict.fromkeys(usage, 0))
+            row.update(
+                status="NATIVE_CONSULT_TERMINAL_FAILED", terminal={"status": "failed"}
+            )
+            self.assertEqual(pending()["external_trace"], dict.fromkeys(usage, 0))
+            del row["runner_policy"]
+            self.assertNotIn("external_trace", pending())
+            del row["consult_terminal"]
+            self.assertNotIn("external_trace", pending())
 
     def test_blind_packet_binds_the_main_answer_and_keeps_its_mapping_private(self):
         with tempfile.TemporaryDirectory() as d:
@@ -178,7 +302,9 @@ class PublicResults(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             path = Path(d) / "consult.json"
             self.assertEqual(
-                unfinished(self.task, "consult", path, BASE),
+                unfinished(
+                    self.task, "consult", path, BASE, self.profile, self.profile_hash
+                ),
                 {"driver_status": "MISSING_RECEIPT"},
             )
             raw = {
@@ -195,12 +321,21 @@ class PublicResults(unittest.TestCase):
                 },
             }
             path.write_text(json.dumps(raw))
-            pending = unfinished(self.task, "consult", path, BASE)
+            pending = unfinished(
+                self.task, "consult", path, BASE, self.profile, self.profile_hash
+            )
             self.assertEqual(
                 pending["refused_revision_counts"], {"AUTHORITY_DENIED": 1}
             )
             with self.assertRaisesRegex(ValueError, "mixed-product"):
-                unfinished(self.task, "consult", path, "f" * 40)
+                unfinished(
+                    self.task,
+                    "consult",
+                    path,
+                    "f" * 40,
+                    self.profile,
+                    self.profile_hash,
+                )
             with self.assertRaisesRegex(ValueError, "provenance"):
                 verify_observer(
                     {"base": BASE, "compiled_library_commit": BASE},

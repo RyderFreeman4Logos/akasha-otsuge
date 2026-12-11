@@ -841,9 +841,16 @@ async fn rebuild_activation_child() {
     let fixture = std::mem::ManuallyDrop::new(Fixture(root));
     let store = Storage::open(&fixture.config()).await.unwrap();
     let pending = pending_rebuild(&store).unwrap().unwrap();
-    Index::publish_rebuild(&store, &pending, 1, pending.lexical_watermark, &|| Ok(()))
-        .await
-        .unwrap();
+    Index::publish_rebuild(
+        &IndexOwner::open(&fixture.config()).await.unwrap(),
+        &store,
+        &pending,
+        1,
+        pending.lexical_watermark,
+        &|| Ok(()),
+    )
+    .await
+    .unwrap();
     panic!("rebuild activation checkpoint not reached");
 }
 
@@ -866,7 +873,7 @@ async fn interrupted_rebuild_preserves_complete_generation_on_each_side_of_publi
             added
         );
         assert_eq!(
-            Index::publish_rebuild(&store, &pending, 1, added, &|| Ok(()))
+            Index::publish_rebuild(&active.owner, &store, &pending, 1, added, &|| Ok(()))
                 .await
                 .unwrap_err()
                 .code,
@@ -941,9 +948,16 @@ async fn interrupted_rebuild_preserves_complete_generation_on_each_side_of_publi
         if !published {
             let resumed = pending_rebuild(&store).unwrap().unwrap();
             assert_eq!(resumed.lexical_watermark, added);
-            Index::publish_rebuild(&store, &resumed, 1, added, &|| Ok(()))
-                .await
-                .unwrap();
+            Index::publish_rebuild(
+                &IndexOwner::open(&config).await.unwrap(),
+                &store,
+                &resumed,
+                1,
+                added,
+                &|| Ok(()),
+            )
+            .await
+            .unwrap();
         }
         let active = Index::open(&config, &store).await.unwrap();
         let retry =
@@ -981,6 +995,102 @@ async fn interrupted_rebuild_preserves_complete_generation_on_each_side_of_publi
         drop(active);
         store.close().await.unwrap();
     }
+}
+
+#[tokio::test]
+async fn retirement_keeps_old_tables_until_the_published_files_are_present() {
+    let fixture = Fixture::new();
+    let config = fixture.config();
+    let store = Storage::open(&config).await.unwrap();
+    let old = Index::open(&config, &store).await.unwrap();
+    let target = memory(&store, "kept", "published fixture", None).await;
+    sync(&old, &store, target).await;
+    let pending = Index::start_rebuild(&store, "new", 1, &|| Ok(()))
+        .await
+        .unwrap();
+    let new = Index::open_generation(old.owner.clone(), pending, true)
+        .await
+        .unwrap();
+    let empty_version = new.table.version().await.unwrap();
+    let progress = sync(&new, &store, target).await;
+    Index::publish_rebuild(&new.owner, &store, &progress, 1, target, &|| Ok(()))
+        .await
+        .unwrap();
+    let path = config
+        .config()
+        .paths
+        .data_dir
+        .join("search")
+        .join(format!("{}.lance", table_name(&progress.generation)));
+    let data_file = std::fs::read_dir(path.join("data"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    for entry in [&data_file, &path] {
+        let saved = fixture.0.join("withheld");
+        std::fs::rename(entry, &saved).unwrap();
+        assert!(
+            old.owner
+                .finish_retirement(&store, 1, &|| Ok(()))
+                .await
+                .is_err()
+        );
+        assert!(pending_rebuild(&store).unwrap().is_some());
+        assert_eq!(
+            old.keyword("published", &scope(), 10).await.unwrap(),
+            [("kept".into(), target)]
+        );
+        assert!(
+            config
+                .config()
+                .paths
+                .data_dir
+                .join("search/memory_lexical_v1.lance")
+                .is_dir()
+        );
+        std::fs::rename(&saved, entry).unwrap();
+    }
+    let durable_version = new.table.version().await.unwrap();
+    new.table.checkout(empty_version).await.unwrap();
+    new.table.restore().await.unwrap();
+    let owner = IndexOwner::open(&config).await.unwrap();
+    assert_eq!(
+        owner
+            .finish_retirement(&store, 1, &|| Ok(()))
+            .await
+            .unwrap_err()
+            .code,
+        "INDEX_CORRUPT"
+    );
+    assert!(pending_rebuild(&store).unwrap().is_some());
+    assert!(
+        config
+            .config()
+            .paths
+            .data_dir
+            .join("search/memory_lexical_v1.lance")
+            .is_dir()
+    );
+    new.table.checkout(durable_version).await.unwrap();
+    new.table.restore().await.unwrap();
+    assert_eq!(
+        new.table.count_rows(None).await.unwrap(),
+        progress.indexed_rows
+    );
+    assert_eq!(
+        owner
+            .finish_retirement(&store, 1, &|| Ok(()))
+            .await
+            .unwrap_err()
+            .code,
+        "INDEX_CORRUPT"
+    );
+    assert!(pending_rebuild(&store).unwrap().is_some());
+    drop(new);
+    drop(old);
+    store.close().await.unwrap();
 }
 
 #[tokio::test]
