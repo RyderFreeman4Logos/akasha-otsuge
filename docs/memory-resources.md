@@ -127,7 +127,7 @@ exit or change memory during observation. Linux documents these limitations of
 [children and smaps_rollup](https://docs.kernel.org/filesystems/proc.html).
 Do not treat a successful read as an exact instantaneous census or OOM protection.
 
-On Linux with an available systemd user manager, `/usr/bin/busctl`, delegated
+On Linux with an available systemd user manager, delegated
 cgroup v2 memory control and `cgroup.kill`, the daemon creates its own transient
 scope after acquiring its socket and before opening storage. It confirms actual
 scope membership and ownership before creating `daemon` and `runner` groups.
@@ -141,7 +141,9 @@ Only that owned leaf can be killed or removed by this cleanup.
 kernel peaks (null when the kernel lacks the counter), `memory.high` and
 `memory.max` readbacks, and OOM-kill counters. The daemon uses target/peak as
 high/max; the runner group uses total minus daemon peak for both; the scope uses
-the total budget for both. The requested budget is separate from the read-back
+the total budget for both. The daemon registers that total with the systemd
+user manager as runtime `MemoryHigh` and `MemoryMax` properties, so a manager
+reload preserves the scope limits. The requested budget is separate from the read-back
 `effective` budget. `pending` and top-level `draining` remain true while a new
 limit has not become effective. An incomplete read never means zero memory or
 confirmed enforcement.

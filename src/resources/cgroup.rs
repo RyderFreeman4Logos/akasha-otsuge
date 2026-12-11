@@ -8,7 +8,7 @@ use std::io;
 use std::os::unix::fs::{FileExt, MetadataExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::time::{Duration, Instant};
 
 fn invalid() -> io::Error {
@@ -85,7 +85,7 @@ struct Snapshot {
 }
 
 impl Group {
-    fn open(path: PathBuf) -> io::Result<Self> {
+    fn open(path: PathBuf, limit_access: OFlags) -> io::Result<Self> {
         let directory: File = open(
             &path,
             OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
@@ -105,8 +105,8 @@ impl Group {
         Ok(Self {
             current: file(&directory, "memory.current", OFlags::RDONLY)?,
             peak,
-            high: file(&directory, "memory.high", OFlags::RDWR)?,
-            maximum: file(&directory, "memory.max", OFlags::RDWR)?,
+            high: file(&directory, "memory.high", limit_access)?,
+            maximum: file(&directory, "memory.max", limit_access)?,
             events: file(&directory, "memory.events", OFlags::RDONLY)?,
             directory,
             path,
@@ -154,9 +154,52 @@ impl Group {
     }
 }
 
+const MANAGER_TIMEOUT: Duration = Duration::from_secs(3);
+type Properties<'a> = Vec<(&'a str, zbus::Variant<'a>)>;
+
+async fn manager_call(
+    bus: &zbus::Connection,
+    method: &str,
+    body: &(impl Serialize + zbus::DynamicType),
+) -> zbus::Result<()> {
+    bus.call_method(
+        Some("org.freedesktop.systemd1"),
+        "/org/freedesktop/systemd1",
+        Some("org.freedesktop.systemd1.Manager"),
+        method,
+        body,
+    )
+    .await?;
+    Ok(())
+}
+
+#[derive(Debug)]
+pub(super) enum LimitError {
+    Kernel,
+    Manager,
+    Readback,
+}
+
+impl From<io::Error> for LimitError {
+    fn from(_: io::Error) -> Self {
+        Self::Kernel
+    }
+}
+
+impl LimitError {
+    pub(super) fn code(self) -> &'static str {
+        match self {
+            Self::Kernel => "CGROUP_LIMIT_UPDATE_FAILED",
+            Self::Manager => "CGROUP_MANAGER_UPDATE_FAILED",
+            Self::Readback => "CGROUP_LIMIT_READBACK_MISMATCH",
+        }
+    }
+}
+
 #[derive(Debug)]
 pub(super) struct Managed {
     unit: String,
+    bus: Option<zbus::Connection>,
     root: Group,
     daemon: Group,
     runner: Group,
@@ -171,54 +214,26 @@ impl Managed {
             std::process::id(),
             crate::ipc::now_ms().map_err(|_| invalid())?
         );
-        let mut command = tokio::process::Command::new("/usr/bin/busctl");
-        command
-            .args([
-                "--user",
-                "--timeout=3",
-                "call",
-                "org.freedesktop.systemd1",
-                "/org/freedesktop/systemd1",
-                "org.freedesktop.systemd1.Manager",
+        let bus = tokio::time::timeout(MANAGER_TIMEOUT, async {
+            let bus = zbus::Connection::session().await?;
+            let properties: Properties<'_> = vec![
+                ("PIDs", vec![std::process::id()].into()),
+                ("Delegate", true.into()),
+                ("MemoryAccounting", true.into()),
+                ("CollectMode", "inactive-or-failed".into()),
+            ];
+            let aux: Vec<(&str, Properties<'_>)> = Vec::new();
+            manager_call(
+                &bus,
                 "StartTransientUnit",
-                "ssa(sv)a(sa(sv))",
-                &unit,
-                "fail",
-                "4",
-                "PIDs",
-                "au",
-                "1",
-                &std::process::id().to_string(),
-                "Delegate",
-                "b",
-                "true",
-                "MemoryAccounting",
-                "b",
-                "true",
-                "CollectMode",
-                "s",
-                "inactive-or-failed",
-                "0",
-            ])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .process_group(0)
-            .kill_on_drop(true);
-        let mut child =
-            crate::adapter::native::OwnedChild::new(command.spawn()?).map_err(|_| invalid())?;
-        let finished = tokio::time::timeout(
-            Duration::from_secs(5),
-            crate::adapter::native::wait_for_exit(child.child()),
-        )
-        .await;
-        let status = child.reap().wait().await;
-        if !matches!(finished, Ok(Ok(()))) || !status.is_some_and(|s| s.success()) {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "user delegation unavailable",
-            ));
-        }
+                &(&unit, "fail", properties, aux),
+            )
+            .await?;
+            Ok::<_, zbus::Error>(bus)
+        })
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "scope creation timed out"))?
+        .map_err(io::Error::other)?;
         tokio::task::spawn_blocking(move || {
             // StartTransientUnit queues a job; its reply is not membership readiness.
             let end = Instant::now() + Duration::from_secs(3);
@@ -227,7 +242,7 @@ impl Managed {
                 if path.file_name().is_some_and(|name| name == unit.as_str())
                     && path.metadata()?.uid() == rustix::process::geteuid().as_raw()
                 {
-                    let group = Group::open(path)?;
+                    let group = Group::open(path, OFlags::RDONLY)?;
                     file(&group.directory, "cgroup.kill", OFlags::WRONLY)?;
                     break group;
                 }
@@ -258,12 +273,13 @@ impl Managed {
             }
             file(&root.directory, "cgroup.subtree_control", OFlags::WRONLY)?
                 .write_all_at(b"+memory", 0)?;
-            let daemon = Group::open(root.path.join("daemon"))?;
-            let runner = Group::open(root.path.join("runner"))?;
+            let daemon = Group::open(root.path.join("daemon"), OFlags::RDWR)?;
+            let runner = Group::open(root.path.join("runner"), OFlags::RDWR)?;
             file(&runner.directory, "cgroup.subtree_control", OFlags::WRONLY)?
                 .write_all_at(b"+memory", 0)?;
             Ok(Self {
                 unit,
+                bus: Some(bus),
                 root,
                 daemon,
                 runner,
@@ -286,7 +302,34 @@ impl Managed {
         ]
     }
 
-    pub(super) fn apply(&mut self, limits: MemoryLimits, drained: bool) -> io::Result<()> {
+    fn set_scope_total(&mut self, total: u64) -> Result<(), LimitError> {
+        // Use the manager connection opened before delegation, including when the old scope is full.
+        let result = tokio::runtime::Handle::current().block_on(async {
+            tokio::time::timeout(MANAGER_TIMEOUT, async {
+                let bus = match &self.bus {
+                    Some(bus) => bus,
+                    None => self.bus.insert(zbus::Connection::session().await?),
+                };
+                let properties: Properties<'_> =
+                    vec![("MemoryHigh", total.into()), ("MemoryMax", total.into())];
+                manager_call(bus, "SetUnitProperties", &(&self.unit, true, properties)).await
+            })
+            .await
+        });
+        if !matches!(result, Ok(Ok(()))) {
+            self.bus = None;
+            return Err(LimitError::Manager);
+        }
+        if ceiling(&self.root.high)? != Some(total) || ceiling(&self.root.maximum)? != Some(total) {
+            return Err(LimitError::Readback);
+        }
+        Ok(())
+    }
+
+    pub(super) fn apply(&mut self, limits: MemoryLimits, drained: bool) -> Result<(), LimitError> {
+        if self.matches(limits) {
+            return Ok(());
+        }
         if !drained {
             for (group, high, maximum) in self.values(limits) {
                 if ceiling(&group.high)?.is_none_or(|old| high < old)
@@ -309,12 +352,24 @@ impl Managed {
             }
         }
         // Root capacity rises before children; decreases follow their readbacks.
-        let total = u64::from(limits.service_total_budget_mib) * 1024 * 1024;
-        if ceiling(&self.root.maximum)?.is_some_and(|old| total > old) {
-            self.root.set(total, total)?;
+        let [
+            (_, daemon_high, daemon_max),
+            (_, runner_high, runner_max),
+            (_, total, _),
+        ] = values;
+        let raise_root = ceiling(&self.root.maximum)?.is_some_and(|old| total > old);
+        // A failed call may have reached the manager even when its reply or kernel readback failed.
+        self.effective = None;
+        if raise_root {
+            self.set_scope_total(total)?;
         }
-        for (group, high, maximum) in values {
-            group.set(high, maximum)?;
+        self.daemon.set(daemon_high, daemon_max)?;
+        self.runner.set(runner_high, runner_max)?;
+        if !raise_root {
+            if number(&self.root.current)? > total {
+                return Ok(());
+            }
+            self.set_scope_total(total)?;
         }
         self.effective = Some(limits);
         Ok(())
@@ -326,7 +381,7 @@ impl Managed {
         mkdirat(&parent, name.as_str(), Mode::from_raw_mode(0o700))?;
         let path = self.runner.path.join(&name);
         let result = (|| {
-            let group = Group::open(path)?;
+            let group = Group::open(path, OFlags::RDONLY)?;
             let events = file(&group.directory, "cgroup.events", OFlags::RDONLY)?;
             let kill = file(&group.directory, "cgroup.kill", OFlags::WRONLY)?;
             Ok(Run {
@@ -468,7 +523,7 @@ pub(super) fn exec(args: &[OsString]) -> io::Result<u8> {
     {
         return Err(invalid());
     }
-    let group = Group::open(path.to_owned())?;
+    let group = Group::open(path.to_owned(), OFlags::RDONLY)?;
     file(&group.directory, "cgroup.procs", OFlags::WRONLY)?.write_all_at(b"0", 0)?;
     if membership(std::process::id())? != path {
         return Err(invalid());

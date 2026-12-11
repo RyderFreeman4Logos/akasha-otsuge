@@ -99,7 +99,7 @@ struct Allocation {
 pub(crate) struct Resources {
     state: Mutex<State>,
     admission: tokio::sync::Mutex<()>,
-    kernel: Arc<Mutex<cgroup::Kernel>>,
+    kernel: Arc<tokio::sync::Mutex<cgroup::Kernel>>,
     #[cfg(test)]
     fixture: Option<std::sync::Mutex<Option<Measurement>>>,
 }
@@ -245,48 +245,44 @@ impl Resources {
             },
         };
         Self {
-            kernel: Arc::new(Mutex::new(kernel)),
+            kernel: Arc::new(tokio::sync::Mutex::new(kernel)),
             ..Self::default()
         }
     }
 
     pub(crate) async fn apply_kernel(&self, limits: crate::config::MemoryLimits, drained: bool) {
-        if self.kernel.lock().unwrap().managed.is_none() {
+        let mut kernel = self.kernel.clone().lock_owned().await;
+        if kernel.managed.is_none() {
             return;
         }
         let drained = drained && self.state.lock().unwrap().reservations.is_empty();
-        let kernel = self.kernel.clone();
         let _ = tokio::task::spawn_blocking(move || {
-            let mut kernel = kernel.lock().unwrap();
             if let Some(managed) = &mut kernel.managed {
                 kernel.error = managed
                     .apply(limits, drained)
                     .err()
-                    .map(|_| "CGROUP_LIMIT_UPDATE_FAILED");
+                    .map(cgroup::LimitError::code);
             }
         })
         .await;
     }
 
     pub(crate) async fn kernel_ready(&self, limits: crate::config::MemoryLimits) -> bool {
-        if self.kernel.lock().unwrap().managed.is_none() {
+        let kernel = self.kernel.clone().lock_owned().await;
+        if kernel.managed.is_none() {
             return true;
         }
-        let kernel = self.kernel.clone();
-        tokio::task::spawn_blocking(move || kernel.lock().unwrap().ready(limits))
+        tokio::task::spawn_blocking(move || kernel.ready(limits))
             .await
             .unwrap_or(false)
     }
 
     pub(crate) async fn kernel_status(&self, limits: crate::config::MemoryLimits) -> Value {
-        {
-            let kernel = self.kernel.lock().unwrap();
-            if kernel.managed.is_none() {
-                return kernel.status(limits);
-            }
+        let kernel = self.kernel.clone().lock_owned().await;
+        if kernel.managed.is_none() {
+            return kernel.status(limits);
         }
-        let kernel = self.kernel.clone();
-        tokio::task::spawn_blocking(move || kernel.lock().unwrap().status(limits)).await
+        tokio::task::spawn_blocking(move || kernel.status(limits)).await
             .unwrap_or_else(|_|json!({"available":true,"complete":false,"enforced":false,"error":"CGROUP_MEASUREMENT_UNAVAILABLE"}))
     }
 
@@ -405,13 +401,10 @@ impl Resources {
             state.next = state.next.checked_add(1)?;
             (state.next, estimate)
         };
-        let managed = self.kernel.lock().unwrap().managed.is_some();
-        let group = if managed {
-            let kernel = self.kernel.clone();
+        let kernel = self.kernel.clone().lock_owned().await;
+        let group = if kernel.managed.is_some() {
             tokio::task::spawn_blocking(move || {
                 kernel
-                    .lock()
-                    .unwrap()
                     .managed
                     .as_ref()
                     .map(|managed| managed.runner(id).map(Arc::new))
@@ -623,6 +616,22 @@ mod tests {
             daemon_peak_limit_mib: 640,
             service_total_budget_mib: 2048,
         }
+    }
+
+    #[tokio::test]
+    async fn scope_update_waiters_yield_to_other_daemon_work() {
+        let resources = Resources::fixture();
+        let guard = resources.kernel.clone().lock_owned().await;
+        let (release, wait) = std::sync::mpsc::channel();
+        let manager = tokio::task::spawn_blocking(move || {
+            let advanced = wait.recv_timeout(std::time::Duration::from_secs(5)).is_ok();
+            drop(guard);
+            advanced
+        });
+        tokio::join!(biased; resources.kernel_status(limits()), async {
+            release.send(()).unwrap();
+        });
+        assert!(manager.await.unwrap());
     }
 
     #[tokio::test]

@@ -114,6 +114,21 @@ fn assert_groups(status: &Value, target: u64, peak: u64, total: u64) -> PathBuf 
         root.metadata().unwrap().uid(),
         rustix::process::geteuid().as_raw()
     );
+    // A cgroupfs-only write is lost when systemd next realizes this scope.
+    let properties = Command::new("/usr/bin/systemctl")
+        .args(["--user", "show", "-p", "MemoryHigh", "-p", "MemoryMax"])
+        .arg(cgroup["unit"].as_str().unwrap())
+        .output()
+        .unwrap();
+    assert!(properties.status.success());
+    let properties = String::from_utf8(properties.stdout).unwrap();
+    for name in ["MemoryHigh", "MemoryMax"] {
+        let expected = format!("{name}={}", total * 1024 * 1024);
+        assert!(
+            properties.lines().any(|line| line == expected),
+            "{properties}"
+        );
+    }
     for (name, path, high, maximum) in [
         ("daemon_group", root.join("daemon"), target, peak),
         (
@@ -159,10 +174,10 @@ fn owned_cgroup_limits_survive_reopen_and_collect_after_normal_stop() {
     let first = daemon.cli(&["daemon", "status"])["data"].clone();
     let root = assert_groups(&first, 512, 640, 2048);
     let events = std::fs::File::open(root.join("cgroup.events")).unwrap();
-    daemon.configure("[runtime]\nmemory_budget_mib=1024\n");
+    daemon.configure("[runtime]\nmemory_budget_mib=1024\nservice_total_budget_mib=3072\n");
     daemon.cli(&["config", "reload"]);
     let raised = wait_for_storage_budget(&daemon, 1024);
-    assert_eq!(assert_groups(&raised, 1024, 1280, 2048), root);
+    assert_eq!(assert_groups(&raised, 1024, 1280, 3072), root);
     daemon.configure("[runtime]\nmemory_budget_mib=512\n");
     daemon.cli(&["config", "reload"]);
     let lowered = wait_for_storage_budget(&daemon, 512);
