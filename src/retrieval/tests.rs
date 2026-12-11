@@ -2755,7 +2755,9 @@ async fn watch_body_readers(
             }
         }
         assert!(live.is_empty(), "cold query retained FTS segment readers");
-        assert_eq!(visited, watched, "cold query skipped an FTS segment");
+        if opens != 0 {
+            assert_eq!(visited, watched, "cold query skipped an FTS segment");
+        }
         opens
     }
 }
@@ -2834,7 +2836,22 @@ async fn cold_scoped_keyword_matches_native_global_bm25_across_segments() {
     );
     #[cfg(target_os = "linux")]
     assert_eq!(dictionaries(), 6, "read each term dictionary once");
+    #[cfg(target_os = "linux")]
+    let repeat = watch_body_readers(&index, &fixture.0, b"_invert.lance").await;
     assert_eq!(index.keyword(query, &own, 20).await.unwrap(), got);
+    #[cfg(target_os = "linux")]
+    assert_eq!(repeat(), 0, "same snapshot reopened postings");
+    let wrapper = index.table.dataset().unwrap();
+    let saved = wrapper.get().await.unwrap();
+    wrapper.update((*saved).clone());
+    #[cfg(target_os = "linux")]
+    let replacement = watch_body_readers(&index, &fixture.0, b"_invert.lance").await;
+    assert_eq!(index.keyword(query, &own, 20).await.unwrap(), got);
+    #[cfg(target_os = "linux")]
+    assert!(
+        replacement() > 0,
+        "replacement reused a different dataset's ranking"
+    );
     drop(index);
     let index = Index::open(&config, &store).await.unwrap();
     #[cfg(target_os = "linux")]
@@ -2881,7 +2898,7 @@ async fn cold_scoped_keyword_matches_native_global_bm25_across_segments() {
         vec![("member-3072".into(), 3072)]
     );
     #[cfg(target_os = "linux")]
-    verify_readers();
+    assert!(verify_readers() > 0);
     let range = 3073..3230;
     let texts = range.clone().map(|n| {
         let text = match n % 5 {

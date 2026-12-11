@@ -2,7 +2,7 @@ use super::*;
 mod tail;
 use lance::{
     Dataset,
-    cache::LanceCache,
+    cache::{CacheKey, Context, DeepSizeOf, LanceCache},
     dataset::index::LanceIndexStoreExt,
     index::{DatasetIndexExt, prefilter::DatasetPreFilter, scalar::open_scalar_index},
     table::format::{Fragment, IndexMetadata},
@@ -22,6 +22,32 @@ use lance_index::{
 use lance_select::{RowAddrMask, RowAddrTreeMap, RowSetOps};
 
 struct ScopeRows(RowAddrMask);
+
+struct RankingKey(String);
+
+impl CacheKey for RankingKey {
+    type ValueType = Ranking;
+
+    fn key(&self) -> std::borrow::Cow<'_, str> {
+        self.0.as_str().into()
+    }
+
+    fn type_name() -> &'static str {
+        "AkashaSegmentedRowsV1"
+    }
+}
+
+struct Ranking {
+    snapshot: std::sync::Weak<Dataset>,
+    ids: Box<[u64]>,
+}
+
+impl DeepSizeOf for Ranking {
+    fn deep_size_of_children(&self, _: &mut Context) -> usize {
+        // A weak reference retains the Arc allocation after the dataset is dropped.
+        size_of::<Dataset>() + 2 * size_of::<usize>() + size_of_val(&*self.ids)
+    }
+}
 
 #[async_trait::async_trait]
 impl FilterLoader for ScopeRows {
@@ -138,6 +164,15 @@ pub(super) async fn segmented(
     let Some(mut missing_scope) = uncovered(&dataset, "scope", &scope_indices) else {
         return Ok(None);
     };
+    let witnesses = index.owner.fts_witnesses.with_key_prefix(dataset.uri());
+    let key = RankingKey(format!("{scope}:{limit}:{}", hash(query.as_bytes())));
+    // A replacement can reuse the table URI and version. Only reuse this exact snapshot.
+    let snapshot = Arc::downgrade(&dataset);
+    if let Some(hit) = witnesses.get_with_key(&key).await
+        && hit.snapshot.ptr_eq(&snapshot)
+    {
+        return project(&dataset, &hit.ids, limit).await.map(Some);
+    }
     let equals = SargableQuery::Equals(scope.to_owned().into());
     let mut allowed = RowAddrTreeMap::new();
     for segment in scope_indices {
@@ -182,7 +217,6 @@ pub(super) async fn segmented(
         .file_metadata_cache()
         .with_key_prefix("akasha-segmented-fts")
         .with_key_prefix(dataset.uri());
-    let witnesses = index.owner.fts_witnesses.with_key_prefix(dataset.uri());
     let params = Arc::new(FtsSearchParams::new().with_limit(Some(limit)));
     let mut tokenizer = {
         let (store, _) = body_store(&dataset, &body[0], &cache).await?;
@@ -227,7 +261,9 @@ pub(super) async fn segmented(
         }
         if in_scope && stats.scorer.token_docs.values().any(|df| *df > 0) {
             if let Some(plan) = &stats.plan {
-                remaining -= plan.size_bytes();
+                remaining = remaining
+                    .checked_sub(plan.size_bytes())
+                    .ok_or_else(|| error("INDEX_CORRUPT"))?;
             }
             matching.push((segment, stats.plan));
         }
@@ -296,16 +332,27 @@ pub(super) async fn segmented(
     if best.is_empty() {
         return Ok(Some(Vec::new()));
     }
-    let ids = best.into_iter().map(|d| d.row_id).collect::<Vec<_>>();
+    let ids = best.into_iter().map(|d| d.row_id).collect::<Box<[_]>>();
+    let result = project(&dataset, &ids, limit).await?;
+    witnesses
+        .insert_with_key(&key, Arc::new(Ranking { snapshot, ids }))
+        .await;
+    Ok(Some(result))
+}
+
+async fn project(dataset: &Dataset, ids: &[u64], limit: usize) -> Result<Vec<(String, u64)>> {
     let projection = dataset
         .schema()
         .project(&["id", "revision"])
         .map_err(index_error)?;
     let rows = dataset
-        .take_rows(&ids, projection)
+        .take_rows(ids, projection)
         .await
         .map_err(index_error)?;
+    if rows.num_rows() != ids.len() {
+        return Err(error("INDEX_CORRUPT"));
+    }
     let mut result = Vec::new();
     collect_candidates(&rows, limit, &mut result)?;
-    Ok(Some(result))
+    Ok(result)
 }
