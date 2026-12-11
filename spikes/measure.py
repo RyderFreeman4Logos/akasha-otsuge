@@ -67,6 +67,19 @@ def process_io(pid):
         return None
 
 
+def executable_event(child, cgroup):
+    try:
+        with open(f"/proc/{child.pid}/exe", "rb") as executable:
+            digest = hashlib.file_digest(executable, "sha256").hexdigest()
+        ticks = pathlib.Path(f"/proc/{child.pid}/stat").read_text().rsplit(")", 1)[1].split()[19]
+    except (FileNotFoundError, ProcessLookupError, PermissionError):
+        if child.poll() is None:
+            raise
+        return {"event": "executable_unobserved", "pid": child.pid, "cgroup": str(cgroup)}
+    return {"event": "executable", "sha256": digest, "pid": child.pid,
+            "start_ticks": ticks, "cgroup": str(cgroup)}
+
+
 def main():
     if len(sys.argv) < 3:
         raise SystemExit("usage: measure.py NEW_JSONL COMMAND [ARG ...]")
@@ -105,13 +118,14 @@ def main():
                                           "LANCE_SHUFFLE_BATCH_BYTES",
                                           "LANCE_SHUFFLE_MAX_PRELOADED_OFFSETS_BYTES")},
                                       "command": sys.argv[2:]}) + "\n")
-            child = subprocess.Popen(sys.argv[2:], env=env)
-            with open(f"/proc/{child.pid}/exe", "rb") as executable:
-                binary_hash = hashlib.file_digest(executable, "sha256").hexdigest()
-            start_ticks = pathlib.Path(f"/proc/{child.pid}/stat").read_text().rsplit(")", 1)[1].split()[19]
-            samples.write(json.dumps({"event": "executable", "sha256": binary_hash,
-                                      "pid": child.pid, "start_ticks": start_ticks,
-                                      "cgroup": str(cgroup)}) + "\n")
+            try:
+                child = subprocess.Popen(sys.argv[2:], env=env)
+            except OSError as error:
+                samples.write(json.dumps({"event": "exit", "code": 1, "native_code": None,
+                                          "spawn_error": str(error), "scratch_cleanup": release(),
+                                          "seconds": time.monotonic() - started}) + "\n")
+                raise
+            samples.write(json.dumps(executable_event(child, cgroup)) + "\n")
             while True:
                 pids = {int(pid) for pid in (cgroup / "cgroup.procs").read_text().split()}
                 stats = [memory(pid) for pid in pids if pid != os.getpid()]

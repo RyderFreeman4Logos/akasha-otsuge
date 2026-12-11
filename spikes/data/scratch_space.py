@@ -1,5 +1,6 @@
 """Check write headroom before admitting disk-heavy Linux benchmarks."""
 
+from contextlib import contextmanager
 import errno
 import fcntl
 import os
@@ -35,6 +36,27 @@ def quota_free(group):
             for bit, counter in [(1, "referenced"), (2, "exclusive")] if flags & bit]
 
 
+def quota_ancestors(fd, subvolume_id):
+    output = subprocess.check_output(
+        ["btrfs", "qgroup", "show", "-F", "-p", "--raw", f"/proc/self/fd/{fd}"],
+        pass_fds=(fd,), text=True, timeout=15, env={**os.environ, "LC_ALL": "C"}, stderr=subprocess.PIPE,
+    )
+    groups, parents = set(), set()
+    for line in output.splitlines():
+        line = line.strip()
+        if not line or line.lower().startswith("qgroupid ") or not line.strip("- "):
+            continue
+        row = re.match(r"(\d+/\d+)\s+\d+\s+\d+\s+(-|\d+/\d+(?:,\d+/\d+)*)(?:\s|$)", line)
+        if not row:
+            raise ValueError("unrecognized Btrfs quota ancestry row")
+        groups.add(row[1])
+        if row[2] != "-":
+            parents.update(row[2].split(","))
+    if f"0/{subvolume_id}" not in groups or not parents.issubset(groups):
+        raise ValueError("incomplete Btrfs quota ancestry")
+    return groups
+
+
 def daemon_path(root, path, *, existing_directory=False):
     # An absolute symlink below /proc/PID/root otherwise jumps to the caller's mounts.
     for _ in range(41):
@@ -56,22 +78,33 @@ def daemon_path(root, path, *, existing_directory=False):
     raise ValueError("too many symlinks in daemon storage path")
 
 
-def verify_sysfs(fs):
-    # A masked FSID or quota subtree must never look like quotas are disabled.
-    candidates = []
-    for line in Path("/proc/self/mountinfo").read_bytes().splitlines():
-        before, _, after = line.partition(b" - ")
-        fields = before.split()
-        path = Path(os.fsdecode(fields[4]))
-        if fs.is_relative_to(path):
-            origin = Path(os.fsdecode(fields[3])) / fs.relative_to(path)
-            candidates.append((len(path.parts), origin, after.split()[0]))
-        elif path.is_relative_to(fs):
-            raise ValueError("Btrfs counter subtree is overmounted")
-    depth = max((entry[0] for entry in candidates), default=0)
-    matches = [entry for entry in candidates if entry[0] == depth]
-    if len(matches) != 1 or matches[0][1:] != (Path("/") / fs.relative_to("/sys"), b"sysfs"):
-        raise ValueError("Btrfs counters are not visible in kernel sysfs")
+def mount_id(fd):
+    return next(line.split()[1] for line in Path(f"/proc/self/fdinfo/{fd}").read_bytes().splitlines()
+                if line.startswith(b"mnt_id:"))
+
+
+@contextmanager
+def sysfs_counters(fs):
+    # Pin the directory actually opened, even if a parent overmount hides an
+    # older, deeper sysfs mount still listed in this namespace's mountinfo.
+    fd = os.open(fs, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        expected = mount_id(fd)
+        verified = False
+        for line in Path("/proc/self/mountinfo").read_bytes().splitlines():
+            before, _, after = line.partition(b" - ")
+            fields = before.split()
+            path = Path(os.fsdecode(fields[4]))
+            if fields[0] == expected:
+                origin = Path(os.fsdecode(fields[3])) / fs.relative_to(path)
+                verified = after.split()[0] == b"sysfs" and origin == Path("/fs/btrfs") / fs.name
+            elif path != fs and path.is_relative_to(fs):
+                raise ValueError("Btrfs counter subtree is overmounted")
+        if not verified:
+            raise ValueError("Btrfs counters are not visible in kernel sysfs")
+        yield Path(f"/proc/self/fd/{fd}")
+    finally:
+        os.close(fd)
 
 
 def verify_upper(fd, merged):
@@ -81,14 +114,13 @@ def verify_upper(fd, merged):
 
 
 def overlay_available(fd, proc, visible, seen, free):
-    mount_id = next(line.split()[1] for line in Path(f"/proc/self/fdinfo/{fd}").read_bytes().splitlines()
-                    if line.startswith(b"mnt_id:"))
-    if mount_id in seen:
+    current_mount = mount_id(fd)
+    if current_mount in seen:
         raise ValueError("overlay scratch backing path is cyclic or hidden")
     for line in (proc / "mountinfo").read_bytes().splitlines():
         before, _, after = line.partition(b" - ")
         fields = before.split()
-        if fields[0] != mount_id:
+        if fields[0] != current_mount:
             continue
         kind, _, options = after.split(maxsplit=2)
         if kind == b"btrfs":
@@ -128,7 +160,7 @@ def overlay_available(fd, proc, visible, seen, free):
                     verify_upper(directory, proc / "root" / merged.relative_to("/"))
             if not resolved.is_relative_to(upper_origin):
                 raise ValueError("overlay upper directory is hidden in its mount namespace")
-            return min(free, fd_available(directory, proc, resolved, seen | {mount_id}))
+            return min(free, fd_available(directory, proc, resolved, seen | {current_mount}))
         finally:
             os.close(directory)
     raise ValueError("scratch mount is not visible in its namespace")
@@ -168,7 +200,11 @@ def fd_available(fd, proc, visible, seen):
     if struct.unpack_from("=Q", subvolume, 288)[0] & 1:
         return 0
     fs = BTRFS_SYSFS / str(uuid.UUID(bytes=info[16:32]))
-    verify_sysfs(fs)
+    with sysfs_counters(fs) as counters:
+        return btrfs_available(fd, counters, info, subvolume, free)
+
+
+def btrfs_available(fd, fs, info, subvolume, free):
     devices = list((fs / "devinfo").iterdir())
     if len(devices) != struct.unpack_from("=Q", info, 8)[0]:
         raise ValueError("Btrfs device set changed during scratch preflight")
@@ -224,26 +260,12 @@ def fd_available(fd, proc, visible, seen):
                   and read_int(q, "limit_flags") & 3]
         if higher:
             try:
-                output = subprocess.check_output(
-                    ["btrfs", "qgroup", "show", "-F", "--raw", f"/proc/self/fd/{fd}"],
-                    pass_fds=(fd,), text=True, timeout=15, env={**os.environ, "LC_ALL": "C"},
-                    stderr=subprocess.PIPE,
-                )
-            except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired):
-                # Without privileged ancestry lookup, every possible parent's
-                # headroom is a safe lower bound for this subvolume.
-                for parent in higher:
-                    limits.extend(quota_free(parent))
-                return min([free, *limits])
-            ids = [line.split()[0] for line in output.splitlines()
-                   if line.lstrip()[:1].isdigit()]
-            if f"0/{subvolume_id}" not in ids:
-                raise ValueError("Btrfs quota ancestry could not be verified")
-            for group_id in ids:
-                level, number = group_id.split("/")
-                if not level.isdecimal() or not number.isdecimal():
-                    raise ValueError("invalid Btrfs quota group")
-                if level != "0":
-                    limits.extend(quota_free(groups / f"{level}_{number}"))
+                ids = quota_ancestors(fd, subvolume_id)
+                higher = [q for q in higher if q.name.replace("_", "/") in ids]
+            except (OSError, subprocess.SubprocessError, ValueError):
+                # Every possible parent's headroom bounds an unverified ancestry.
+                pass
+            for parent in higher:
+                limits.extend(quota_free(parent))
         free = min([free, *limits])
     return free

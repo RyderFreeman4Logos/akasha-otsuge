@@ -59,31 +59,13 @@ with allocate(Path(sys.argv[1]), Path(sys.argv[2])) as (payload, release):
         self.assertEqual(observer_identity(observer)["scratch_environment"], args)
         self.assertEqual(scratch_environment(16), args + ["--setenv=AKASHA_MEASURE_SCRATCH_MIN_BYTES=16"])
 
-    def test_configured_scratch_quota_checked_before_receipt_and_worker(self):
+    def test_fast_worker_preserves_its_exit_without_inventing_an_executable(self):
         from spikes import measure
-        receipt = self.base / "new-receipt.jsonl"
-        group_files = {"cgroup.procs": str(os.getpid()), "memory.max": "4096", "memory.swap.max": "0",
-                       "memory.high": "max"}
-        read_text = Path.read_text
-
-        def quota(path):
-            self.assertEqual(path.parent, self.root)
-            return 15
-
-        def read(path, *args, **kwargs):
-            if path.is_relative_to(Path("/sys/fs/cgroup")) and path.name in group_files:
-                return group_files[path.name]
-            return read_text(path, *args, **kwargs)
-
-        with patch.dict(os.environ, AKASHA_SPIKE_DISK_RESERVE_BYTES="80", AKASHA_MEASURE_SCRATCH_MIN_BYTES="16"), \
-                patch.object(Path, "read_text", read), patch.object(sys, "argv", ["measure", str(receipt), "false"]), \
-                patch.object(measure, "available_bytes", side_effect=quota) as capacity, \
-                patch.object(measure.subprocess, "Popen") as spawn:
-            with self.assertRaisesRegex(ValueError, "planned native scratch"):
-                measure.main()
-        capacity.assert_called_once()
-        spawn.assert_not_called()
-        self.assertFalse(receipt.exists())
+        with subprocess.Popen([sys.executable, "-c", "raise SystemExit(7)"]) as child:
+            self.assertEqual(child.wait(), 7)
+            event = measure.executable_event(child, self.group)
+            self.assertEqual(event, {"event": "executable_unobserved", "pid": child.pid, "cgroup": str(self.group)})
+            self.assertEqual(child.poll(), 7)
 
     def test_full_disk_registering_rolls_back_before_the_worker_starts(self):
         with patch.object(scratch.os, "fsync", side_effect=OSError(errno.ENOSPC, "storage full")):

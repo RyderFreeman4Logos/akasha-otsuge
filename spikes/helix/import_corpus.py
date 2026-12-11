@@ -166,6 +166,9 @@ def main():
                  "controller": process_identity(os.getpid()), "phase": "prepared"}
         if args.adopt_run:
             adopt_database(run, state, args.adopt_run)
+    if args.resume or args.adopt_run:
+        if available_bytes(run / "database") < reserved_during_import:
+            raise ValueError("insufficient database headroom to resume the import")
     attempt_id = uuid.uuid4().hex
     attempt_dir = run / attempt_id
     attempt_dir.mkdir()

@@ -81,6 +81,16 @@ raise SystemExit(int(sys.argv[2]))
                 (root / 'leases' / (scratch.name + '.json')).unlink()
         else:
             assert events[-1]['scratch_cleanup']['removed'] and not scratch.exists()
+    missing = output / 'missing-command.jsonl'
+    failed = subprocess.run(
+        ['systemd-run', '--user', '--quiet', '--wait', '--pipe', '--collect',
+         '-p', 'MemoryMax=134217728', '-p', 'MemorySwapMax=0', sys.executable,
+         str(pathlib.Path(__file__).with_name('measure.py')), str(missing), str(output / 'absent-command')],
+        capture_output=True, timeout=60)
+    terminal = json.loads(missing.read_text().splitlines()[-1])
+    assert failed.returncode == 1 and terminal['event'] == 'exit' and terminal['native_code'] is None, terminal
+    assert terminal['scratch_cleanup']['removed'] and terminal['spawn_error']
+    records.append(dict(case="spawn-failure-receipt", exit=failed.returncode))
     invalid_receipt = output / 'invalid-ttl.jsonl'
     invalid = subprocess.run(
         ['systemd-run', '--user', '--quiet', '--wait', '--pipe', '--collect',

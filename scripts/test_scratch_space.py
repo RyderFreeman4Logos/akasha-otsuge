@@ -1,6 +1,8 @@
+from contextlib import nullcontext
 from pathlib import Path
 import errno
 import struct
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -26,8 +28,8 @@ class ScratchSpace(unittest.TestCase):
         self.files("allocation/metadata", chunk_size=16)
         (self.fs / "allocation/metadata/dup").mkdir()
         self.enterContext(patch.object(space, "BTRFS_SYSFS", self.root))
-        self.verify_sysfs = space.verify_sysfs
-        self.enterContext(patch.object(space, "verify_sysfs"))
+        self.sysfs_counters = space.sysfs_counters
+        self.enterContext(patch.object(space, "sysfs_counters", side_effect=nullcontext))
         self.ioctl = self.enterContext(patch.object(space.fcntl, "ioctl", side_effect=self.kernel))
 
     def files(self, group, **values):
@@ -77,7 +79,7 @@ class ScratchSpace(unittest.TestCase):
         self.files("qgroups/1_5", limit_flags=2, exclusive=90, max_exclusive=100,
                    rsv_data=1, rsv_meta_pertrans=1, rsv_meta_prealloc=1)
         self.files("qgroups/1_6", limit_flags=2)
-        with patch.object(space.subprocess, "check_output", return_value=" 0/256 ...\n 1/5 ..."):
+        with patch.object(space.subprocess, "check_output", return_value="0/256 80 0 1/5 subvolume\n1/5 80 0 - <1 member group>"):
             self.assertEqual(space.available_bytes(self.root), 7)
         self.files("qgroups", inconsistent=1)
         with self.assertRaisesRegex(ValueError, "inconsistent"):
@@ -96,6 +98,9 @@ class ScratchSpace(unittest.TestCase):
                        rsv_data=1, rsv_meta_pertrans=1, rsv_meta_prealloc=1)
         with patch.object(space.subprocess, "check_output", side_effect=PermissionError()):
             self.assertEqual(space.available_bytes(self.root), 32)
+        for partial in ("0/256 40 10 1/3 path", "0/256 40 10 - path\ninvalid"):
+            with patch.object(space.subprocess, "check_output", return_value=partial):
+                self.assertEqual(space.available_bytes(self.root), 32)
 
     def test_writable_overlay_follows_the_existing_upper_ancestor_in_its_namespace(self):
         proc = self.root / "proc"
@@ -124,17 +129,61 @@ class ScratchSpace(unittest.TestCase):
             space.overlay_available(fd, proc, Path("/overlay/inside/lower-only"), set(), 100)
 
     def test_unmasked_kernel_quota_directory_and_read_only_subvolume(self):
-        fs = Path("/sys/fs/btrfs/") / str(self.fsid)
-        mounts = b"1 0 0:2 / /sys ro - sysfs sysfs ro\n"
-        with patch.object(Path, "read_bytes", return_value=mounts):
-            self.verify_sysfs(fs)
-        for masked in (b"2 1 0:3 / /sys ro - tmpfs tmp ro",
-                       f"2 1 0:3 / {fs}/qgroups ro - tmpfs tmp ro".encode()):
-            with patch.object(Path, "read_bytes", return_value=mounts + masked):
-                with self.assertRaisesRegex(ValueError, "Btrfs counter"):
-                    self.verify_sysfs(fs)
+        fd = space.os.open(self.fs, space.os.O_RDONLY)
+        try:
+            real = space.mount_id(fd).decode()
+        finally:
+            space.os.close(fd)
+        read_bytes = Path.read_bytes
+        lines = f"{real} 1 0:2 /fs/btrfs/{self.fsid} {self.fs} ro - sysfs sysfs ro\n"
+
+        def mounts(text):
+            return patch.object(Path, "read_bytes", lambda p: text.encode() if p.name == "mountinfo" else read_bytes(p))
+
+        with mounts(lines), self.sysfs_counters(self.fs) as pinned:
+            self.assertTrue(pinned.samefile(self.fs))
+        for hidden in (f"91 1 0:2 /fs/btrfs/{self.fsid} {self.fs} ro - sysfs sysfs ro\n"
+                       f"{real} 1 0:9 / {self.root} ro - tmpfs tmp ro",
+                       lines + f"92 1 0:9 / {self.fs}/qgroups ro - tmpfs tmp ro"):
+            with mounts(hidden), self.assertRaisesRegex(ValueError, "Btrfs counter"), self.sysfs_counters(self.fs):
+                self.fail("masked kernel counters accepted")
         self.root_flags = 1
         self.assertEqual(space.available_bytes(self.root), 0)
+
+    def test_real_launcher_refuses_both_scratch_limits_before_starting_worker(self):
+        from spikes import measure
+        root = self.root / "managed"
+        receipt = self.root / "receipt"
+        self.assertGreater(space.os.statvfs(self.root).f_bavail, 16)
+        group_files = {"cgroup.procs": str(space.os.getpid()), "memory.max": "4096",
+                       "memory.swap.max": "0", "memory.high": "max"}
+        read_text = Path.read_text
+
+        def read(path, *args, **kwargs):
+            if path.is_relative_to(Path("/sys/fs/cgroup")) and path.name in group_files:
+                return group_files[path.name]
+            return read_text(path, *args, **kwargs)
+
+        def capacity(path):
+            self.assertEqual(path.parent, root)
+            return space.available_bytes(path)
+
+        self.files("qgroups", inconsistent=0)
+        for name, quota, data in [("quota", 15, 800), ("filesystem", 800, 15)]:
+            self.files("qgroups/0_256", limit_flags=1, max_referenced=quota, referenced=0,
+                       rsv_data=0, rsv_meta_pertrans=0, rsv_meta_prealloc=0)
+            self.files("allocation/data", total_bytes=200 + data)
+            self.raw_free = 0
+            with self.subTest(name), patch.dict(space.os.environ, AKASHA_SCRATCH_ROOT=str(root),
+                    AKASHA_SPIKE_DISK_RESERVE_BYTES="80", AKASHA_MEASURE_SCRATCH_MIN_BYTES="16"), \
+                    patch.object(Path, "read_text", read), patch.object(sys, "argv", ["measure", str(receipt), "false"]), \
+                    patch.object(measure, "available_bytes", side_effect=capacity) as probe, \
+                    patch.object(measure.subprocess, "Popen") as spawn:
+                with self.assertRaisesRegex(ValueError, "planned native scratch"):
+                    measure.main()
+                probe.assert_called_once()
+                spawn.assert_not_called()
+                self.assertFalse(receipt.exists())
 
     def test_other_filesystem_uses_its_normal_available_space(self):
         self.ioctl.side_effect = OSError(errno.ENOTTY, "unsupported")
