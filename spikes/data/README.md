@@ -51,10 +51,13 @@ revalidated. The command reserves 30 GiB of free space. On Btrfs, the preflight
 checks allocated data and metadata headroom, unallocated device bytes, and
 quota limits. For multi-device Btrfs it counts only space in allocated data
 chunks because per-device totals do not establish chunk placement. Without
-permission to read quota ancestry, it uses the smallest headroom of all possible parent groups. On an overlay, the upper directory's
-filesystem ID and inode must match the kernel-visible merged directory in the
-target namespace. A hidden upper, a synthetic overlay filesystem ID, or a
-lower-only bind mount can prevent verification. Use a directly mounted scratch
+permission to read quota ancestry, it uses the smallest headroom of all possible parent groups.
+On an overlay, the upper directory's filesystem ID and inode must match the
+merged mount root in the target namespace. A directory present in both layers
+can have a synthetic inode. For those descendants the check requires the same
+upper mount, filesystem and Btrfs subvolume as the verified root.
+A hidden upper, a synthetic overlay filesystem ID, or a bind mount rooted at
+a lower-only or synthetic-inode directory can prevent verification. Use a directly mounted scratch
 volume for those configurations. The download receipt does not count
 downloaded bytes as eligible content or assert that 16 shards pass acceptance.
 

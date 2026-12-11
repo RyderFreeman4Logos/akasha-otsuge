@@ -126,9 +126,43 @@ class ScratchSpace(unittest.TestCase):
             self.assertEqual(backing.call_args.args[2], Path("/upper/inside"))
             self.assertEqual([c.args[1].relative_to(proc / "root") for c in identity.call_args_list],
                              [Path("overlay"), Path("overlay/inside")])
+        # A bind of an upper child onto itself changes only its mount ID.
+        real_mount_id = space.mount_id
+        def bound_child(open_fd):
+            if Path(f"/proc/self/fd/{open_fd}").samefile(upper / "inside"):
+                return b"bound"
+            return real_mount_id(open_fd)
+
+        with patch.object(space, "mount_id", side_effect=bound_child), patch.object(space, "verify_upper"):
+            with self.assertRaisesRegex(ValueError, "overmounted"):
+                space.overlay_available(fd, proc, Path("/overlay/inside/lower-only"), set(), 100)
         (proc / "mountinfo").write_text(row.replace("upperdir=/upper", "upperdir=/hidden"))
         with self.assertRaises((ValueError, NotADirectoryError)):
             space.overlay_available(fd, proc, Path("/overlay/inside/lower-only"), set(), 100)
+
+    def test_synthetic_overlay_inode_requires_a_verified_btrfs_ancestor(self):
+        upper, merged = self.root / "upper", self.root / "merged"
+        (upper / "child").mkdir(parents=True)
+        merged.mkdir()
+        root, child = (space.os.open(p, space.os.O_RDONLY) for p in (upper, upper / "child"))
+        self.addCleanup(space.os.close, root)
+        self.addCleanup(space.os.close, child)
+        mount = space.mount_id(child)
+        with self.assertRaisesRegex(ValueError, "upper directory identity"):
+            space.verify_upper(child, merged, mount, None)
+        space.verify_upper(child, merged, mount, root)
+        with self.assertRaisesRegex(ValueError, "upper directory identity"):
+            space.verify_upper(child, merged, b"different", root)
+        first = self.kernel(root, 0x81F8943C, None)
+        for changed in (0, 296):
+            other = bytearray(first)
+            other[changed] ^= 1
+            self.ioctl.side_effect = [first, bytes(other)]
+            with self.assertRaisesRegex(ValueError, "upper directory identity"):
+                space.verify_upper(child, merged, mount, root)
+        self.ioctl.side_effect = OSError(errno.ENOTTY, "not Btrfs")
+        with self.assertRaisesRegex(ValueError, "upper directory identity"):
+            space.verify_upper(child, merged, mount, root)
 
     def test_unmasked_kernel_quota_directory_and_read_only_subvolume(self):
         fd = space.os.open(self.fs, space.os.O_RDONLY)
