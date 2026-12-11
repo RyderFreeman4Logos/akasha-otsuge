@@ -4,6 +4,7 @@
 from contextlib import ExitStack
 import hashlib
 import json
+import os
 import pathlib
 import resource
 import subprocess
@@ -83,10 +84,28 @@ def executable_event(child, cgroup):
             "start_ticks": ticks, "cgroup": str(cgroup)}
 
 
+def record_exit(samples, release, started, *, result, **details):
+    outcome = dict(native_code=result, **details)
+    samples.write(json.dumps(dict(event="native_exit", seconds=time.monotonic() - started, **outcome)) + "\n")
+    samples.flush()
+    os.fsync(samples.fileno())
+    directory = os.open(pathlib.Path(samples.name).parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
+    cleanup = release()
+    code = result if result is not None and cleanup["removed"] else 1
+    samples.write(json.dumps(dict(event="exit", code=code, scratch_cleanup=cleanup,
+                                  seconds=time.monotonic() - started, **outcome)) + "\n")
+    samples.flush()
+    os.fsync(samples.fileno())
+    return code
+
+
 def main():
     if len(sys.argv) < 3:
         raise SystemExit("usage: measure.py NEW_JSONL COMMAND [ARG ...]")
-    import os
 
     cgroup = pathlib.Path("/sys/fs/cgroup" + pathlib.Path("/proc/self/cgroup").read_text().strip().split("::")[1])
     # Running this in a shared login scope would count unrelated processes.
@@ -102,13 +121,16 @@ def main():
         raise FileExistsError(receipt)
     with ExitStack() as run:
         scratch, release = run.enter_context(allocate(receipt, cgroup))
-        required = int(os.environ.get("AKASHA_MEASURE_SCRATCH_MIN_BYTES",
-                                      os.environ.get("AKASHA_SPIKE_DISK_RESERVE_BYTES", 0)))
-        if required < 0:
-            raise ValueError("scratch space requirement must be nonnegative")
-        if required and available_bytes(scratch) < required:
-            raise ValueError("insufficient space for the planned native scratch and reserve")
-        samples = run.enter_context(receipt.open("x", encoding="utf-8"))
+        with ExitStack() as preflight:
+            preflight.callback(release)
+            required = int(os.environ.get("AKASHA_MEASURE_SCRATCH_MIN_BYTES",
+                                          os.environ.get("AKASHA_SPIKE_DISK_RESERVE_BYTES", 0)))
+            if required < 0:
+                raise ValueError("scratch space requirement must be nonnegative")
+            if required and available_bytes(scratch) < required:
+                raise ValueError("insufficient space for the planned native scratch and reserve")
+            samples = run.enter_context(receipt.open("x", encoding="utf-8"))
+            preflight.pop_all()
         child = None
         try:
             env = dict(os.environ, TMPDIR=str(scratch))
@@ -124,9 +146,7 @@ def main():
             try:
                 child = subprocess.Popen(sys.argv[2:], env=env)
             except OSError as error:
-                samples.write(json.dumps({"event": "exit", "code": 1, "native_code": None,
-                                          "spawn_error": str(error), "scratch_cleanup": release(),
-                                          "seconds": time.monotonic() - started}) + "\n")
+                record_exit(samples, release, started, result=None, spawn_error=str(error))
                 raise
             samples.write(json.dumps(executable_event(child, cgroup)) + "\n")
             while True:
@@ -157,10 +177,7 @@ def main():
                 samples.flush()
                 result = child.poll()
                 if result is not None:
-                    cleanup = release()
-                    code = result if cleanup['removed'] else 1
-                    samples.write(json.dumps({"event": "exit", "code": code, "native_code": result,
-                                              "scratch_cleanup": cleanup, "seconds": time.monotonic() - started}) + "\n")
+                    code = record_exit(samples, release, started, result=result)
                     raise SystemExit(code if code >= 0 else 128 - code)
                 time.sleep(1)
         finally:

@@ -83,6 +83,85 @@ with allocate(Path(sys.argv[1]), Path(sys.argv[2])) as (payload, release):
             self.assertTrue(payload.exists())
             finish.assert_called_once()
 
+    def test_missing_payload_retry_must_persist_removal_before_forgetting_lease(self):
+        payload = self.abandoned()
+        registry = self.root / "leases"
+        lease = registry / (payload.name + ".json")
+        if json.loads(lease.read_text())["registration"] is None:
+            self.skipTest("deferred cleanup requires user xattrs")
+        with patch.object(scratch, "guard_consumers", return_value=set()), \
+                patch.object(os, "fsync", side_effect=OSError(errno.EIO, "sync failed")):
+            for _ in range(2):
+                row = self.check(payload, apply=True)
+                self.assertFalse(row["removed"])
+                self.assertIn("sync failed", row["reason"])
+                self.assertFalse(payload.exists())
+                self.assertTrue(lease.exists())
+        synced = []
+        fsync = os.fsync
+
+        def sync(fd):
+            synced.append((scratch.identity(fd), lease.exists()))
+            fsync(fd)
+
+        with patch.object(os, "fsync", sync):
+            self.assertFalse(self.check(payload)["removed"])
+            self.assertEqual(synced, [])
+            self.assertTrue(self.check(payload, apply=True)["removed"])
+        self.assertEqual(synced, [(scratch.identity(self.root), True), (scratch.identity(registry), False)])
+
+    def test_failed_outcome_sync_preserves_scratch_for_deferred_collection(self):
+        from spikes import measure
+        with self.assertRaisesRegex(OSError, "sync failed"):
+            with scratch.allocate(self.receipt, self.group) as (payload, release):
+                lease = self.root / "leases" / (payload.name + ".json")
+                if json.loads(lease.read_text())["registration"] is None:
+                    self.skipTest("deferred cleanup requires user xattrs")
+                with self.receipt.open("w") as samples, \
+                        patch.object(os, "fsync", side_effect=OSError(errno.EIO, "sync failed")):
+                    measure.record_exit(samples, release, 0, result=7)
+        self.assertTrue(payload.exists())
+        self.assertTrue(lease.exists())
+        self.assertEqual(json.loads(self.receipt.read_text())["event"], "native_exit")
+
+    def test_failed_registry_sync_keeps_worker_status_and_reports_uncertain_lease(self):
+        from spikes import measure
+        fsync = os.fsync
+        with scratch.allocate(self.receipt, self.group) as (payload, release):
+            registry = scratch.identity(self.root / "leases")
+
+            def sync(fd):
+                if scratch.identity(fd) == registry:
+                    raise OSError(errno.EIO, "registry sync failed")
+                fsync(fd)
+
+            with self.receipt.open("w") as samples, patch.object(os, "fsync", sync):
+                self.assertEqual(measure.record_exit(samples, release, 0, result=7), 7)
+        self.assertFalse(payload.exists())
+        outcome, terminal = map(json.loads, self.receipt.read_text().splitlines())
+        self.assertEqual(outcome["native_code"], terminal["code"])
+        cleanup = terminal["scratch_cleanup"]
+        self.assertTrue(cleanup["removed"])
+        self.assertFalse(cleanup["lease_retirement_confirmed"])
+        self.assertIn("registry sync failed", cleanup["reason"])
+
+    def test_failed_final_append_keeps_only_the_native_outcome(self):
+        from spikes import measure
+        with self.assertRaisesRegex(OSError, "final write failed"):
+            with scratch.allocate(self.receipt, self.group) as (payload, release), self.receipt.open("w") as samples:
+                write = samples.write
+
+                def append(line):
+                    if json.loads(line)["event"] == "exit":
+                        raise OSError(errno.ENOSPC, "final write failed")
+                    return write(line)
+
+                with patch.object(samples, "write", append):
+                    measure.record_exit(samples, release, 0, result=0)
+        self.assertFalse(payload.exists())
+        self.assertEqual(json.loads(self.receipt.read_text())["event"], "native_exit")
+
+
     def test_persistent_identity_ignores_volatile_device_number(self):
         with self.receipt.open() as file:
             before = scratch.identity(file.fileno())
@@ -189,6 +268,10 @@ with allocate(Path(sys.argv[1]), Path(sys.argv[2])) as (payload, release):
                 lease = self.root / "leases" / (payload.name + ".json")
                 self.assertIsNone(json.loads(lease.read_text())["registration"])
                 self.assertTrue(release()["removed"])
+            with self.assertRaisesRegex(OSError, "observer failed"):
+                with scratch.allocate(self.receipt, self.group) as (payload, _):
+                    raise OSError("observer failed")
+            self.assertFalse(payload.exists())
         payload = self.abandoned()
         lease = self.root / "leases" / (payload.name + ".json")
         record = json.loads(lease.read_text())

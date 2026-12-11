@@ -237,6 +237,21 @@ def tree(fd, mount, device, refs, remove):
             os.unlink(name, dir_fd=fd)
 
 
+def forget_lease(rootfd, lease, record, result):
+    # A retry can see a missing payload after the first directory sync failed.
+    os.fsync(rootfd)
+    result.update(removed=True, lease_retirement_confirmed=False)
+    registry = os.open("leases", DIRECTORY, dir_fd=rootfd)
+    try:
+        if identity(lease.name, dir_fd=registry) != record["lease"]:
+            raise ValueError("lease identity changed")
+        os.unlink(lease.name, dir_fd=registry)
+        os.fsync(registry)
+        result["lease_retirement_confirmed"] = True
+    finally:
+        os.close(registry)
+
+
 def finish(root, name, record, lease, *, apply, owner_fd=None):
     owned = owner_fd is not None
     payload = root / name
@@ -264,18 +279,18 @@ def finish(root, name, record, lease, *, apply, owner_fd=None):
             raise ValueError("lease has not expired")
         if identity(lease) != record["lease"]:
             raise ValueError("lease identity changed")
-        try:
-            payload_id = identity(payload)
-        except FileNotFoundError:
-            if apply:
-                lease.unlink()
-            return dict(result, eligible=True, removed=apply, reason="payload already absent")
-        if payload_id != record["payload"]:
-            raise ValueError("payload identity changed")
         rootfd = os.open(root, DIRECTORY)
         try:
             if identity(rootfd) != record["root"]:
                 raise ValueError("root identity changed")
+            try:
+                payload_id = identity(name, dir_fd=rootfd)
+            except FileNotFoundError:
+                if apply:
+                    forget_lease(rootfd, lease, record, result)
+                return dict(result, eligible=True, removed=apply, reason="payload already absent")
+            if payload_id != record["payload"]:
+                raise ValueError("payload identity changed")
             mount = active_mount(rootfd)
             refs = guard_consumers(payload, mount, deferred=not owned, owner_fd=owner_fd)
             fd = os.open(name, DIRECTORY, dir_fd=rootfd)
@@ -296,8 +311,7 @@ def finish(root, name, record, lease, *, apply, owner_fd=None):
                     if identity(name, dir_fd=rootfd) != record["payload"]:
                         raise ValueError("payload identity changed")
                     os.rmdir(name, dir_fd=rootfd)
-                    os.fsync(rootfd)  # Persist removal before forgetting its registration.
-                    lease.unlink()
+                    forget_lease(rootfd, lease, record, result)
             finally:
                 os.close(fd)
         finally:
@@ -371,8 +385,11 @@ def allocate(receipt, cgroup):
             return cleanup
         try:
             yield payload, release
-        finally:
-            release()
+        except BaseException:
+            if token is None:  # Only this live descriptor can prove ownership.
+                release()
+            raise
+        release()
 
 
 def collect(root, apply=False):

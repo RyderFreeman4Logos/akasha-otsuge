@@ -247,8 +247,14 @@ starting a worker with a disk plan. It records a lease under `leases/`. It inclu
 time, service cgroup, receipt path, expiry and optional `AKASHA_SCRATCH_ISSUE`
 label. Keep archives, packages, and receipts outside run directories.
 
-A normal exit releases the native scratch once its service workers exit. After
-a crash, registrations expire after 86,400 seconds by default. Set
+The observer syncs samples and a `native_exit` event to disk before releasing
+scratch. A failure before that sync leaves a marked directory for crash
+recovery. Without user extended attributes the observer attempts cleanup
+while it still holds the directory open. Only the final `exit` event includes
+the cleanup result. If that event is missing, the run is incomplete even if
+scratch was already removed. A false `lease_retirement_confirmed` alongside
+`removed: true` means the data is gone but the lease may reappear on restart.
+Registrations expire after 86,400 seconds by default. Set
 `AKASHA_SCRATCH_TTL_SECONDS` before starting a run to change that interval.
 Inspect the registered paths and reasons for retaining them with
 `python3 scripts/cleanup_scratch.py --root /absolute/path/to/.akasha-scratch`.

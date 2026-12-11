@@ -51,6 +51,7 @@ raise SystemExit(int(sys.argv[2]))
         records.append(dict(unit=unit, command=command, exit=result.returncode, expected=expected))
         (output / 'commands.json').write_text(json.dumps(records, indent=2) + '\n')
         assert events[-1]['event'] == 'exit' and events[-1]['code'] == expected, events[-1]
+        assert events[-2]['event'] == 'native_exit' and events[-2]['native_code'] == (7 if mode == '7' else 0)
         reply = json.loads(result.stdout)
         scratch = pathlib.Path(reply['scratch'])
         assert scratch.parent == root and scratch.parent.stat().st_dev == output.stat().st_dev, scratch
@@ -117,7 +118,8 @@ raise SystemExit(7)
          '-p', 'MemoryMax=134217728', '-p', 'MemorySwapMax=0', sys.executable,
          str(pathlib.Path(__file__).with_name('measure.py')), str(missing), str(output / 'absent-command')],
         capture_output=True, timeout=60)
-    terminal = json.loads(missing.read_text().splitlines()[-1])
+    outcome, terminal = map(json.loads, missing.read_text().splitlines()[-2:])
+    assert outcome['event'] == 'native_exit' and outcome['spawn_error'] == terminal['spawn_error']
     assert failed.returncode == 1 and terminal['event'] == 'exit' and terminal['native_code'] is None, terminal
     assert terminal['scratch_cleanup']['removed'] and terminal['spawn_error']
     records.append(dict(case="spawn-failure-receipt", exit=failed.returncode))
@@ -142,6 +144,7 @@ raise SystemExit(7)
         capture_output=True, timeout=60)
     assert blocked.returncode != 0 and b'planned native scratch' in blocked.stderr, blocked
     assert not sentinel.exists() and not denied.exists()
+    assert not any((output / 'configured-root' / 'leases').iterdir())
     records.append(dict(case="denied-scratch-before-worker", exit=blocked.returncode))
     (output / 'result.json').write_text(json.dumps(dict(status='passed', cases=records), indent=2) + '\n')
     print(json.dumps(dict(status='passed', cases=len(records))))
