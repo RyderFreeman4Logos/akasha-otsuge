@@ -4,6 +4,8 @@
 import json
 import os
 import pathlib
+import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -64,6 +66,31 @@ class Adoption(unittest.TestCase):
             publish(rollback, {**prefix, "durable_documents": 16})
             with self.assertRaisesRegex(ValueError, "headroom"):
                 check_resume_space(rollback.parent, saved["identity"], self.corpus, previous)
+
+    def test_historical_zero_byte_checkpoint_recovers_only_needed_frozen_prefix(self):
+        manifest = self.source / "frozen.json"
+        manifest.write_text("{}")
+        self.state["identity"]["manifest_sha256"] = digest(manifest)
+        publish(self.source / "state.json", self.old)
+        db = self.source / "database"
+        publish(db / "import-progress.json", {"phase": "verify_prefix", "manifest_sha256": digest(manifest),
+                "completed": 0, "durable_documents": 32, "content_bytes": 0})
+        producer = subprocess.Popen
+        emitted = "import json; print(json.dumps({'body':'é' * 8})); print(json.dumps({'body':'0123456789abcdef'})); print('bad row')"
+
+        def frozen_stream(command, **options):
+            self.assertEqual(command[-3:], ["stream", self.state["identity"]["input"], str(manifest)])
+            return producer([sys.executable, "-c", emitted], **options)
+
+        with patch("import_corpus.available_bytes", return_value=98), \
+                patch("import_corpus.subprocess.Popen", side_effect=frozen_stream) as spawn, \
+                patch("import_corpus.stop", side_effect=lambda unit, reader: reader.wait(timeout=5)):
+            adopt_database(self.run, self.state, self.corpus, self.source, manifest=manifest)
+            self.assertEqual(self.state["resume_prefix"], {"documents": 2, "content_bytes": 32})
+            saved = json.loads((self.run / "state.json").read_text())
+            check_resume_space(self.run / "database", saved["identity"], self.corpus, saved["resume_prefix"],
+                               manifest=manifest)
+            spawn.assert_called_once()
 
     def verify_transfer(self):
         self.assertFalse((self.source / "database").exists())
