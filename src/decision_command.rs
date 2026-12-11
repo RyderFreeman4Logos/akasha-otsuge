@@ -3,6 +3,10 @@ use serde_json::{Value, json};
 use std::time::Duration;
 
 pub(super) fn parse_correction_group(input: &str) -> Result<akasha_otsuge::grill::CorrectionGroup> {
+    // Serde also accepts positional arrays for structs; the CLI accepts JSON objects.
+    if !input.trim_start().starts_with('{') {
+        return Err(Error("INVALID_ARGUMENT"));
+    }
     if let Ok(group) = serde_json::from_str(input) {
         return Ok(group);
     }
@@ -124,17 +128,23 @@ pub(super) async fn finish(
     if let ["grill", "answers", job, "--correction-group", question] = command
         && response.get("error").is_none()
     {
-        let groups = response["data"]["correction_groups"]
-            .as_array()
-            .ok_or(Error("PROTOCOL_INVALID"))?;
-        let mut matches = groups.iter().filter(|g| g["question_id"] == *question);
-        let group = matches.next().ok_or(Error("GRILL_ANSWER_NOT_FOUND"))?;
-        if matches.next().is_some() || group["job_id"] != *job {
-            return Err(Error("PROTOCOL_INVALID"));
-        }
-        response["data"] = group.clone();
+        response["data"] = select_correction_group(&response["data"], job, question)?;
     }
     outcome(response)
+}
+
+fn select_correction_group(data: &Value, job: &str, question: &str) -> Result<Value> {
+    let groups = data["correction_groups"]
+        .as_array()
+        .ok_or(Error("PROTOCOL_INVALID"))?;
+    let mut matches = groups.iter().filter(|g| g["question_id"] == question);
+    let value = matches.next().ok_or(Error("GRILL_ANSWER_NOT_FOUND"))?;
+    let group: akasha_otsuge::grill::CorrectionGroup =
+        serde_json::from_value(value.clone()).map_err(|_| Error("PROTOCOL_INVALID"))?;
+    if matches.next().is_some() || group.job_id != job || !(2..=3).contains(&group.targets.len()) {
+        return Err(Error("PROTOCOL_INVALID"));
+    }
+    Ok(serde_json::to_value(group)?)
 }
 
 #[cfg(test)]
@@ -147,6 +157,17 @@ mod tests {
         let mut reply =
             json!({"schema_version":ipc::VERSION,"request_id":"read","sequence":1,"data":group});
         assert!(parse_correction_group(&reply.to_string()).is_ok());
+        assert!(
+            parse_correction_group(&json!([ipc::VERSION, "read", 1, group]).to_string()).is_err()
+        );
+        assert!(
+            select_correction_group(
+                &json!({"correction_groups":[{"job_id":"job","question_id":"q","targets":{}}]}),
+                "job",
+                "q"
+            )
+            .is_err()
+        );
         reply["error"] = json!({"code":"READ_DENIED"});
         assert!(parse_correction_group(&reply.to_string()).is_err());
         assert!(
