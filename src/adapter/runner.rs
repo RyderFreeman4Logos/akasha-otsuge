@@ -263,7 +263,7 @@ pub enum CallerDecision {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         query: Option<String>,
     },
-    Correct(DecisionCorrection),
+    Correct(#[serde(deserialize_with = "native_correction")] DecisionCorrection),
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -276,6 +276,77 @@ pub struct DecisionCorrection {
     pub qualifiers: Option<DecisionQualifiers>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub grill_group: Option<crate::grill::CorrectionGroup>,
+}
+
+fn native_correction<'de, D: serde::Deserializer<'de>>(
+    input: D,
+) -> std::result::Result<DecisionCorrection, D::Error> {
+    use crate::grill::{CorrectionGroup, CorrectionTarget};
+    use serde::de::{Error as _, MapAccess, Visitor, value::MapAccessDeserializer};
+    use std::marker::PhantomData;
+
+    // Derived JSON structs also accept positional arrays. Native shorthand requires named fields.
+    struct Object<T>(T);
+    impl<'de, T: Deserialize<'de>> Deserialize<'de> for Object<T> {
+        fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+            struct Fields<T>(PhantomData<T>);
+            impl<'de, T: Deserialize<'de>> Visitor<'de> for Fields<T> {
+                type Value = Object<T>;
+                fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    f.write_str("a JSON object")
+                }
+                fn visit_map<A: MapAccess<'de>>(
+                    self,
+                    map: A,
+                ) -> std::result::Result<Self::Value, A::Error> {
+                    T::deserialize(MapAccessDeserializer::new(map)).map(Object)
+                }
+            }
+            d.deserialize_map(Fields(PhantomData))
+        }
+    }
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Group {
+        job_id: String,
+        question_id: String,
+        targets: Vec<Object<CorrectionTarget>>,
+    }
+    #[derive(Deserialize)]
+    #[serde(untagged, deny_unknown_fields)]
+    enum Input {
+        Anchored(DecisionCorrection),
+        Group {
+            claim: String,
+            qualifiers: Option<Object<DecisionQualifiers>>,
+            grill_group: Object<Group>,
+        },
+    }
+    match Input::deserialize(input)? {
+        Input::Anchored(correction) => Ok(correction),
+        Input::Group {
+            claim,
+            qualifiers,
+            grill_group: Object(input),
+        } => {
+            let group = CorrectionGroup {
+                job_id: input.job_id,
+                question_id: input.question_id,
+                targets: input.targets.into_iter().map(|target| target.0).collect(),
+            };
+            let first = group
+                .targets
+                .first()
+                .ok_or_else(|| D::Error::custom("empty Grill correction group"))?;
+            Ok(DecisionCorrection {
+                memory_id: first.memory_id.clone(),
+                revision: first.revision,
+                claim,
+                qualifiers: qualifiers.map(|fields| fields.0),
+                grill_group: Some(group),
+            })
+        }
+    }
 }
 
 impl CallerDecision {
@@ -704,6 +775,49 @@ mod decision_tests {
         let original = br#"{"action":"grillme","project":"alpha"}"#;
         let action: CallerDecision = serde_json::from_slice(original).unwrap();
         assert_eq!(serde_json::to_vec(&action).unwrap(), original);
+    }
+
+    #[test]
+    fn group_only_corrections_bind_the_same_action_as_the_first_explicit_target() {
+        let target = json!({"role":"expert","memory_id":"one","revision":2,"claim":"CSV"});
+        let peer = json!({"role":"reviewer","memory_id":"two","revision":3,"claim":"CSV"});
+        let group = json!({"job_id":"job","question_id":"format","targets":[target,peer]});
+        let args = json!({"action":"correct","grill_group":group,"claim":"Use TSV"});
+        let action: CallerDecision = serde_json::from_value(args.clone()).unwrap();
+        let mut explicit = args.clone();
+        explicit["memory_id"] = json!("one");
+        explicit["revision"] = json!(2);
+        assert_eq!(serde_json::to_value(&action).unwrap(), explicit);
+        let operation = action.operation().unwrap();
+        let name = json!("akasha_decision");
+        operation.validate_call(&name, &explicit).unwrap();
+        explicit["memory_id"] = json!("two");
+        explicit["revision"] = json!(3);
+        assert!(operation.validate_call(&name, &explicit).is_err());
+        for (field, value) in [
+            ("memory_id", json!("one")),
+            ("revision", json!(2)),
+            ("memory_id", json!(null)),
+            ("unknown", json!(false)),
+        ] {
+            let mut invalid = args.clone();
+            invalid[field] = value;
+            assert!(serde_json::from_value::<CallerDecision>(invalid).is_err());
+        }
+        let raw = args.to_string();
+        for field in [r#""job_id":"job""#, r#""revision":3"#] {
+            let repeated = raw.replace(field, &format!("{field},{field}"));
+            assert_ne!(raw, repeated);
+            assert!(serde_json::from_str::<CallerDecision>(&repeated).is_err());
+        }
+        let mut positional = args.clone();
+        positional["qualifiers"] = json!([[], []]);
+        assert!(serde_json::from_value::<CallerDecision>(positional).is_err());
+        for invalid in [json!([]), json!([["expert", "one", 2, "CSV"]])] {
+            let mut invalid_args = args.clone();
+            invalid_args["grill_group"]["targets"] = invalid;
+            assert!(serde_json::from_value::<CallerDecision>(invalid_args).is_err());
+        }
     }
 
     #[test]
