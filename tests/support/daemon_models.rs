@@ -20,8 +20,6 @@ fn publish(path: &std::path::Path, value: &Value) {
 fn wall_clock_case(real: bool, receipt: Option<PathBuf>) -> Value {
     use akasha_otsuge::ipc::now_ms;
     use sha2::{Digest, Sha256};
-    let started_at = now_ms().unwrap();
-    let started = Instant::now();
     let (success_delay, limit) = if real { (1605, 1700) } else { (1, 2) };
     let success = Endpoint::with_mode(Mode::Delay(success_delay));
     let over = Endpoint::with_mode(Mode::Delay(limit + 2));
@@ -35,6 +33,9 @@ fn wall_clock_case(real: bool, receipt: Option<PathBuf>) -> Value {
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect();
+    // Hashing a large debug binary can outlast the short control before either job exists.
+    let started_at = now_ms().unwrap();
+    let started = Instant::now();
     let identity = json!({"schema_version":1,"binary":binary,"binary_sha256":binary_sha256,"real_wall_clock":real,"success_delay_s":success_delay,"provider_limit_s":limit,"max_attempts":1,"started_at_ms":started_at,"test_pid":std::process::id(),"scratch":daemon.root});
     publish(&receipt.join("admission.json"), &identity);
     let settings = format!(
