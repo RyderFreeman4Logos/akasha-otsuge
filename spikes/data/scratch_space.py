@@ -107,10 +107,30 @@ def sysfs_counters(fs):
         os.close(fd)
 
 
-def verify_upper(fd, merged):
-    stat = merged.stat()
-    if (stat.st_ino, os.statvfs(merged).f_fsid) != (os.fstat(fd).st_ino, os.fstatvfs(fd).f_fsid):
+def verify_upper(fd, merged, overlay_mount, root_fd):
+    # The process root itself is a procfs link. daemon_path already resolved
+    # every component below it using the target's namespace.
+    view = os.open(merged, os.O_PATH | os.O_DIRECTORY)
+    try:
+        if mount_id(view) != overlay_mount or os.fstatvfs(view).f_fsid != os.fstatvfs(fd).f_fsid:
+            raise ValueError("cannot verify writable overlay upper directory identity")
+        if os.fstat(view).st_ino == os.fstat(fd).st_ino:
+            return
+        # OverlayFS may synthesize the inode of a directory present in both
+        # layers. Only a descendant in the verified Btrfs quota domain is safe.
+        if root_fd is not None and os.fstat(fd).st_dev == os.fstat(root_fd).st_dev:
+            try:
+                root = fcntl.ioctl(root_fd, 0x81F8943C, bytes(504))
+                child = fcntl.ioctl(fd, 0x81F8943C, bytes(504))
+            except OSError as exc:
+                if exc.errno != errno.ENOTTY:
+                    raise
+            else:
+                if root[:8] == child[:8] and root[296:312] == child[296:312]:
+                    return
         raise ValueError("cannot verify writable overlay upper directory identity")
+    finally:
+        os.close(view)
 
 
 def overlay_available(fd, proc, visible, seen, free):
@@ -140,6 +160,8 @@ def overlay_available(fd, proc, visible, seen, free):
         upper_origin = upper / mountroot.relative_to("/")
         suffix = upper_origin.relative_to("/") / inside_mount
         directory = os.open(proc / "root", os.O_RDONLY | os.O_DIRECTORY)
+        root_fd = None
+        upper_mount = None
         try:
             resolved = Path("/")
             for n, part in enumerate(suffix.parts):
@@ -152,16 +174,30 @@ def overlay_available(fd, proc, visible, seen, free):
                 os.close(directory)
                 directory = child
                 resolved = resolved / part
+                if resolved == upper:
+                    upper_mount = mount_id(directory)
+                elif upper_mount is not None and mount_id(directory) != upper_mount:
+                    raise ValueError("overlay upper directory is overmounted")
                 # A mounted-over upper can have the same free-space geometry.
                 # Check the kernel-visible overlay object at the root and through
                 # existing copy-ups, before using a candidate quota or device.
                 if resolved.is_relative_to(upper_origin):
                     merged = mountpoint / resolved.relative_to(upper_origin)
-                    verify_upper(directory, proc / "root" / merged.relative_to("/"))
-            if not resolved.is_relative_to(upper_origin):
+                    verify_upper(directory, proc / "root" / merged.relative_to("/"), current_mount, root_fd)
+                    if resolved == upper_origin:
+                        root_fd = os.dup(directory)
+            if root_fd is None or upper_mount is None:
                 raise ValueError("overlay upper directory is hidden in its mount namespace")
+            endpoint = os.open(proc / "root" / visible.relative_to("/"), os.O_PATH | os.O_DIRECTORY)
+            try:
+                if mount_id(endpoint) != current_mount or not os.path.samestat(os.fstat(fd), os.fstat(endpoint)):
+                    raise ValueError("overlay target changed during accounting")
+            finally:
+                os.close(endpoint)
             return min(free, fd_available(directory, proc, resolved, seen | {current_mount}))
         finally:
+            if root_fd is not None:
+                os.close(root_fd)
             os.close(directory)
     raise ValueError("scratch mount is not visible in its namespace")
 
