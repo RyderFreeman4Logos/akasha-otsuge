@@ -77,6 +77,10 @@ pub fn status(
 }
 
 pub(crate) struct VectorIndex {
+    #[cfg(test)]
+    pub(super) ordinary_scans: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
+    pub(super) projections: std::sync::atomic::AtomicUsize,
     lexical_generation: String,
     pub generation: String,
     pub(super) table: Table,
@@ -163,6 +167,10 @@ impl VectorIndex {
             return Err(error("INDEX_CORRUPT"));
         }
         Ok(Self {
+            #[cfg(test)]
+            ordinary_scans: Default::default(),
+            #[cfg(test)]
+            projections: Default::default(),
             generation: progress.generation.clone(),
             lexical_generation: lexical_generation.into(),
             table,
@@ -643,37 +651,94 @@ impl VectorIndex {
         limit: usize,
         authorize: impl Fn() -> Result<()>,
     ) -> Result<Vec<(String, u64)>> {
+        use super::ranking::{Ranking, RankingKey, project};
+        use sha2::{Digest, Sha256};
+
         let filter = format!("scope = '{}'", hash(&serde_json::to_vec(scope)?));
-        let snapshot;
-        let table = if self.group_search && self.table.dataset().is_some() {
-            authorize()?;
-            // Classify and execute on one version even if an append or restore publishes a new one.
-            snapshot = self.table.query_snapshot().await.map_err(index_error)?;
-            let native = snapshot.dataset().ok_or_else(|| error("INDEX_MISSING"))?;
-            let dataset = native.get().await.map_err(index_error)?;
-            if let Some(rows) =
-                segments::search(&dataset, vector, &filter, limit, &authorize).await?
-            {
-                return Ok(rows);
-            }
-            &snapshot
-        } else {
-            &self.table
+        let nearest = |table: &Table| {
+            table
+                .query()
+                .only_if(filter.clone())
+                .select(Select::Columns(vec!["id".into(), "revision".into()]))
+                .limit(limit)
+                .nearest_to(vector)
+                .map(|query| query.distance_type(DistanceType::Cosine).nprobes(16))
+                .map_err(index_error)
         };
         authorize()?;
-        let stream = table
-            .query()
-            .only_if(filter)
-            .select(Select::Columns(vec!["id".into(), "revision".into()]))
-            .limit(limit)
-            .nearest_to(vector)
-            .map_err(index_error)?
-            .distance_type(DistanceType::Cosine)
-            .nprobes(16)
-            .execute()
-            .await
-            .map_err(index_error)?;
-        candidates(stream, limit).await
+        if self.table.dataset().is_none() {
+            let stream = nearest(&self.table)?.execute().await;
+            authorize()?;
+            return candidates(stream.map_err(index_error)?, limit, authorize, None).await;
+        }
+        // Plan, scan and project against the same native version across appends and restores.
+        let table = self.table.query_snapshot().await;
+        authorize()?;
+        let table = table.map_err(index_error)?;
+        let native = table.dataset().ok_or_else(|| error("INDEX_MISSING"))?;
+        let dataset = native.get().await;
+        authorize()?;
+        let dataset = dataset.map_err(index_error)?;
+        if self.group_search
+            && let Some(rows) =
+                segments::search(&dataset, vector, &filter, limit, &authorize).await?
+        {
+            return Ok(rows);
+        }
+        let cache = dataset
+            .session()
+            .file_metadata_cache()
+            .with_key_prefix("akasha-ann-cosine-16")
+            .with_key_prefix(dataset.uri());
+        let mut digest = Sha256::new();
+        for component in vector {
+            digest.update(component.to_le_bytes());
+        }
+        let digest: String = digest
+            .finalize()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let key = RankingKey(format!("{filter}:{limit}:{digest}"));
+        let snapshot = Arc::downgrade(&dataset);
+        let cached = cache.get_with_key(&key).await;
+        authorize()?;
+        if let Some(hit) = cached
+            && hit.snapshot.ptr_eq(&snapshot)
+        {
+            let result = project(&dataset, &hit.ids, limit).await;
+            #[cfg(test)]
+            self.projections
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            authorize()?;
+            return result;
+        }
+        #[cfg(test)]
+        self.ordinary_scans
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let stream = nearest(&table)?.with_row_id().execute().await;
+        authorize()?;
+        let mut ids = Vec::new();
+        let result = candidates(
+            stream.map_err(index_error)?,
+            limit,
+            &authorize,
+            Some(&mut ids),
+        )
+        .await?;
+        if !ids.is_empty() {
+            cache
+                .insert_with_key(
+                    &key,
+                    Arc::new(Ranking {
+                        snapshot,
+                        ids: ids.into_boxed_slice(),
+                    }),
+                )
+                .await;
+            authorize()?;
+        }
+        Ok(result)
     }
 }
 

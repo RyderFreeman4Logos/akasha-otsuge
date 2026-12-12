@@ -1,3 +1,4 @@
+use super::ranking::{Ranking, RankingKey, project};
 use super::*;
 mod tail;
 use lance::{
@@ -138,6 +139,15 @@ pub(super) async fn segmented(
     let Some(mut missing_scope) = uncovered(&dataset, "scope", &scope_indices) else {
         return Ok(None);
     };
+    let witnesses = index.owner.fts_witnesses.with_key_prefix(dataset.uri());
+    let key = RankingKey(format!("{scope}:{limit}:{}", hash(query.as_bytes())));
+    // A replacement can reuse the table URI and version. Only reuse this exact snapshot.
+    let snapshot = Arc::downgrade(&dataset);
+    if let Some(hit) = witnesses.get_with_key(&key).await
+        && hit.snapshot.ptr_eq(&snapshot)
+    {
+        return project(&dataset, &hit.ids, limit).await.map(Some);
+    }
     let equals = SargableQuery::Equals(scope.to_owned().into());
     let mut allowed = RowAddrTreeMap::new();
     for segment in scope_indices {
@@ -182,7 +192,6 @@ pub(super) async fn segmented(
         .file_metadata_cache()
         .with_key_prefix("akasha-segmented-fts")
         .with_key_prefix(dataset.uri());
-    let witnesses = index.owner.fts_witnesses.with_key_prefix(dataset.uri());
     let params = Arc::new(FtsSearchParams::new().with_limit(Some(limit)));
     let mut tokenizer = {
         let (store, _) = body_store(&dataset, &body[0], &cache).await?;
@@ -227,7 +236,9 @@ pub(super) async fn segmented(
         }
         if in_scope && stats.scorer.token_docs.values().any(|df| *df > 0) {
             if let Some(plan) = &stats.plan {
-                remaining -= plan.size_bytes();
+                remaining = remaining
+                    .checked_sub(plan.size_bytes())
+                    .ok_or_else(|| error("INDEX_CORRUPT"))?;
             }
             matching.push((segment, stats.plan));
         }
@@ -296,16 +307,10 @@ pub(super) async fn segmented(
     if best.is_empty() {
         return Ok(Some(Vec::new()));
     }
-    let ids = best.into_iter().map(|d| d.row_id).collect::<Vec<_>>();
-    let projection = dataset
-        .schema()
-        .project(&["id", "revision"])
-        .map_err(index_error)?;
-    let rows = dataset
-        .take_rows(&ids, projection)
-        .await
-        .map_err(index_error)?;
-    let mut result = Vec::new();
-    collect_candidates(&rows, limit, &mut result)?;
+    let ids = best.into_iter().map(|d| d.row_id).collect::<Box<[_]>>();
+    let result = project(&dataset, &ids, limit).await?;
+    witnesses
+        .insert_with_key(&key, Arc::new(Ranking { snapshot, ids }))
+        .await;
     Ok(Some(result))
 }
