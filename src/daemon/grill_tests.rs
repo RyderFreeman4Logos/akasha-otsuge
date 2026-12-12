@@ -132,8 +132,9 @@ fn grill_crash_child() {
     runtime().block_on(async {
         let (service, _) = tests::service_at(&root, &settings(&root)).await;
         service.recover().await.unwrap();
-        assert!(service.claim("crash", 0).await.unwrap());
-        service.execute_job("crash".into()).await.unwrap();
+        let id = service.active().unwrap().1.pop().unwrap();
+        assert!(service.claim(&id, 0).await.unwrap());
+        service.execute_job(id).await.unwrap();
         panic!("missing requested crash checkpoint");
     });
 }
@@ -202,6 +203,48 @@ fn grill_saved_response_and_partial_candidates_survive_sigkill_without_new_start
 }
 
 #[tokio::test]
+async fn grill_rechecks_the_pinned_executor_on_replay_and_claim() {
+    let root = std::env::temp_dir().join(format!("akasha-grill-grant-{}", std::process::id()));
+    let _fixture = tests::Fixture(root.clone());
+    let home = root.join("executor");
+    private_dir(&root).unwrap();
+    private_dir(&home).unwrap();
+    let (service, _) = tests::service_at(&root, &settings(&home)).await;
+    let plan = seed(&service, "evidence").await;
+    service
+        .submit_grill("queued".into(), plan.clone())
+        .await
+        .unwrap();
+    service
+        .submit_grill("unclaimed".into(), plan.clone())
+        .await
+        .unwrap();
+    service.recover().await.unwrap();
+    assert!(service.claim("queued", 0).await.unwrap());
+    std::fs::remove_dir(home).unwrap();
+    assert!(!service.claim("unclaimed", 0).await.unwrap());
+    let unclaimed = service.job("unclaimed").unwrap().1;
+    assert_eq!(unclaimed.error.as_deref(), Some("READ_DENIED"));
+    assert_eq!(unclaimed.attempt, 0);
+    assert!(unclaimed.started_at_ms.is_none());
+    assert_eq!(
+        service
+            .submit_grill("queued".into(), plan)
+            .await
+            .unwrap_err()
+            .0,
+        "READ_DENIED"
+    );
+    service.clone().execute_job("queued".into()).await.unwrap();
+    service.recover().await.unwrap();
+    let failed = service.job("queued").unwrap().1;
+    assert_eq!(failed.state, "failed");
+    assert_eq!(failed.error.as_deref(), Some("READ_DENIED"));
+    assert!(service.active().unwrap().1.is_empty());
+    service.storage.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn grill_ambiguous_native_call_fails_without_requeue_or_new_clock() {
     let root = std::env::temp_dir().join(format!("akasha-grill-ambiguous-{}", std::process::id()));
     let _fixture = tests::Fixture(root.clone());
@@ -212,7 +255,8 @@ async fn grill_ambiguous_native_call_fails_without_requeue_or_new_clock() {
     let mut state = service.grill_checkpoint(&job, revision).unwrap();
     state.inflight = Some(state.pending.take().unwrap().stage);
     job.result = Some(
-        json!({"checkpoint":models::save_result(&service.storage,&serde_json::to_value(&state).unwrap(),job.config_generation).await.unwrap()}),
+        json!({"checkpoint":models::save_result(&service.storage,&serde_json::to_value(&state).unwrap(),job.config_generation).await.unwrap(),
+            "committed_candidates":[{"memory_id":"unverified","revision":1}]}),
     );
     service
         .save_job(&job, Some(revision), vec![])
@@ -222,14 +266,65 @@ async fn grill_ambiguous_native_call_fails_without_requeue_or_new_clock() {
     let recovered = service.job("ambiguous").unwrap().1;
     assert_eq!(recovered.state, "failed");
     assert_eq!(recovered.error.as_deref(), Some("RUNNER_INTERRUPTED"));
+    assert!(
+        service.show_job("ambiguous", false).await.unwrap()["result"]
+            .get("committed_candidates")
+            .is_none()
+    );
     assert_eq!(recovered.execution_deadline_ms, job.execution_deadline_ms);
     assert!(!service.claim("ambiguous", 0).await.unwrap());
+    let invalid = [
+        ("corrupt", json!({})),
+        ("array", json!([])),
+        ("text", json!("invalid")),
+    ];
+    for (id, _) in &invalid {
+        saved_response(&service, id, &plan).await;
+    }
+    service.recover().await.unwrap();
+    for (id, result) in &invalid {
+        let (revision, mut corrupt) = service.job(id).unwrap();
+        assert_eq!(corrupt.state, "queued");
+        corrupt.result = Some(result.clone());
+        service
+            .save_job(&corrupt, Some(revision), vec![])
+            .await
+            .unwrap();
+    }
+    service
+        .submit_grill("unaffected".into(), plan.clone())
+        .await
+        .unwrap();
+    service.recover().await.unwrap();
+    for (id, result) in invalid {
+        let failed = service.grill_answers(id).await.unwrap();
+        assert_eq!(failed["state"], "failed");
+        assert_eq!(failed["error"], "JOB_CORRUPT");
+        assert_eq!(failed["candidate_inspection_error"], "JOB_CORRUPT");
+        let shown = service.show_job(id, false).await.unwrap();
+        assert_eq!(shown["state"], "failed");
+        assert_eq!(shown["error"], "JOB_CORRUPT");
+        assert_eq!(
+            shown["result"],
+            json!({"candidate_inspection_error":"JOB_CORRUPT"})
+        );
+        assert_eq!(service.job(id).unwrap().1.result, Some(result));
+        assert!(!service.claim(id, 0).await.unwrap());
+    }
+    assert!(service.claim("unaffected", 0).await.unwrap());
     service.storage.close().await.unwrap();
 }
 
 #[tokio::test]
 async fn grill_publication_obeys_review_policy_without_claiming_human_approval() {
-    for mode in ["manual", "policy", "automatic"] {
+    for (mode, stop, interruption) in [
+        ("manual", "resolved", None),
+        ("policy", "resolved", None),
+        ("automatic", "resolved", None),
+        ("automatic", "TOOL_DENIED", None),
+        ("automatic", "resolved", Some("revoke")),
+        ("automatic", "resolved", Some("cancel")),
+    ] {
         let root =
             std::env::temp_dir().join(format!("akasha-grill-policy-{}-{mode}", std::process::id()));
         let _fixture = tests::Fixture(root.clone());
@@ -291,7 +386,7 @@ async fn grill_publication_obeys_review_policy_without_claiming_human_approval()
                 generator: pending.generator.clone(),
             })
             .collect();
-        state.stop_reason = Some("resolved".into());
+        state.stop_reason = Some(stop.into());
         job.result = Some(
             json!({"checkpoint":models::save_result(&service.storage,&serde_json::to_value(state).unwrap(),job.config_generation).await.unwrap()}),
         );
@@ -299,6 +394,78 @@ async fn grill_publication_obeys_review_policy_without_claiming_human_approval()
             .save_job(&job, Some(revision), vec![])
             .await
             .unwrap();
+        service.recover().await.unwrap();
+        if interruption == Some("cancel") {
+            service.storage.close().await.unwrap();
+            crate::storage::crash_tests::kill_at(
+                &root,
+                "grill-candidate",
+                "daemon::jobs::grill_tests::grill_crash_child",
+            );
+            let (reopened, _) = tests::service_at(&root, &input).await;
+            reopened.recover().await.unwrap();
+            reopened.cancel_job("policy".into()).await.unwrap();
+            reopened.recover().await.unwrap();
+            let seq = reopened.storage.sequence().unwrap();
+            let answers = reopened.grill_answers("policy").await.unwrap();
+            let shown = reopened.show_job("policy", false).await.unwrap();
+            let id = grill::candidate_id("policy", 0);
+            let original = Domain::new(&reopened.storage).active(&id).unwrap().unwrap();
+            let committed = json!([{"memory_id":id,"revision":original.revision.commit_seq,
+                "authority_at_publication":"delegated_approved","lifecycle_at_publication":"active"}]);
+            assert_eq!(answers["state"], "cancelled");
+            assert_eq!(answers["committed_candidates"], committed);
+            assert_eq!(shown["result"]["committed_candidates"], committed);
+            assert!(answers.get("correction_groups").is_none());
+            assert!(
+                reopened
+                    .storage
+                    .receipt(&grill::candidate_id("policy", 1))
+                    .unwrap()
+                    .is_none()
+            );
+            assert_eq!(reopened.storage.sequence().unwrap(), seq);
+            let (rev, mut job) = reopened.job("policy").unwrap();
+            job.result = Some(json!({"checkpoint": {}, "committed_candidates": committed,
+                "candidates":[{"memory_id":"unverified","revision":1}]}));
+            reopened.save_job(&job, Some(rev), vec![]).await.unwrap();
+            let answers = reopened.grill_answers("policy").await.unwrap();
+            let shown = reopened.show_job("policy", false).await.unwrap();
+            for status in [&answers, &shown] {
+                assert_eq!(status["state"], "cancelled");
+                assert_eq!(status["error"], "CANCELLED");
+            }
+            for data in [&answers, &shown["result"]] {
+                assert_eq!(data["candidate_inspection_error"], "JOB_CORRUPT");
+                assert!(data.get("committed_candidates").is_none());
+                assert!(data.get("candidates").is_none());
+            }
+            reopened.storage.close().await.unwrap();
+            continue;
+        }
+        let revoke = interruption == Some("revoke");
+        if revoke {
+            assert_eq!(service.job("policy").unwrap().1.state, "queued");
+            service
+                .dispatch("revoke", Command::AccessSet { scope: None })
+                .await
+                .unwrap();
+            service.recover().await.unwrap();
+        }
+        if revoke || stop == "TOOL_DENIED" {
+            let failed = service.job("policy").unwrap().1;
+            assert_eq!(failed.state, "failed");
+            assert_eq!(
+                failed.error.as_deref(),
+                Some(if revoke { "READ_DENIED" } else { stop })
+            );
+            assert!(!service.claim("policy", 0).await.unwrap());
+            let id = format!("grill/{}/0", hash(b"policy"));
+            assert!(Domain::new(&service.storage).memory(&id).unwrap().is_none());
+            service.storage.close().await.unwrap();
+            continue;
+        }
+        assert!(service.claim("policy", 0).await.unwrap());
         service.clone().execute_job("policy".into()).await.unwrap();
         let done = service.job("policy").unwrap().1;
         assert_eq!(done.state, "succeeded", "{:?}", done.error);
@@ -317,6 +484,37 @@ async fn grill_publication_obeys_review_policy_without_claiming_human_approval()
             );
             assert!(memory.record.approval.is_none());
             assert_eq!(memory.record.provenance.origin, Origin::AutoGrill);
+        }
+        if mode == "automatic" {
+            let (rev, mut job) = service.job("policy").unwrap();
+            let mut saved = service.grill_checkpoint(&job, rev).unwrap();
+            // The second receipt no longer matches its checkpoint. The first still does.
+            saved.steps[1].generator.model = "mismatched".into();
+            job.state = "failed".into();
+            job.error = Some("RUNNER_INTERRUPTED".into());
+            job.result.as_mut().unwrap()["checkpoint"] = models::save_result(
+                &service.storage,
+                &serde_json::to_value(saved).unwrap(),
+                job.config_generation,
+            )
+            .await
+            .unwrap();
+            service.save_job(&job, Some(rev), vec![]).await.unwrap();
+            let failed = service.grill_answers("policy").await.unwrap();
+            let shown = service.show_job("policy", false).await.unwrap();
+            for status in [&failed, &shown] {
+                assert_eq!(status["state"], "failed");
+                assert_eq!(status["error"], "RUNNER_INTERRUPTED");
+            }
+            for result in [&failed, &shown["result"]] {
+                assert_eq!(result["candidate_inspection_error"], "JOB_CORRUPT");
+                assert!(result.get("candidates").is_none());
+                assert_eq!(result["committed_candidates"].as_array().unwrap().len(), 1);
+                assert_eq!(
+                    result["committed_candidates"][0]["memory_id"],
+                    grill::candidate_id("policy", 0)
+                );
+            }
         }
         service.storage.close().await.unwrap();
     }

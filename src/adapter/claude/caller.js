@@ -2,6 +2,7 @@ import { bridge, binary, args } from './config.js';
 
 let root;
 const children = new Map();
+const revisionConflict = new Error('REVISION_CONFLICT');
 
 function stateFor(agent) {
   if (!root || !agent) return root;
@@ -13,10 +14,14 @@ async function send($, event) {
   const result = await $.process.run([bridge, ...args, 'adapter', 'claude-call'], {
     stdin: JSON.stringify(event), timeoutMs: 15000,
   });
-  if (result.exitCode !== 0 || result.isStdoutTruncated || result.isStderrTruncated || result.stdout.length > 32768)
+  if (result.isStdoutTruncated || result.isStderrTruncated || result.stdout.length > 32768)
     throw new Error('BINDING_UNAVAILABLE');
-  const response = JSON.parse(result.stdout);
-  if (response.error || !response.data) throw new Error('BINDING_UNAVAILABLE');
+  const failed = result.exitCode === 1 && !result.stdout && result.stderr?.length <= 32768;
+  if (result.exitCode !== 0 && !failed) throw new Error('BINDING_UNAVAILABLE');
+  const response = JSON.parse(failed ? result.stderr : result.stdout);
+  if (event.op === 'decision' && event.action?.action === 'correct' && response.schema_version === 1 &&
+      !response.data && response.error?.code === 'REVISION_CONFLICT') throw revisionConflict;
+  if (failed || response.error || !response.data) throw new Error('BINDING_UNAVAILABLE');
   return response.data;
 }
 
@@ -116,5 +121,5 @@ export function register(on) {
       registration:caller.registration, session_id:caller.session, agent_id:caller.agent || null,
       turn_id:caller.turn, tool_call_id:e.tool_use_id, cursor:caller.cursor, tip:caller.tip}});
     return {result:JSON.stringify(op === 'consult' ? result : {schema_version:1,data:result})};
-  }).catch(() => ({deny: 'BINDING_UNAVAILABLE'}));
+  }).catch(error => ({deny: error === revisionConflict ? 'REVISION_CONFLICT' : 'BINDING_UNAVAILABLE'}));
 }

@@ -19,6 +19,71 @@ fn native_recall_result(key: &str, read: &Value) -> Result<Value> {
     Ok(result)
 }
 
+fn sync_continuation(receipt: &Value) -> Option<Value> {
+    let sync = receipt["sync_job_id"].as_str()?;
+    if receipt["sync_recovery"] == "new_index_sync" {
+        let repair = format!("index-repair/{}", crate::storage::hash(sync.as_bytes()));
+        Some(json!([
+            "akasha-otsuge",
+            "index",
+            "sync",
+            "--idempotency-key",
+            repair
+        ]))
+    } else if receipt["sync_pending"] == true {
+        Some(json!(["akasha-otsuge", "job", "show", sync]))
+    } else {
+        None
+    }
+}
+
+fn correction_commands(
+    receipt: &mut Value,
+    invocation: &str,
+    key: String,
+    correction: crate::adapter::DecisionCorrection,
+) -> Result<()> {
+    let field = if let Some(command) = sync_continuation(receipt) {
+        receipt["resume_command"] = command;
+        if receipt["sync_pending"] != true || correction.grill_group.is_none() {
+            return Ok(());
+        }
+        // Group-only CLI syntax would replay the first target even for a reviewer anchor.
+        "replay_command"
+    } else if receipt["sync_state"] != "succeeded" {
+        "resume_command"
+    } else {
+        return Ok(());
+    };
+    let crate::adapter::DecisionCorrection {
+        memory_id,
+        revision,
+        claim,
+        qualifiers,
+        grill_group,
+    } = correction;
+    let mut command = vec![
+        "akasha-otsuge".into(),
+        "decision".into(),
+        "correct".into(),
+        invocation.into(),
+        memory_id,
+        "--revision".into(),
+        revision.to_string(),
+        "--claim".into(),
+        claim,
+    ];
+    if let Some(qualifiers) = qualifiers {
+        command.extend(["--qualifiers".into(), serde_json::to_string(&qualifiers)?]);
+    }
+    if let Some(group) = grill_group {
+        command.extend(["--grill-group".into(), serde_json::to_string(&group)?]);
+    }
+    command.extend(["--idempotency-key".into(), key]);
+    receipt[field] = json!(command);
+    Ok(())
+}
+
 impl Service {
     pub(in crate::daemon) async fn run_caller_decision(
         self: &Arc<Self>,
@@ -52,13 +117,6 @@ impl Service {
                 let mut receipt = self
                     .correct_decision(invocation.to_owned(), correction.clone(), key.clone())
                     .await?;
-                let crate::adapter::DecisionCorrection {
-                    memory_id,
-                    revision,
-                    claim,
-                    qualifiers,
-                    grill_group,
-                } = correction;
                 if let Some(sync) = receipt["sync_job_id"]
                     .as_str()
                     .filter(|_| receipt.get("sync_error").is_none())
@@ -73,41 +131,14 @@ impl Service {
                     })
                     .await;
                     ipc::update_correction_sync(&mut receipt, read);
-                    if receipt.get("sync_error").is_some() {
-                        self.authorize_correction_receipt(invocation, &key).await?;
-                    }
+                    self.authorize_correction_receipt(
+                        invocation,
+                        &key,
+                        correction.grill_group.as_ref().map(|g| g.job_id.as_str()),
+                    )
+                    .await?;
                 }
-                if receipt["sync_recovery"] == "new_index_sync" {
-                    let repair = format!("index-repair/{}/{}", receipt["revision"], ipc::now_ms()?);
-                    receipt["resume_command"] = json!([
-                        "akasha-otsuge",
-                        "index",
-                        "sync",
-                        "--idempotency-key",
-                        repair
-                    ]);
-                } else if receipt["sync_state"] != "succeeded" {
-                    let mut command = vec![
-                        "akasha-otsuge".into(),
-                        "decision".into(),
-                        "correct".into(),
-                        invocation.into(),
-                        memory_id,
-                        "--revision".into(),
-                        revision.to_string(),
-                        "--claim".into(),
-                        claim,
-                    ];
-                    if let Some(qualifiers) = qualifiers {
-                        command
-                            .extend(["--qualifiers".into(), serde_json::to_string(&qualifiers)?]);
-                    }
-                    if let Some(group) = grill_group {
-                        command.extend(["--grill-group".into(), serde_json::to_string(&group)?]);
-                    }
-                    command.extend(["--idempotency-key".into(), key]);
-                    receipt["resume_command"] = json!(command);
-                }
+                correction_commands(&mut receipt, invocation, key, correction)?;
                 Ok(receipt)
             }
         }?;
@@ -189,6 +220,99 @@ impl Service {
 #[cfg(test)]
 mod recall_tests {
     use super::*;
+
+    #[test]
+    fn only_terminal_replacement_failures_require_a_new_index_sync() {
+        let retry = "decision-sync/retry/id";
+        for state in ["failed", "cancelled"] {
+            for id in ["decision-sync/id/1", retry] {
+                let mut receipt = json!({"sync_job_id":id,"sync_state":"queued","revision":17});
+                ipc::update_correction_sync(
+                    &mut receipt,
+                    Ok(json!({"data":{"state":state,"error":"INDEX_UNAVAILABLE"}})),
+                );
+                assert_eq!(receipt["revision"], 17);
+                assert_eq!(receipt["sync_state"], state);
+                assert_eq!(receipt["sync_error"], "INDEX_UNAVAILABLE");
+                if id == retry {
+                    assert_eq!(receipt["sync_recovery"], "new_index_sync");
+                    let command = sync_continuation(&receipt).unwrap();
+                    assert_eq!(command[1], "index");
+                    assert_eq!(command[2], "sync");
+                } else {
+                    assert!(receipt.get("sync_recovery").is_none());
+                    assert!(sync_continuation(&receipt).is_none());
+                }
+            }
+        }
+        for read in [
+            Ok(json!({"data":{"state":"succeeded"}})),
+            Ok(json!({"data":{"state":"running"},"error":{"code":"WAIT_TIMEOUT"}})),
+            Err(Error("IO_ERROR")),
+        ] {
+            let mut receipt = json!({"sync_job_id":retry,"sync_state":"running"});
+            ipc::update_correction_sync(&mut receipt, read);
+            assert!(receipt.get("sync_recovery").is_none());
+        }
+    }
+
+    #[test]
+    fn correction_follows_an_admitted_sync_and_reuses_the_same_repair_key() {
+        let mut pending = json!({"sync_job_id":"accepted","sync_state":"queued"});
+        ipc::update_correction_sync(
+            &mut pending,
+            Ok(json!({"data":{"state":"running"},"error":{"code":"WAIT_TIMEOUT"}})),
+        );
+        assert_eq!(
+            sync_continuation(&pending),
+            Some(json!(["akasha-otsuge", "job", "show", "accepted"]))
+        );
+        let group = json!({"job_id":"original","question_id":"format","targets":[
+            {"role":"expert","memory_id":"first","revision":2,"claim":"CSV"},
+            {"role":"reviewer","memory_id":"second","revision":3,"claim":"CSV"}
+        ]});
+        let correction = serde_json::from_value(json!({"memory_id":"second","revision":3,
+            "claim":"Use TSV", "grill_group":group,"qualifiers":{"conditions":["offline"]}}))
+        .unwrap();
+        correction_commands(&mut pending, "turn", "patch".into(), correction).unwrap();
+        assert_eq!(
+            pending["resume_command"],
+            json!(["akasha-otsuge", "job", "show", "accepted"])
+        );
+        let retry = pending["replay_command"].as_array().unwrap();
+        assert_eq!(
+            retry[..8],
+            [
+                "akasha-otsuge",
+                "decision",
+                "correct",
+                "turn",
+                "second",
+                "--revision",
+                "3",
+                "--claim"
+            ]
+        );
+        assert_eq!(retry[8], "Use TSV");
+        assert_eq!(retry[9], "--qualifiers");
+        assert_eq!(
+            serde_json::from_str::<Value>(retry[10].as_str().unwrap()).unwrap()["conditions"],
+            json!(["offline"])
+        );
+        assert_eq!(retry[11], "--grill-group");
+        assert_eq!(
+            serde_json::from_str::<Value>(retry[12].as_str().unwrap()).unwrap(),
+            group
+        );
+        assert_eq!(retry[13..], ["--idempotency-key", "patch"]);
+        assert!(sync_continuation(&json!({"sync_state":"not_queued"})).is_none());
+        let repair = |id| {
+            sync_continuation(&json!({"sync_job_id":id,"sync_recovery":"new_index_sync"})).unwrap()
+        };
+        assert_eq!(repair("retry-a"), repair("retry-a"));
+        assert_ne!(repair("retry-a"), repair("retry-b"));
+        assert_eq!(repair("retry-a")[3], "--idempotency-key");
+    }
 
     #[test]
     fn timeout_before_the_first_job_observation_only_returns_a_resume_handle() {

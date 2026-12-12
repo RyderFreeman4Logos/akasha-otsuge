@@ -49,9 +49,9 @@ akasha-otsuge grill start TURN_ID --project cache-reports --idempotency-key desi
 akasha-otsuge grill answers design-42
 ```
 
-The first command starts the discussion and returns its job ID. The second waits for the latest expert and reviewer answers and includes the question IDs, citations, conditions and objections. The agent can supply an explicit `--question` to focus the discussion. The daemon checks the bound scope, each original and the grant. For explicit original ranges, `grill run PLAN_JSON --idempotency-key ID` accepts 1–8 spans totaling up to 12 KiB and a question up to 4,096 UTF-8 bytes.
+The first command starts the discussion and returns its job ID. Both this command and the native `grillme` action include the second command as an argument list in `resume_command`. Run it to wait for the latest expert and reviewer answers, question IDs, citations, conditions and objections. The agent can supply an explicit `--question` to focus the discussion. The daemon checks the bound scope, each original and the grant. For explicit original ranges, `grill run PLAN_JSON --idempotency-key ID` accepts 1–8 spans totaling up to 12 KiB and a question up to 4,096 UTF-8 bytes.
 
-Use `job cancel JOB_ID` to stop an active discussion or `grill resume JOB_ID --idempotency-key NEW_KEY` to continue a terminal one.
+Use `job cancel JOB_ID` to stop an active discussion. To continue a terminal discussion with a saved checkpoint, run `grill resume JOB_ID --idempotency-key NEW_KEY`. If cancellation came before the first checkpoint, start again with the original inputs and a new key.
 
 The interviewer selects a finite dependency graph in prerequisite order. Expert
 and reviewer answer independently in round zero; neither sees the other's answer.
@@ -88,6 +88,15 @@ leave completed phases and originals available. A committed response or partial
 candidate publication resumes after daemon restart without another model call or
 candidate revision. A running call without a saved response fails as
 `RUNNER_INTERRUPTED`; it is not silently replayed.
+
+Cancellation stops further publication. A decision committed before a crash or
+later failure can still be active. For a failed or cancelled job, `grill answers`
+lists any verified earlier writes in `committed_candidates`. The same list is in
+`job show` under `result`. Authority and lifecycle describe publication time.
+Check the current revision before acting on it. If the checkpoint or a
+publication receipt cannot be verified, `candidate_inspection_error` reports
+the reason. Authorized callers still see the terminal state and any earlier
+verified candidates. Treat later writes as unknown until you can verify them.
 
 Explicit `grill resume` creates a new job from a terminal discussion, retains its
 question graph and latest role answers, and links the parent. It uses a newly
@@ -149,8 +158,10 @@ read the current decisions again before applying a new correction.
 
 This lookup also works for authorized, existing local discussions using their saved
 question graph and role publications. It covers the role decisions of the named
-job and its shared working choice. Other discussions and other questions have
-their own publications. Use the single-ID command for an individual decision.
+job and its shared working choice. On a resumed discussion, `parent_job_id`
+identifies the previous discussion. Check its answers for earlier role decisions
+that may still be active. Review their current revisions separately before
+correcting them. Use the single-ID command for an individual decision.
 
 <!-- Source links for the Linux archive -->
 [source-mvp018]: <benchmarks/results/mvp018/README.md>

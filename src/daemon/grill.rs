@@ -6,6 +6,17 @@ use crate::config::{ResolvedConfig, deadline::Deadline};
 use crate::domain::{Generator, Ingress, MemoryWrite, Origin, Policy, SourceDraft, SourceSpan};
 use crate::grill::{Discussion, PROMPT_VERSION, Pending, Plan, Report, Role, Step};
 
+pub(super) fn candidate_id(id: &str, slot: usize) -> String {
+    format!("grill/{}/{slot}", hash(id.as_bytes()))
+}
+
+pub(super) fn access_failure(error: &Error) -> bool {
+    matches!(
+        error.0,
+        "READ_DENIED" | "PATH_DENIED" | "SCOPE_DENIED" | "EXECUTOR_UNAVAILABLE"
+    )
+}
+
 impl Service {
     pub(in crate::daemon) async fn start_bound_grill(
         self: &Arc<Self>,
@@ -38,7 +49,8 @@ impl Service {
                 },
             )
             .await?;
-        Ok(json!({"job_id":id,"state":job["state"]}))
+        Ok(json!({"job_id":id,"state":job["state"],
+            "resume_command":["akasha-otsuge","grill","answers",id]}))
     }
 
     pub(in crate::daemon) async fn submit_grill(
@@ -109,7 +121,15 @@ impl Service {
         }
         for step in state.steps.iter().chain(&state.baseline) {
             for span in [&step.prompt, &step.output] {
-                let source = Domain::new(&self.storage).source(&span.event_id, span.revision)?;
+                let source = Domain::new(&self.storage)
+                    .source(&span.event_id, span.revision)
+                    .map_err(|err| {
+                        if err.code == "INVALID_EVIDENCE" {
+                            Error("JOB_CORRUPT")
+                        } else {
+                            err.into()
+                        }
+                    })?;
                 Domain::new(&self.storage).permission(&context()?, Some(&source.payload.scope))?;
                 if source.content_sha256 != span.content_sha256
                     || source.provenance.origin != Origin::AutoGrill
@@ -121,9 +141,14 @@ impl Service {
         }
         Ok(state)
     }
-    pub(super) fn grill_checkpoint(&self, job: &Job, revision: u64) -> Result<Discussion> {
+    pub(in crate::daemon) fn grill_checkpoint(
+        &self,
+        job: &Job,
+        revision: u64,
+    ) -> Result<Discussion> {
         match job.result.as_ref().and_then(|r| r.get("checkpoint")) {
             Some(pointer) => self.load_grill(pointer, revision),
+            None if job.result.is_some() => Err(Error("JOB_CORRUPT")),
             None => self.initial_grill(job.grill_plan.as_ref().ok_or(Error("JOB_CORRUPT"))?),
         }
     }
@@ -193,12 +218,26 @@ impl Service {
         let (job, config, mut state) = {
             let _guard = self.admission.lock().await;
             let (revision, job) = self.job(&id)?;
-            self.authorize_job(&job)?;
+            if job.cancel_requested {
+                return self
+                    .finish_job(job, revision, "cancelled", Some("CANCELLED"))
+                    .await;
+            }
+            let state = match self
+                .authorize_job(&job)
+                .and_then(|_| self.grill_checkpoint(&job, revision))
+            {
+                Err(error) if access_failure(&error) => {
+                    return self
+                        .finish_job(job, revision, "failed", Some(error.0))
+                        .await;
+                }
+                result => result?,
+            };
             let config = self.retrieval_snapshot(job.config_generation)?;
             if config.resolved().digest() != job.config_digest {
                 return Err(Error("CONFIG_CORRUPT"));
             }
-            let state = self.grill_checkpoint(&job, revision)?;
             (job, config, state)
         };
         let plan = job.grill_plan.as_ref().ok_or(Error("JOB_CORRUPT"))?;
@@ -392,7 +431,7 @@ impl Service {
                 if workflow.expired().is_some() {
                     return Err(Error("WORKFLOW_TIMEOUT"));
                 }
-                let memory_id = format!("grill/{}/{index}", hash(id.as_bytes()));
+                let memory_id = candidate_id(&id, index);
                 let ingress = Ingress::agent(
                     "auto-grill",
                     &id,

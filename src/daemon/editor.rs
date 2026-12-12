@@ -3,6 +3,11 @@ use crate::domain::{
     Domain, Generator, Ingress, MemoryEdit, MemoryKind, MemoryPatch, Origin, Policy, SourceSpan,
 };
 
+fn correction_prefix(patch: &str, invocation: &str, grill_job: Option<&str>) -> Result<String> {
+    let fields = serde_json::to_vec(&(patch, invocation, grill_job))?;
+    Ok(format!("correction/{}/", crate::storage::hash(&fields)))
+}
+
 impl Service {
     pub(super) async fn apply_patch(
         self: &Arc<Self>,
@@ -23,13 +28,10 @@ impl Service {
         &self,
         patch: &MemoryPatch,
         id: &str,
-        grill_binding: Option<&str>,
+        correction_binding: Option<String>,
     ) -> Result<crate::storage::CommitReceipt> {
-        let key = crate::storage::hash(id.as_bytes());
-        let binding = match grill_binding {
-            Some(binding) => format!("grill-correction/{key}/{binding}"),
-            None => format!("patch-cli/{key}"),
-        };
+        let binding = correction_binding
+            .unwrap_or_else(|| format!("patch-cli-v2/{}", crate::storage::hash(id.as_bytes())));
         let config = self.config.pin();
         let ingress = Ingress::agent(
             "external-editor",
@@ -76,6 +78,7 @@ impl Service {
             let memory_id = &correction.memory_id;
             let expected_revision = correction.revision;
             let grill_group = correction.grill_group.as_ref();
+            let grill_job = grill_group.map(|group| group.job_id.as_str());
             let (saved, changed) = {
                 let _guard = service.admission.lock().await;
                 let (caller_scope, turn) = service.current_turn_by_id(&invocation_id).await?;
@@ -106,10 +109,23 @@ impl Service {
                     .map(|target| correction_edit(&domain, &context, &caller_scope, &evidence, &correction, target))
                     .collect::<Result<_>>()?;
                 // Retrying an already committed patch must reproduce its original digest.
+                let mut binding = correction_prefix(&id, &invocation_id, grill_job)?;
+                binding.push_str(grill_binding.as_deref().unwrap_or("single"));
                 let expires_at_ms = if replay {
-                    domain.show_patch(&context, &id).await
-                        .map_err(|error| if error.code == "PATCH_NOT_FOUND" { Error("IDEMPOTENCY_CONFLICT") } else { error.into() })?
-                        ["patch"]["expires_at_ms"].as_u64().ok_or(Error("DOMAIN_CORRUPT"))?
+                    let (original, saved_binding) = domain.local_edit(&context, &id).await
+                        .map_err(|error| if error.code == "PATCH_NOT_FOUND" { Error("IDEMPOTENCY_CONFLICT") } else { error.into() })?;
+                    // Rebuild the pre-upgrade provenance for the domain digest check.
+                    if saved_binding != binding {
+                        let key = crate::storage::hash(id.as_bytes());
+                        binding = match grill_binding {
+                            Some(anchor) => format!("grill-correction/{key}/{anchor}"),
+                            None => format!("patch-cli/{key}"),
+                        };
+                        if saved_binding != binding {
+                            return Err(Error("IDEMPOTENCY_CONFLICT"));
+                        }
+                    }
+                    original.expires_at_ms
                 } else {
                     ipc::now_ms()?.saturating_add(3_600_000)
                 };
@@ -120,7 +136,7 @@ impl Service {
                     evidence,
                     expires_at_ms,
                 };
-                let receipt = service.apply_patch_locked(&patch, &id, grill_binding.as_deref()).await?;
+                let receipt = service.apply_patch_locked(&patch, &id, Some(binding)).await?;
                 let saved = domain.revision(memory_id, receipt.commit_seq)?.ok_or(Error("DOMAIN_CORRUPT"))?;
                 let mut changed = Vec::new();
                 if let Some(group) = grill_group {
@@ -138,11 +154,12 @@ impl Service {
             let revision = saved.revision.commit_seq;
             let mut receipt = json!({"memory_id":memory_id,"revision":revision,"authority":saved.record.authority,
                 "lifecycle":saved.record.lifecycle,"patch_id":id});
-            if !changed.is_empty() {
+            if let Some(job_id) = grill_job {
+                receipt["grill_job_id"] = json!(job_id);
                 receipt["targets"] = json!(changed);
             }
             let sync_id = format!("decision-sync/{}/{}", crate::storage::hash(id.as_bytes()), revision);
-            let retry_id = format!("decision-sync/retry/{}", crate::storage::hash(sync_id.as_bytes()));
+            let retry_id = format!("{}{}", ipc::CORRECTION_RETRY_PREFIX, crate::storage::hash(sync_id.as_bytes()));
             for (attempt, job_id) in [sync_id, retry_id].into_iter().enumerate() {
                 match service.submit_retrieval(job_id.clone(), crate::retrieval::Request::Sync).await {
                     Ok(job) => {
@@ -168,9 +185,7 @@ impl Service {
                 }
                 break;
             }
-            if receipt.get("sync_error").is_some() {
-                service.authorize_correction_receipt(&invocation_id, &id).await?;
-            }
+            service.authorize_correction_receipt(&invocation_id, &id, grill_job).await?;
             Ok(receipt)
         }).await
     }
@@ -179,14 +194,122 @@ impl Service {
         &self,
         invocation: &str,
         patch: &str,
+        grill_job: Option<&str>,
     ) -> Result<()> {
         let _guard = self.admission.lock().await;
-        self.current_turn_by_id(invocation).await?;
-        Domain::new(&self.storage)
-            .show_patch(&jobs::context()?, patch)
-            .await?;
+        let (scope, turn) = self.current_turn_by_id(invocation).await?;
+        let domain = Domain::new(&self.storage);
+        let (edit, binding) = domain.local_edit(&jobs::context()?, patch).await?;
+        let key = crate::storage::hash(patch.as_bytes());
+        if !scope.contains(&edit.scope)
+            || serde_json::to_value(&edit.evidence)? != turn["sources"]
+            || (invocation.starts_with("current-turn/decision/")
+                && crate::adapter::CallerDecision::key(invocation) != patch)
+        {
+            return Err(Error("BINDING_CONFLICT"));
+        }
+        if binding.starts_with(&correction_prefix(patch, invocation, grill_job)?) {
+            if let Some(id) = grill_job {
+                self.correction_job(id)?;
+            }
+        } else if binding.starts_with(&format!("grill-correction/{key}/")) {
+            // Group corrections always put an original proposal first, even for a
+            // reviewer anchor. Later edits can replace the live record's provenance.
+            let first = edit.changes.first().ok_or(Error("DOMAIN_CORRUPT"))?;
+            let original = self
+                .storage
+                .receipt(&first.memory_id)?
+                .ok_or(Error("DOMAIN_CORRUPT"))?;
+            let proposal = domain
+                .revision(&first.memory_id, original.commit_seq)?
+                .ok_or(Error("DOMAIN_CORRUPT"))?;
+            let source = &proposal.record.provenance;
+            if source.origin != Origin::AutoGrill
+                || source.actor != crate::domain::Actor::Agent("auto-grill".into())
+                || proposal.previous.is_some()
+                || !original.revisions.contains(&proposal.revision)
+                || !self.storage.locally_written(original.commit_seq)?
+            {
+                return Err(Error("DOMAIN_CORRUPT"));
+            }
+            if grill_job != Some(source.binding.as_str()) {
+                return Err(Error("BINDING_CONFLICT"));
+            }
+            let (revision, job) = self.correction_job(&source.binding)?;
+            if !self
+                .grill_checkpoint(&job, revision)?
+                .questions
+                .iter()
+                .any(|question| {
+                    edit.reason
+                        == format!(
+                            "Conversational correction from {invocation} (Grill {} question {})",
+                            source.binding, question.id
+                        )
+                })
+            {
+                return Err(Error("BINDING_CONFLICT"));
+            }
+        } else {
+            let [change] = edit.changes.as_slice() else {
+                return Err(Error("BINDING_CONFLICT"));
+            };
+            if grill_job.is_some()
+                || binding != format!("patch-cli/{key}")
+                || edit.scope != change.draft.scope
+                || edit.reason != format!("Conversational correction from {invocation}")
+            {
+                return Err(Error("BINDING_CONFLICT"));
+            }
+            // Old generic patches shared this binding. Require an edit that the
+            // bound action could actually have made from the original revision.
+            let context = jobs::context()?;
+            let valid = legacy_actions(change)
+                .find(|action| {
+                    !invocation.starts_with("current-turn/decision/")
+                        || crate::adapter::CallerDecision::Correct(action.clone())
+                            .verify_action(invocation)
+                            .is_ok()
+                })
+                .ok_or(Error("BINDING_CONFLICT"))?;
+            let rebuilt = correction_edit(
+                &domain,
+                &context,
+                &scope,
+                &edit.evidence,
+                &valid,
+                (&change.memory_id, change.expected_revision),
+            )?;
+            if rebuilt.draft != change.draft {
+                return Err(Error("BINDING_CONFLICT"));
+            }
+        }
         Ok(())
     }
+}
+
+// A native action hashes omitted and explicitly unchanged qualifiers differently.
+// The audit stores the resulting draft, so only five encodings are possible.
+fn legacy_actions(change: &MemoryEdit) -> impl Iterator<Item = crate::adapter::DecisionCorrection> {
+    use crate::adapter::{DecisionCorrection, DecisionQualifiers};
+    [
+        Some((true, true)),
+        None,
+        Some((true, false)),
+        Some((false, true)),
+        Some((false, false)),
+    ]
+    .into_iter()
+    .map(move |fields| DecisionCorrection {
+        memory_id: change.memory_id.clone(),
+        revision: change.expected_revision,
+        claim: change.draft.claim.clone(),
+        qualifiers: fields.map(|(conditions, assumptions)| DecisionQualifiers {
+            conditions: conditions.then(|| change.draft.conditions.clone()),
+            assumptions: assumptions.then(|| change.draft.assumptions.clone()),
+        }),
+        grill_group: None,
+    })
 }
 
 fn correction_edit(
