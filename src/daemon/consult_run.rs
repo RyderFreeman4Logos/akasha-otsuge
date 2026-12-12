@@ -201,7 +201,8 @@ impl Research<'_> {
             )
         } else {
             format!(
-                "{instructions} For a tentative proposal, read its original first, then use memory_search with proposals=true and a phrase from the proposal. Follow next with the same query and cursor. Cite a proposal only as candidate evidence."
+                "{instructions} Distinguish a recorded decision from verification of its current application. For a record lookup, put application caveats in the answer. If live verification is requested, report missing checks as gaps. Historical evidence of withdrawal does not confer current authority. \
+                 When asked to trace a tentative proposal or a proposal based on untrusted text, use context_read to cover its original spans in full. Use memory_search with proposals=true and a distinctive literal phrase from the claim. Within the read budget, pass value.next as cursor with the same query and proposals=true until null, even after an empty page. Expand relevant candidates with memory_get and cite their revisions in memories as candidate evidence only, never as approval."
             )
         };
         let mut runner = {

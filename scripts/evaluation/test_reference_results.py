@@ -446,6 +446,21 @@ class PublicResults(unittest.TestCase):
         self.assertIsNone(error["gap_set_matches"])
         self.assertFalse(error["receipt_present"])
 
+    def test_history_gap_diagnostic_does_not_replace_registered_gap(self):
+        _, tasks = read_reference()
+        task = next(t for t in tasks if t["id"] == "H02")
+        pub = {
+            "status": "incomplete",
+            "gaps": ["HISTORY_GAP", "HISTORY_GAP", "private phrase", "private phrase"],
+        }
+        summary = structural(task, pub, True)
+        self.assertTrue(summary["status_matches"])
+        self.assertFalse(summary["gap_set_matches"])
+        self.assertEqual(summary["missing_registered_gaps"], ["missing_history"])
+        self.assertEqual(summary["extra_known_codes"], ["HISTORY_GAP"])
+        self.assertEqual(summary["other_extra_gaps"], 1)
+        self.assertNotIn("private phrase", json.dumps(summary))
+
     def test_insufficient_and_unknown_reads_do_not_credit_required_item(self):
         read = {
             "response": {"items": [{"id": "unregistered-private-id", "revision": 1}]}

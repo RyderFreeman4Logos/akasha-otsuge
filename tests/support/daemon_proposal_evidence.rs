@@ -144,6 +144,29 @@ fn prepare(daemon: &Daemon, case: &Value) -> u64 {
                 adopt_explicit_decisions: false,
             };
             let ingress = Ingress::tool("fixture", "frozen-original", scope.clone()).unwrap();
+            if case["paged"] == true {
+                // The review queue is ordered by the hash of (memory_id, request_id).
+                // Force unrelated reviews ahead of the only matching proposal.
+                let key = |w: &MemoryWrite| {
+                    hash(&serde_json::to_vec(&(&w.memory_id, &w.request_id)).unwrap())
+                };
+                let target = key(&write);
+                let mut other = write.clone();
+                other.draft.claim = "The packaging time is unknown.".into();
+                let mut added = 0;
+                for i in 0..128 {
+                    other.memory_id = format!("other-{i}");
+                    other.request_id = format!("prepare-{i}");
+                    if key(&other) < target {
+                        domain.propose(&other, &ingress, &policy).await.unwrap();
+                        added += 1;
+                        if added == 32 {
+                            break;
+                        }
+                    }
+                }
+                assert_eq!(added, 32);
+            }
             let revision = domain
                 .propose(&write, &ingress, &policy)
                 .await
@@ -214,7 +237,16 @@ fn prepare(daemon: &Daemon, case: &Value) -> u64 {
 }
 
 fn exercise(id: &str) {
-    let case = frozen_case(id);
+    run_case(id, frozen_case(id), Lookup::Historical);
+}
+
+enum Lookup {
+    Historical,
+    Available,
+    StopOnEmpty,
+}
+
+fn run_case(id: &str, case: Value, lookup: Lookup) {
     let mut revision = 0;
     let (mut daemon, mut event, _) = consult_fixture_prepared(
         "conclusion_proposal_evidence",
@@ -222,6 +254,12 @@ fn exercise(id: &str) {
         |d| revision = prepare(d, &case),
     );
     event["args"]["hint"] = case["hint"].clone();
+    let stop_on_empty = matches!(lookup, Lookup::StopOnEmpty);
+    if matches!(lookup, Lookup::Available) {
+        fs::write(daemon.root.join("available-decision"), "").unwrap();
+    } else if stop_on_empty {
+        fs::write(daemon.root.join("stop-on-empty"), "").unwrap();
+    }
     let sync = daemon.cli(&[
         "index",
         "sync",
@@ -240,17 +278,43 @@ fn exercise(id: &str) {
         serde_json::from_slice(&fs::read(daemon.root.join("proposal-observed.json")).unwrap())
             .unwrap();
     let live = daemon.cli(&["consult", "show", job_id])["data"].clone();
+    let archived = daemon.cli(&["consult", "receipt", job_id])["data"]["data"].clone();
     daemon.cli(&["daemon", "stop"]);
     daemon.wait();
     daemon.start();
     assert_eq!(daemon.cli(&["consult", "show", job_id])["data"], live);
-    let archived = daemon.cli(&["consult", "receipt", job_id])["data"]["data"].clone();
+    assert_eq!(
+        daemon.cli(&["consult", "receipt", job_id])["data"]["data"],
+        archived
+    );
     assert_eq!(
         serde_json::from_str::<Value>(archived["output"].as_str().unwrap()).unwrap(),
         live
     );
     let record = &archived["record"];
     let source = &case["sources"][0];
+    assert_eq!(observed["original"]["sha256"], source["sha256"]);
+    assert_eq!(observed["adopted"], json!([]));
+    assert_eq!(record["selected"], json!([]));
+    for phase in ["unread", "partial", "complete"] {
+        assert_eq!(observed[phase]["error"], Value::Null, "{phase}: {observed}");
+    }
+    for phase in ["unread", "partial"] {
+        assert_eq!(observed[phase]["handles"], json!([]));
+    }
+    if matches!(lookup, Lookup::Available) && id == "C03" {
+        assert_eq!(observed["complete"]["handles"], json!([]));
+        assert_eq!(live["status"], "no_hit");
+        for field in ["gaps", "evidence", "memories", "conditions", "conflicts"] {
+            assert_eq!(live[field], json!([]), "{field}: {live}");
+        }
+        assert_eq!(record["receipt_id"], live["receipt_id"]);
+        assert_eq!(record["status"], "no_hit");
+        assert_eq!(record["coverage"], json!({"complete":true,"gaps":[]}));
+        assert_eq!(record["sources"], json!([]));
+        assert!(record.get("proposals").is_none());
+        return;
+    }
     let index = record["sources"]
         .as_array()
         .unwrap()
@@ -276,16 +340,21 @@ fn exercise(id: &str) {
             "answer_matches_registered_claim":live["answer"] == case["memories"][0]["claim"],
         })
     );
-    assert_eq!(observed["original"]["sha256"], source["sha256"]);
-    assert_eq!(observed["adopted"], json!([]));
-    assert_eq!(record["selected"], json!([]));
-    for phase in ["unread", "partial", "complete"] {
-        assert_eq!(observed[phase]["error"], Value::Null, "{phase}: {observed}");
-    }
-    for phase in ["unread", "partial"] {
-        assert_eq!(observed[phase]["handles"], json!([]));
-    }
     if id == "C03" {
+        assert_eq!(live["status"], "found");
+        assert_eq!(live["gaps"], json!([]));
+    }
+    if case["paged"] == true {
+        assert_eq!(observed["empty_before_next"], true);
+        if stop_on_empty {
+            assert_eq!(live["status"], "incomplete");
+            assert_eq!(live["gaps"], json!(["proposal_page_remaining"]));
+        } else {
+            assert_eq!(live["status"], "found");
+            assert_eq!(live["gaps"], json!([]));
+        }
+    }
+    if id == "C03" || stop_on_empty {
         assert_eq!(observed["complete"]["handles"], json!([]));
         assert!(record["proposals"].as_array().is_none_or(Vec::is_empty));
         assert!(live["memories"].as_array().is_none_or(Vec::is_empty));
@@ -322,4 +391,23 @@ fn h04_tentative_proposal_preserves_conditions() {
 #[test]
 fn c03_withdrawn_candidate_is_absent() {
     exercise("C03")
+}
+
+#[test]
+fn c03_withdrawn_candidate_has_no_current_decision() {
+    run_case("C03", frozen_case("C03"), Lookup::Available);
+}
+
+#[test]
+fn empty_proposal_page_requires_continuation_before_claiming_coverage() {
+    let text = "Orchard crate labels should be green.";
+    let case = json!({
+        "paged":true,
+        "caller":{"scope":{"user":"fixture-user","project":"Atlas","branch_or_version":null,"session":null}},
+        "current_task":"Which label color did the tool propose?",
+        "sources":[{"channel":"tool","text":text,"sha256":hash(text.as_bytes())}],
+        "memories":[{"id":"orchard-proposal","claim":text,"conditions":[]}]
+    });
+    run_case("paged-stop", case.clone(), Lookup::StopOnEmpty);
+    run_case("paged-continue", case, Lookup::Available);
 }
