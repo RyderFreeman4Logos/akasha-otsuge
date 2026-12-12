@@ -75,6 +75,11 @@ impl Service {
         {
             return Ok(());
         }
+        // JobShow passes a copy of the saved result, which may itself be malformed.
+        // Keep the stored checkpoint intact for inspection.
+        if !result.is_object() {
+            *result = json!({});
+        }
         let mut committed = vec![];
         if let Err(err) = self.inspect_grill_candidates(job, revision, &mut committed) {
             if grill::access_failure(&err) {

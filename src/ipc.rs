@@ -81,6 +81,8 @@ pub fn checked_decision_result(result: &Value) -> Result<Value> {
     }))
 }
 
+pub(crate) const CORRECTION_RETRY_PREFIX: &str = "decision-sync/retry/";
+
 /// A failed follow-up read cannot undo a committed correction.
 pub fn update_correction_sync(receipt: &mut Value, read: Result<Value>) {
     let response = match read {
@@ -101,6 +103,14 @@ pub fn update_correction_sync(receipt: &mut Value, read: Result<Value>) {
         }
     } else if matches!(state, Some("failed" | "cancelled")) {
         receipt["sync_error"] = json!(response["data"]["error"].as_str().unwrap_or("JOB_FAILED"));
+        // A replacement can finish while the caller waits. Replaying the
+        // correction now would only return this same terminal job.
+        if receipt["sync_job_id"]
+            .as_str()
+            .is_some_and(|id| id.starts_with(CORRECTION_RETRY_PREFIX))
+        {
+            receipt["sync_recovery"] = json!("new_index_sync");
+        }
     } else if state.is_none() {
         receipt["sync_error"] = json!("PROTOCOL_INVALID");
     }

@@ -222,6 +222,41 @@ mod recall_tests {
     use super::*;
 
     #[test]
+    fn only_terminal_replacement_failures_require_a_new_index_sync() {
+        let retry = "decision-sync/retry/id";
+        for state in ["failed", "cancelled"] {
+            for id in ["decision-sync/id/1", retry] {
+                let mut receipt = json!({"sync_job_id":id,"sync_state":"queued","revision":17});
+                ipc::update_correction_sync(
+                    &mut receipt,
+                    Ok(json!({"data":{"state":state,"error":"INDEX_UNAVAILABLE"}})),
+                );
+                assert_eq!(receipt["revision"], 17);
+                assert_eq!(receipt["sync_state"], state);
+                assert_eq!(receipt["sync_error"], "INDEX_UNAVAILABLE");
+                if id == retry {
+                    assert_eq!(receipt["sync_recovery"], "new_index_sync");
+                    let command = sync_continuation(&receipt).unwrap();
+                    assert_eq!(command[1], "index");
+                    assert_eq!(command[2], "sync");
+                } else {
+                    assert!(receipt.get("sync_recovery").is_none());
+                    assert!(sync_continuation(&receipt).is_none());
+                }
+            }
+        }
+        for read in [
+            Ok(json!({"data":{"state":"succeeded"}})),
+            Ok(json!({"data":{"state":"running"},"error":{"code":"WAIT_TIMEOUT"}})),
+            Err(Error("IO_ERROR")),
+        ] {
+            let mut receipt = json!({"sync_job_id":retry,"sync_state":"running"});
+            ipc::update_correction_sync(&mut receipt, read);
+            assert!(receipt.get("sync_recovery").is_none());
+        }
+    }
+
+    #[test]
     fn correction_follows_an_admitted_sync_and_reuses_the_same_repair_key() {
         let mut pending = json!({"sync_job_id":"accepted","sync_state":"queued"});
         ipc::update_correction_sync(

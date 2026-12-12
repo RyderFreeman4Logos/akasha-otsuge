@@ -159,7 +159,7 @@ impl Service {
                 receipt["targets"] = json!(changed);
             }
             let sync_id = format!("decision-sync/{}/{}", crate::storage::hash(id.as_bytes()), revision);
-            let retry_id = format!("decision-sync/retry/{}", crate::storage::hash(sync_id.as_bytes()));
+            let retry_id = format!("{}{}", ipc::CORRECTION_RETRY_PREFIX, crate::storage::hash(sync_id.as_bytes()));
             for (attempt, job_id) in [sync_id, retry_id].into_iter().enumerate() {
                 match service.submit_retrieval(job_id.clone(), crate::retrieval::Request::Sync).await {
                     Ok(job) => {

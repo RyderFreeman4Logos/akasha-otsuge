@@ -273,32 +273,44 @@ async fn grill_ambiguous_native_call_fails_without_requeue_or_new_clock() {
     );
     assert_eq!(recovered.execution_deadline_ms, job.execution_deadline_ms);
     assert!(!service.claim("ambiguous", 0).await.unwrap());
-    saved_response(&service, "corrupt", &plan).await;
+    let invalid = [
+        ("corrupt", json!({})),
+        ("array", json!([])),
+        ("text", json!("invalid")),
+    ];
+    for (id, _) in &invalid {
+        saved_response(&service, id, &plan).await;
+    }
     service.recover().await.unwrap();
-    let (revision, mut corrupt) = service.job("corrupt").unwrap();
-    assert_eq!(corrupt.state, "queued");
-    corrupt
-        .result
-        .as_mut()
-        .unwrap()
-        .as_object_mut()
-        .unwrap()
-        .remove("checkpoint")
-        .unwrap();
-    service
-        .save_job(&corrupt, Some(revision), vec![])
-        .await
-        .unwrap();
+    for (id, result) in &invalid {
+        let (revision, mut corrupt) = service.job(id).unwrap();
+        assert_eq!(corrupt.state, "queued");
+        corrupt.result = Some(result.clone());
+        service
+            .save_job(&corrupt, Some(revision), vec![])
+            .await
+            .unwrap();
+    }
     service
         .submit_grill("unaffected".into(), plan.clone())
         .await
         .unwrap();
     service.recover().await.unwrap();
-    let failed = service.grill_answers("corrupt").await.unwrap();
-    assert_eq!(failed["state"], "failed");
-    assert_eq!(failed["error"], "JOB_CORRUPT");
-    assert_eq!(failed["candidate_inspection_error"], "JOB_CORRUPT");
-    assert!(!service.claim("corrupt", 0).await.unwrap());
+    for (id, result) in invalid {
+        let failed = service.grill_answers(id).await.unwrap();
+        assert_eq!(failed["state"], "failed");
+        assert_eq!(failed["error"], "JOB_CORRUPT");
+        assert_eq!(failed["candidate_inspection_error"], "JOB_CORRUPT");
+        let shown = service.show_job(id, false).await.unwrap();
+        assert_eq!(shown["state"], "failed");
+        assert_eq!(shown["error"], "JOB_CORRUPT");
+        assert_eq!(
+            shown["result"],
+            json!({"candidate_inspection_error":"JOB_CORRUPT"})
+        );
+        assert_eq!(service.job(id).unwrap().1.result, Some(result));
+        assert!(!service.claim(id, 0).await.unwrap());
+    }
     assert!(service.claim("unaffected", 0).await.unwrap());
     service.storage.close().await.unwrap();
 }
