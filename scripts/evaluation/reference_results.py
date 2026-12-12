@@ -39,6 +39,7 @@ CODES = {
     "PROTOCOL_INVALID",
     "SOURCE_UNAVAILABLE",
 }
+GAP_CODES = CODES | {"HISTORY_GAP"}
 
 
 # Never copy free-form tool arguments, labels, or messages into a public report.
@@ -179,8 +180,8 @@ def structural(task, publication, has_receipt):
         "status_matches": status == oracle["status"],
         "gap_set_matches": gaps == expected_gaps if "gaps" in publication else None,
         "missing_registered_gaps": sorted(expected_gaps - gaps),
-        "extra_known_codes": sorted((gaps - expected_gaps) & CODES),
-        "other_extra_gaps": len(gaps - expected_gaps - CODES),
+        "extra_known_codes": sorted((gaps - expected_gaps) & GAP_CODES),
+        "other_extra_gaps": len(gaps - expected_gaps - GAP_CODES),
         "error": error
         if error is None or error in CODES or error == oracle.get("error_code")
         else "other",

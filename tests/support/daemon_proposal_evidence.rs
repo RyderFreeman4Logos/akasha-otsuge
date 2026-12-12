@@ -237,10 +237,16 @@ fn prepare(daemon: &Daemon, case: &Value) -> u64 {
 }
 
 fn exercise(id: &str) {
-    run_case(id, frozen_case(id), false);
+    run_case(id, frozen_case(id), Lookup::Historical);
 }
 
-fn run_case(id: &str, case: Value, stop_on_empty: bool) {
+enum Lookup {
+    Historical,
+    Available,
+    StopOnEmpty,
+}
+
+fn run_case(id: &str, case: Value, lookup: Lookup) {
     let mut revision = 0;
     let (mut daemon, mut event, _) = consult_fixture_prepared(
         "conclusion_proposal_evidence",
@@ -248,7 +254,10 @@ fn run_case(id: &str, case: Value, stop_on_empty: bool) {
         |d| revision = prepare(d, &case),
     );
     event["args"]["hint"] = case["hint"].clone();
-    if stop_on_empty {
+    let stop_on_empty = matches!(lookup, Lookup::StopOnEmpty);
+    if matches!(lookup, Lookup::Available) {
+        fs::write(daemon.root.join("available-decision"), "").unwrap();
+    } else if stop_on_empty {
         fs::write(daemon.root.join("stop-on-empty"), "").unwrap();
     }
     let sync = daemon.cli(&[
@@ -269,17 +278,43 @@ fn run_case(id: &str, case: Value, stop_on_empty: bool) {
         serde_json::from_slice(&fs::read(daemon.root.join("proposal-observed.json")).unwrap())
             .unwrap();
     let live = daemon.cli(&["consult", "show", job_id])["data"].clone();
+    let archived = daemon.cli(&["consult", "receipt", job_id])["data"]["data"].clone();
     daemon.cli(&["daemon", "stop"]);
     daemon.wait();
     daemon.start();
     assert_eq!(daemon.cli(&["consult", "show", job_id])["data"], live);
-    let archived = daemon.cli(&["consult", "receipt", job_id])["data"]["data"].clone();
+    assert_eq!(
+        daemon.cli(&["consult", "receipt", job_id])["data"]["data"],
+        archived
+    );
     assert_eq!(
         serde_json::from_str::<Value>(archived["output"].as_str().unwrap()).unwrap(),
         live
     );
     let record = &archived["record"];
     let source = &case["sources"][0];
+    assert_eq!(observed["original"]["sha256"], source["sha256"]);
+    assert_eq!(observed["adopted"], json!([]));
+    assert_eq!(record["selected"], json!([]));
+    for phase in ["unread", "partial", "complete"] {
+        assert_eq!(observed[phase]["error"], Value::Null, "{phase}: {observed}");
+    }
+    for phase in ["unread", "partial"] {
+        assert_eq!(observed[phase]["handles"], json!([]));
+    }
+    if matches!(lookup, Lookup::Available) && id == "C03" {
+        assert_eq!(observed["complete"]["handles"], json!([]));
+        assert_eq!(live["status"], "no_hit");
+        for field in ["gaps", "evidence", "memories", "conditions", "conflicts"] {
+            assert_eq!(live[field], json!([]), "{field}: {live}");
+        }
+        assert_eq!(record["receipt_id"], live["receipt_id"]);
+        assert_eq!(record["status"], "no_hit");
+        assert_eq!(record["coverage"], json!({"complete":true,"gaps":[]}));
+        assert_eq!(record["sources"], json!([]));
+        assert!(record.get("proposals").is_none());
+        return;
+    }
     let index = record["sources"]
         .as_array()
         .unwrap()
@@ -305,14 +340,9 @@ fn run_case(id: &str, case: Value, stop_on_empty: bool) {
             "answer_matches_registered_claim":live["answer"] == case["memories"][0]["claim"],
         })
     );
-    assert_eq!(observed["original"]["sha256"], source["sha256"]);
-    assert_eq!(observed["adopted"], json!([]));
-    assert_eq!(record["selected"], json!([]));
-    for phase in ["unread", "partial", "complete"] {
-        assert_eq!(observed[phase]["error"], Value::Null, "{phase}: {observed}");
-    }
-    for phase in ["unread", "partial"] {
-        assert_eq!(observed[phase]["handles"], json!([]));
+    if id == "C03" {
+        assert_eq!(live["status"], "found");
+        assert_eq!(live["gaps"], json!([]));
     }
     if case["paged"] == true {
         assert_eq!(observed["empty_before_next"], true);
@@ -364,6 +394,11 @@ fn c03_withdrawn_candidate_is_absent() {
 }
 
 #[test]
+fn c03_withdrawn_candidate_has_no_current_decision() {
+    run_case("C03", frozen_case("C03"), Lookup::Available);
+}
+
+#[test]
 fn empty_proposal_page_requires_continuation_before_claiming_coverage() {
     let text = "Orchard crate labels should be green.";
     let case = json!({
@@ -373,6 +408,6 @@ fn empty_proposal_page_requires_continuation_before_claiming_coverage() {
         "sources":[{"channel":"tool","text":text,"sha256":hash(text.as_bytes())}],
         "memories":[{"id":"orchard-proposal","claim":text,"conditions":[]}]
     });
-    run_case("paged-stop", case.clone(), true);
-    run_case("paged-continue", case, false);
+    run_case("paged-stop", case.clone(), Lookup::StopOnEmpty);
+    run_case("paged-continue", case, Lookup::Available);
 }
