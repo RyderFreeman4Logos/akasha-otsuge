@@ -13,6 +13,11 @@ const MAX_SPARSE_NATIVE_SEGMENTS: usize = 184;
 // The measured snapshot held 1M live rows and 5.81 GiB of flat index files.
 const MAX_SPARSE_NATIVE_INDEX_BYTES: u64 = 6 << 30;
 
+#[cfg(test)]
+tokio::task_local! {
+    pub(in crate::retrieval) static PROJECTED_ROWS: std::cell::Cell<usize>;
+}
+
 pub(in crate::retrieval) async fn search(
     dataset: &Dataset,
     query: &[f32],
@@ -23,7 +28,9 @@ pub(in crate::retrieval) async fn search(
     let column = dataset.schema().field_id("vector").map_err(index_error)? as u32;
     // Legacy manifests may lack the coverage metadata required for index descriptions.
     // The ordinary native scanner can still read these tables.
-    let Ok(indices) = dataset.describe_indices(None).await else {
+    let indices = dataset.describe_indices(None).await;
+    authorize()?;
+    let Ok(indices) = indices else {
         return Ok(None);
     };
     let mut matching = indices.iter().filter(|index| index.field_ids() == [column]);
@@ -68,20 +75,21 @@ pub(in crate::retrieval) async fn search(
         && rows == scope_index.rows_indexed()
     {
         authorize()?;
-        if dataset
-            .unindexed_fragments(index.name())
-            .await
-            .is_ok_and(|tail| tail.is_empty())
-            && dataset
-                .unindexed_fragments(scope_index.name())
-                .await
-                .is_ok_and(|tail| tail.is_empty())
-            && dataset
-                .count_rows(Some(filter.to_owned()))
-                .await
-                .is_ok_and(|matches| (matches as u64) <= rows / 4)
-        {
-            return Ok(None);
+        let mut covered = true;
+        for name in [index.name(), scope_index.name()] {
+            let tail = dataset.unindexed_fragments(name).await;
+            authorize()?;
+            if !tail.is_ok_and(|tail| tail.is_empty()) {
+                covered = false;
+                break;
+            }
+        }
+        if covered {
+            let matches = dataset.count_rows(Some(filter.to_owned())).await;
+            authorize()?;
+            if matches.is_ok_and(|n| (n as u64) <= rows / 4) {
+                return Ok(None);
+            }
         }
     }
     // An oversized or unmeasured segment runs alone. The byte limit describes stored index
@@ -122,14 +130,13 @@ pub(in crate::retrieval) async fn search(
         scanner
             .with_index_segments(group.iter().map(|s| s.uuid).collect())
             .map_err(index_error)?;
-        collect(&mut scanner, limit, &mut best).await?;
+        collect(&mut scanner, limit, &mut best, authorize).await?;
         rest = next;
     }
     authorize()?;
-    let unindexed = dataset
-        .unindexed_fragments(index.name())
-        .await
-        .map_err(index_error)?;
+    let unindexed = dataset.unindexed_fragments(index.name()).await;
+    authorize()?;
+    let unindexed = unindexed.map_err(index_error)?;
     let mut rest = unindexed.as_slice();
     while !rest.is_empty() {
         let count = batch_len(rest.iter().map(|fragment| {
@@ -141,37 +148,21 @@ pub(in crate::retrieval) async fn search(
         authorize()?;
         let mut scanner = scanner()?;
         scanner.with_fragments(group.to_vec()).use_index(false);
-        collect(&mut scanner, limit, &mut best).await?;
+        collect(&mut scanner, limit, &mut best, authorize).await?;
         rest = next;
     }
     if best.is_empty() {
         return Ok(Some(Vec::new()));
     }
     let row_ids: Vec<_> = best.into_iter().map(|(_, id)| id).collect();
-    let projection =
-        lance::dataset::ProjectionRequest::from_columns(["id", "revision"], dataset.schema());
     authorize()?;
-    let projected = dataset
-        .take_rows(&row_ids, projection)
-        .await
-        .map_err(index_error)?;
-    let ids = projected
-        .column_by_name("id")
-        .and_then(|a| a.as_any().downcast_ref::<StringArray>())
-        .ok_or_else(|| error("INDEX_CORRUPT"))?;
-    let revisions = projected
-        .column_by_name("revision")
-        .and_then(|a| a.as_any().downcast_ref::<UInt64Array>())
-        .ok_or_else(|| error("INDEX_CORRUPT"))?;
-    if projected.num_rows() != row_ids.len() || ids.null_count() != 0 || revisions.null_count() != 0
-    {
-        return Err(error("INDEX_CORRUPT"));
+    let result = super::super::ranking::project(dataset, &row_ids, limit).await;
+    #[cfg(test)]
+    if let Ok(rows) = &result {
+        let _ = PROJECTED_ROWS.try_with(|count| count.set(rows.len()));
     }
-    Ok(Some(
-        (0..ids.len())
-            .map(|i| (ids.value(i).to_owned(), revisions.value(i)))
-            .collect(),
-    ))
+    authorize()?;
+    result.map(Some)
 }
 
 fn batch_len(sizes: impl Iterator<Item = Option<u64>>) -> usize {
@@ -188,9 +179,16 @@ fn batch_len(sizes: impl Iterator<Item = Option<u64>>) -> usize {
     count
 }
 
-async fn collect(scan: &mut Scanner, limit: usize, best: &mut Vec<(f32, u64)>) -> Result<()> {
-    let mut stream = scan.try_into_stream().await.map_err(index_error)?;
-    while let Some(batch) = stream.try_next().await.map_err(index_error)? {
+async fn collect(
+    scan: &mut Scanner,
+    limit: usize,
+    best: &mut Vec<(f32, u64)>,
+    authorize: &impl Fn() -> Result<()>,
+) -> Result<()> {
+    let stream = scan.try_into_stream().await;
+    authorize()?;
+    let mut stream = stream.map_err(index_error)?;
+    while let Some(batch) = next_batch(&mut stream, authorize).await? {
         let dist = batch
             .column_by_name("_distance")
             .and_then(|a| a.as_any().downcast_ref::<Float32Array>())

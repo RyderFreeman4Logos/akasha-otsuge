@@ -2,6 +2,7 @@
 mod batch;
 mod keyword;
 mod lexical;
+mod ranking;
 #[cfg(test)]
 mod tests;
 mod vector;
@@ -1210,17 +1211,41 @@ impl Index {
             .execute()
             .await
             .map_err(index_error)?;
-        candidates(batches, limit).await
+        candidates(batches, limit, || Ok(()), None).await
     }
+}
+
+// A stream can yield Pending repeatedly while one batch is being fetched.
+async fn next_batch(
+    stream: &mut (impl futures::TryStream<Ok = RecordBatch> + Unpin),
+    authorize: &impl Fn() -> Result<()>,
+) -> Result<Option<RecordBatch>> {
+    std::future::poll_fn(|cx| {
+        authorize()?;
+        let item = std::task::ready!(std::pin::Pin::new(&mut *stream).try_poll_next(cx));
+        authorize()?;
+        std::task::Poll::Ready(item.transpose().map_err(index_error))
+    })
+    .await
 }
 
 async fn candidates(
     mut batches: lancedb::arrow::SendableRecordBatchStream,
     limit: usize,
+    authorize: impl Fn() -> Result<()>,
+    mut row_ids: Option<&mut Vec<u64>>,
 ) -> Result<Vec<(String, u64)>> {
     let mut result = Vec::new();
-    while let Some(batch) = batches.try_next().await.map_err(index_error)? {
+    while let Some(batch) = next_batch(&mut batches, &authorize).await? {
         collect_candidates(&batch, limit, &mut result)?;
+        if let Some(ids) = &mut row_ids {
+            let rows = batch
+                .column_by_name("_rowid")
+                .and_then(|a| a.as_any().downcast_ref::<UInt64Array>())
+                .filter(|a| a.null_count() == 0)
+                .ok_or_else(|| error("INDEX_CORRUPT"))?;
+            ids.extend_from_slice(rows.values());
+        }
     }
     Ok(result)
 }

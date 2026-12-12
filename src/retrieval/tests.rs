@@ -1678,6 +1678,50 @@ async fn maintenance_keeps_the_writer_generation_when_a_reader_replaces_the_cach
 }
 
 #[tokio::test]
+async fn candidate_read_stops_before_decoding_a_revoked_batch_or_polling_again() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    // Revoke on a malformed batch, after decoding a valid batch, or during a yield.
+    for (allow_decode, pending) in [(false, false), (true, false), (false, true)] {
+        let polled = Arc::new(AtomicBool::new(false));
+        let seen = polled.clone();
+        let schema = Arc::new(if allow_decode {
+            Schema::new(vec![
+                Field::new("id", DataType::Utf8, false),
+                Field::new("revision", DataType::UInt64, false),
+            ])
+        } else {
+            Schema::empty()
+        });
+        let can_decode = std::cell::Cell::new(allow_decode);
+        let batch = RecordBatch::new_empty(schema.clone());
+        let stream = futures::stream::poll_fn(move |cx| {
+            assert!(!seen.swap(true, Ordering::Relaxed), "read after revocation");
+            if pending {
+                cx.waker().wake_by_ref();
+                return std::task::Poll::Pending;
+            }
+            std::task::Poll::Ready(Some(Ok(batch.clone())))
+        });
+        let reader = lancedb::arrow::SimpleRecordBatchStream::new(stream, schema);
+        let blocked = candidates(
+            Box::pin(reader),
+            8,
+            || {
+                if polled.load(Ordering::Relaxed) && !can_decode.take() {
+                    Err(error("READ_DENIED"))
+                } else {
+                    Ok(())
+                }
+            },
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(blocked.code, "READ_DENIED");
+    }
+}
+
+#[tokio::test]
 async fn constrained_wide_ann_routes_only_fully_indexed_sparse_scopes() {
     use arrow_array::{FixedSizeListArray, types::Float32Type};
     use lancedb::{
@@ -1696,10 +1740,10 @@ async fn constrained_wide_ann_routes_only_fully_indexed_sparse_scopes() {
     let mut query = vec![0.; DIM];
     query[0] = 1.;
 
-    for all_one_scope in [true, false] {
+    for (budget, all_one_scope) in [(512, true), (512, false), (2048, false)] {
         let f = Fixture::new();
         let cfg = resolve(
-            &format!("[runtime]\nmemory_budget_mib=512\n[retrieval]\nembedding='model'\n[models.model]\nkind='embedding'\nendpoint='http://127.0.0.1:1/v1'\nmodel='m'\ndimension={DIM}\nlocal=true"),
+            &format!("[runtime]\nmemory_budget_mib={budget}\n[retrieval]\nembedding='model'\n[models.model]\nkind='embedding'\nendpoint='http://127.0.0.1:1/v1'\nmodel='m'\ndimension={DIM}\nlocal=true"),
             None, "", &Paths {data_dir:f.0.join("data"),socket_path:f.0.join("socket")}).unwrap();
         let storage = Storage::open(&cfg).await.unwrap();
         let owner = Index::open(&cfg, &storage).await.unwrap();
@@ -1800,11 +1844,11 @@ async fn constrained_wide_ann_routes_only_fully_indexed_sparse_scopes() {
         if all_one_scope {
             continue;
         }
-        let calls = std::cell::Cell::new(0);
+        let projections = || index.projections.load(std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(projections(), 0);
         let stopped = index
             .search(&query, &scope(), 8, || {
-                calls.set(calls.get() + 1);
-                if calls.get() == 3 {
+                if projections() > 0 {
                     Err(error("CANCELLED"))
                 } else {
                     Ok(())
@@ -1813,7 +1857,14 @@ async fn constrained_wide_ann_routes_only_fully_indexed_sparse_scopes() {
             .await
             .unwrap_err();
         assert_eq!(stopped.code, "CANCELLED");
+        assert_eq!(projections(), 1);
         table.add(batch(ROWS..ROWS + 1)).execute().await.unwrap();
+        let scans = || {
+            index
+                .ordinary_scans
+                .load(std::sync::atomic::Ordering::Relaxed)
+        };
+        let before_append_read = scans();
         let filter = format!("scope = '{first}'");
         let current = table.dataset().unwrap().get().await.unwrap();
         assert_eq!(
@@ -1827,6 +1878,15 @@ async fn constrained_wide_ann_routes_only_fully_indexed_sparse_scopes() {
             index.search(&query, &scope(), 8, || Ok(())).await.unwrap(),
             oracle(ROWS + 1, true)
         );
+        for _ in 0..2 {
+            assert_eq!(scans(), before_append_read + usize::from(budget == 2048));
+            assert_eq!(
+                index.search(&query, &scope(), 8, || Ok(())).await.unwrap(),
+                oracle(ROWS + 1, true)
+            );
+        }
+        assert_eq!(scans(), before_append_read + usize::from(budget == 2048));
+        assert_eq!(projections(), if budget == 2048 { 3 } else { 1 });
         assert!(
             vector::segments::search(&old, &query, &filter, 8, &|| Ok(()))
                 .await
@@ -1835,10 +1895,14 @@ async fn constrained_wide_ann_routes_only_fully_indexed_sparse_scopes() {
         );
         table.checkout(version).await.unwrap();
         table.restore().await.unwrap();
-        assert_eq!(
-            index.search(&query, &scope(), 8, || Ok(())).await.unwrap(),
-            oracle(ROWS, true)
-        );
+        let before_restore_read = scans();
+        for _ in 0..2 {
+            assert_eq!(
+                index.search(&query, &scope(), 8, || Ok(())).await.unwrap(),
+                oracle(ROWS, true)
+            );
+            assert_eq!(scans(), before_restore_read + 1);
+        }
     }
 }
 
@@ -1865,6 +1929,9 @@ async fn segmented_ann_preserves_unindexed_rows_and_snapshot_during_native_updat
     let table = &index.table;
     let schema = table.schema().await.unwrap();
     let key = hash(&serde_json::to_vec(&scope()).unwrap());
+    let mut other = scope();
+    other.project = Some("beta".into());
+    let beta = hash(&serde_json::to_vec(&other).unwrap());
     let query = [1.0, 0.0];
     let records = |start: usize, end: usize| {
         let ids: Vec<_> = (start..end).map(|i| format!("r{i:03}")).collect();
@@ -1878,7 +1945,13 @@ async fn segmented_ann_preserves_unindexed_rows_and_snapshot_during_native_updat
                 )),
                 Arc::new(StringArray::from(
                     (start..end)
-                        .map(|i| if i % 2 == 0 { key.as_str() } else { "excluded" })
+                        .map(|i| {
+                            if i % 2 == 0 {
+                                key.as_str()
+                            } else {
+                                beta.as_str()
+                            }
+                        })
                         .collect::<Vec<_>>(),
                 )),
                 Arc::new(
@@ -1947,7 +2020,18 @@ async fn segmented_ann_preserves_unindexed_rows_and_snapshot_during_native_updat
     let previous_version = previous.version().version;
     let filter = format!("scope = '{key}'");
     // Three ANN groups, tail discovery, one flat group, then the final row fetch.
-    for (stop, code) in [(2, "CANCELLED"), (5, "WORKFLOW_TIMEOUT"), (6, "CANCELLED")] {
+    let checkpoints = std::cell::Cell::new(0);
+    let grouped = vector::segments::search(&previous, &query, &filter, 8, &|| {
+        checkpoints.set(checkpoints.get() + 1);
+        Ok(())
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(grouped, hits(294, &[]));
+    // Each group checks its admission, stream creation and at least one poll.
+    assert!(checkpoints.get() >= 4 * 3 + 3);
+    for (stop, code) in [(2, "CANCELLED"), (5, "WORKFLOW_TIMEOUT")] {
         let calls = std::cell::Cell::new(0);
         let stopped = vector::segments::search(&previous, &query, &filter, 8, &|| {
             calls.set(calls.get() + 1);
@@ -1962,25 +2046,87 @@ async fn segmented_ann_preserves_unindexed_rows_and_snapshot_during_native_updat
         assert_eq!(stopped.code, code);
         assert_eq!(calls.get(), stop);
     }
+    // Repeated reads can yield Pending a different number of times. Observe
+    // the final projection in this search instead of counting polls in another.
+    use vector::segments::PROJECTED_ROWS;
+    let after_projection = || {
+        let count = PROJECTED_ROWS.with(std::cell::Cell::get);
+        if count == 0 {
+            return Ok(());
+        }
+        assert_eq!(count, grouped.len());
+        Err(error("READ_DENIED"))
+    };
+    let stopped = PROJECTED_ROWS
+        .scope(
+            std::cell::Cell::new(0),
+            vector::segments::search(&previous, &query, &filter, 8, &after_projection),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(stopped.code, "READ_DENIED");
 
     // A reopened index uses the live owner budget even when reading an old model generation.
     let high = Index::open(&config(2048), &storage).await.unwrap();
     let old_generation = high.vector_index(&storage, &cfg).await.unwrap();
     assert_eq!(old_generation.generation, index.generation);
-    let calls = std::cell::Cell::new(0);
-    let native_hits = old_generation
-        .search(&query, &scope(), 8, || {
-            calls.set(calls.get() + 1);
-            Ok(())
-        })
-        .await
-        .unwrap();
+    let scans = || {
+        old_generation
+            .ordinary_scans
+            .load(std::sync::atomic::Ordering::Relaxed)
+    };
+    let run = async |q: [f32; 2], scope: Scope, limit| {
+        old_generation
+            .search(&q, &scope, limit, || Ok(()))
+            .await
+            .unwrap()
+    };
+    let native_hits = run(query, scope(), 8).await;
     assert_eq!(native_hits, hits(294, &[]));
-    assert_eq!(
-        calls.get(),
-        1,
-        "ample budget should dispatch the ordinary scan"
-    );
+    assert_eq!(scans(), 1, "ample budget should dispatch the ordinary scan");
+    assert_eq!(run(query, scope(), 8).await, native_hits);
+    assert_eq!(scans(), 1, "a warm lookup should only project rows");
+    assert_eq!(run(query, scope(), 3).await, native_hits[..3]);
+    let alternate = [0., 1.];
+    let first_eight = (0..16)
+        .step_by(2)
+        .map(|i| (format!("r{i:03}"), i + 1))
+        .collect::<Vec<_>>();
+    assert_eq!(run(alternate, scope(), 8).await, first_eight);
+    let others = (279..294)
+        .rev()
+        .step_by(2)
+        .map(|i| (format!("r{i:03}"), i + 1))
+        .collect::<Vec<_>>();
+    assert_eq!(run(query, other, 8).await, others);
+    assert_eq!(scans(), 4);
+    // Refuse after lookup, after a projection, after execute and after the first batch.
+    for (limit, stop, expected) in [(8, 4, 4), (7, 4, 4), (8, 5, 4), (7, 5, 5), (7, 6, 6)] {
+        let calls = std::cell::Cell::new(0);
+        let denied = old_generation
+            .search(&query, &scope(), limit, || {
+                calls.set(calls.get() + 1);
+                if calls.get() == stop {
+                    Err(error("READ_DENIED"))
+                } else {
+                    Ok(())
+                }
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(denied.code, "READ_DENIED");
+        assert_eq!(scans(), expected);
+    }
+    assert_eq!(run(query, scope(), 7).await, native_hits[..7]);
+    assert_eq!(scans(), 7, "denial before insertion must prevent a fill");
+    // Replacing a dataset can preserve its URI and version. The old ranking must miss.
+    let wrapper = old_generation.table.dataset().unwrap();
+    let prior = wrapper.get().await.unwrap();
+    wrapper.update((*prior).clone());
+    for _ in 0..2 {
+        assert_eq!(run(query, scope(), 8).await, native_hits);
+        assert_eq!(scans(), 8);
+    }
     drop(old_generation);
     drop(high);
     let old_query = async {
