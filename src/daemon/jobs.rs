@@ -2439,6 +2439,7 @@ impl Service {
                 if job.request_sha256 != fingerprint {
                     return Err(Error("IDEMPOTENCY_CONFLICT"));
                 }
+                service.authorize_job(&job)?;
                 return Ok(serde_json::to_value(job)?);
             }
             let live = service.config.pin();
@@ -2685,6 +2686,9 @@ impl Service {
         let (revision, job) = self.job(id)?;
         authorize(&job)?;
         let mut value = serde_json::to_value(&job)?;
+        if job.grill_plan.is_some() {
+            self.report_partial_grill(&job, revision, &mut value["result"])?;
+        }
         if check_selected && job.state != "succeeded" {
             value["result"] = Value::Null;
             return Ok(value);
@@ -2865,11 +2869,37 @@ impl Service {
             if config.pin().resolved().digest() != job.config_digest {
                 return Err(Error("CONFIG_CORRUPT"));
             }
+            if job.grill_plan.is_some() && (job.state == "running" || job.result.is_some()) {
+                // The runner's final checkpoint can outlive the process that finishes the job.
+                let saved = self.grill_checkpoint(&job, revision);
+                let failure = match &saved {
+                    Err(error) if grill::access_failure(error) || error.0 == "JOB_CORRUPT" => {
+                        Some(error.0)
+                    }
+                    Err(error) => return Err(Error(error.0)),
+                    Ok(state) if state.inflight.is_some() => Some("RUNNER_INTERRUPTED"),
+                    Ok(state) => match state.stop_reason.as_deref() {
+                        None
+                        | Some(
+                            "resolved" | "no_new_evidence" | "round_limit" | "runner_budget"
+                            | "token_budget" | "resource_budget",
+                        ) => None,
+                        code => code,
+                    },
+                };
+                if let Some(code) = failure {
+                    if job.cancel_requested {
+                        self.finish_job(job, revision, "cancelled", Some("CANCELLED"))
+                            .await?;
+                    } else {
+                        self.finish_job(job, revision, "failed", Some(code)).await?;
+                    }
+                    continue;
+                }
+            }
             if job.state == "running" {
                 if !job.can_requeue()
                     || job.consult_plan.is_some() && !self.editor_checkpoint(&job)
-                    || (job.grill_plan.is_some()
-                        && self.grill_checkpoint(&job, revision)?.inflight.is_some())
                     || (job.extraction_plan.is_some()
                         && job
                             .result
@@ -2877,10 +2907,7 @@ impl Service {
                             .and_then(|v| v.get("checkpoint"))
                             .is_none())
                 {
-                    let code = if job.consult_plan.is_some()
-                        || job.extraction_native.is_some()
-                        || job.grill_plan.is_some()
-                    {
+                    let code = if job.consult_plan.is_some() || job.extraction_native.is_some() {
                         "RUNNER_INTERRUPTED"
                     } else {
                         "PROVIDER_INTERRUPTED"
@@ -3029,6 +3056,17 @@ impl Service {
             } else {
                 ScanWait::Maintenance(id)
             };
+            return Ok(false);
+        }
+        if job.grill_plan.is_some()
+            && let Err(error) = self.authorize_job(&job)
+        {
+            if !grill::access_failure(&error) {
+                return Err(error);
+            }
+            self.finish_job(job, revision, "failed", Some(error.0))
+                .await?;
+            admission.turns.remove(&id);
             return Ok(false);
         }
         let now = ipc::now_ms()?;

@@ -29,33 +29,47 @@ pub(super) async fn finish(
         .as_str()
         .ok_or(Error("PROTOCOL_INVALID"))?
         .to_owned();
-    if checked || grill {
-        response["data"] = json!({"job_id":id});
-    }
-    let read = ipc::wait_job(timeout, || {
+    let follow = |kind: &'static str, command| async move {
+        let now = ipc::now_ms()?;
+        ipc::call(
+            socket,
+            &Request {
+                protocol_version: ipc::VERSION,
+                request_id: format!("{kind}/{}/{now}", std::process::id()),
+                deadline_ms: Some(now + ipc::TRANSPORT_TIMEOUT.as_millis() as u64),
+                command,
+            },
+        )
+        .await
+    };
+    let poll = || {
         let id = id.clone();
-        async move {
-            let now = ipc::now_ms()?;
-            ipc::call(
-                socket,
-                &Request {
-                    protocol_version: ipc::VERSION,
-                    request_id: format!("follow/{}/{now}", std::process::id()),
-                    deadline_ms: Some(now + ipc::TRANSPORT_TIMEOUT.as_millis() as u64),
-                    command: if grill {
-                        Command::GrillAnswers { job_id: id }
-                    } else {
-                        Command::JobShow {
-                            id,
-                            check_selected: checked,
-                        }
-                    },
-                },
-            )
-            .await
+        follow(
+            "follow",
+            if grill {
+                Command::GrillAnswers { job_id: id }
+            } else {
+                Command::JobShow {
+                    id,
+                    check_selected: checked,
+                }
+            },
+        )
+    };
+    // GrillAnswers already authorized and loaded the checkpoint. Recall still
+    // needs its checked JobShow even when admission returns a completed job.
+    let read = if grill
+        && matches!(
+            response["data"]["state"].as_str(),
+            Some("succeeded" | "failed" | "cancelled")
+        ) {
+        Ok(response.take())
+    } else {
+        if checked || grill {
+            response["data"] = json!({"job_id":id});
         }
-    })
-    .await;
+        ipc::wait_job(timeout, poll).await
+    };
     let code = match &read {
         Ok(reply) => reply["error"]["code"].as_str(),
         Err(error) => Some(error.0),
@@ -64,6 +78,28 @@ pub(super) async fn finish(
         return read.and_then(outcome);
     }
     if id_field == "sync_job_id" {
+        // Sync is owner-scoped. Its read grant cannot vouch for the original turn.
+        let ["decision", "correct", invocation, ..] = command else {
+            return Err(Error("INVALID_ARGUMENT"));
+        };
+        let patch_id = response["data"]["patch_id"]
+            .as_str()
+            .ok_or(Error("PROTOCOL_INVALID"))?;
+        let check = follow(
+            "correction-check",
+            Command::DecisionCorrectionCheck {
+                invocation_id: (*invocation).into(),
+                patch_id: patch_id.into(),
+                grill_job_id: response["data"]["grill_job_id"].as_str().map(str::to_owned),
+            },
+        )
+        .await?;
+        if check.get("error").is_some() {
+            return outcome(check);
+        }
+        if check["data"] != true {
+            return Err(Error("PROTOCOL_INVALID"));
+        }
         ipc::update_correction_sync(&mut response["data"], read);
         if let Some(code) = response["data"].get("sync_error") {
             response["error"] = json!({"code":code});
@@ -133,6 +169,30 @@ fn select_correction_group(data: &Value, job: &str, question: &str) -> Result<Va
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn completed_grill_projects_the_authorized_reply_without_reopening_the_socket() {
+        let group = json!({"job_id":"job","question_id":"q","targets":[
+            {"role":"expert","memory_id":"a","revision":1,"claim":"x"},
+            {"role":"reviewer","memory_id":"b","revision":2,"claim":"y"}
+        ]});
+        let socket = std::path::Path::new("/dev/null/missing.sock");
+        let command = ["grill", "answers", "job", "--correction-group", "q"];
+        let ready =
+            json!({"data":{"state":"succeeded","job_id":"job","correction_groups":[group]}});
+        assert_eq!(
+            finish(socket, &command, ready, Duration::ZERO)
+                .await
+                .unwrap(),
+            (group, 0)
+        );
+        let failed = json!({"data":{"state":"failed","job_id":"job","error":"LEASE_LOST"}});
+        let (reply, exit) = finish(socket, &command, failed, Duration::ZERO)
+            .await
+            .unwrap();
+        assert_eq!(exit, 1);
+        assert_eq!(reply["error"]["code"], "LEASE_LOST");
+    }
 
     #[test]
     fn projection_rejects_malformed_or_duplicate_groups() {

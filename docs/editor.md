@@ -29,6 +29,10 @@ atomically. A stale target returns `REVISION_CONFLICT` without partial changes;
 an expired new patch returns `PATCH_EXPIRED`. The same key and exact input reuse
 the original receipt even after expiry or a policy change, subject to current
 permission. A different input under that key returns `IDEMPOTENCY_CONFLICT`.
+New generic patches and conversational corrections use separate provenance.
+Retry through the original command. Older single corrections and generic
+patches with identical input shared a binding and remain indistinguishable.
+Restart the daemon during upgrade before using the new correction command.
 
 Memory kind and scope cannot change through this operation. A broader scope
 requires a separately authorized proposal. Imported authority/approval fields
@@ -48,7 +52,20 @@ akasha-otsuge decision correct TURN_ID MEMORY_ID --revision 42 \
   --idempotency-key correct-format-42
 ```
 
-The daemon appends the original correction as evidence, checks the expected revision and current grant, and enqueues index sync. The command waits for sync and reports the resulting revision, authority, and sync state. The review policy applies to the edit. To change conditions or assumptions, pass the complete replacement list for each changed field, for example `--qualifiers '{"conditions":["Operations spreadsheet only"]}'`. The native decision tool accepts the same `qualifiers` object. Omitted lists retain their values. An empty list clears that field. Use a full patch to change the validity period. A stale revision returns `REVISION_CONFLICT`. If index sync could not start, the command reports the committed revision, `sync_state: not_queued` and the scheduling error. Repeat the same input and key when capacity returns. A follow-up read error includes the last known sync state. Repeating the correction can replace one failed or stale sync job. If both attempts fail, the receipt reports `sync_recovery: new_index_sync`. Run `akasha-otsuge index sync --idempotency-key NEW_KEY` with a fresh key and follow that job to completion.
+The daemon appends the original correction as evidence, checks the expected revision and current grant, and enqueues index sync. The command waits for sync and reports the resulting revision, authority, and sync state. The review policy applies to the edit. To change conditions or assumptions, pass the complete replacement list for each changed field, for example `--qualifiers '{"conditions":["Operations spreadsheet only"]}'`. The native decision tool accepts the same `qualifiers` object. Omitted lists retain their values. An empty list clears that field. Use a full patch to change the validity period. A stale revision returns `REVISION_CONFLICT`. If index sync could not start, the command reports the committed revision, `sync_state: not_queued` and the scheduling error. Repeat the same input and key when capacity returns. A follow-up read error includes the last known sync state only if the daemon can still authorize the original turn and patch. If that check fails, the CLI withholds the receipt. Retry with the same inputs and key once access is restored. Repeating the correction can replace one failed or stale sync job. If both attempts fail, the receipt reports `sync_recovery: new_index_sync`. Run `akasha-otsuge index sync --idempotency-key NEW_KEY` with a fresh key and follow that job to completion.
+
+For a native correction with `sync_pending`, run the returned `resume_command`
+to check the existing job. Repeat the check while it is queued or running.
+If it later fails, retry `akasha-otsuge decision correct TURN_ID MEMORY_ID
+--revision ORIGINAL_REVISION --claim ORIGINAL_CLAIM --idempotency-key PATCH_ID`
+with the receipt’s `invocation_id` and `patch_id`. Preserve the original
+`--qualifiers` if supplied. For a pending group correction, use the returned
+`replay_command` if the sync fails or is cancelled. It passes `--grill-group ORIGINAL_GROUP`
+alongside the original memory ID and revision. Omitting that pair selects the
+first target, which can differ from the one you corrected. Replay keeps the
+committed revision and can enqueue one replacement sync. If both attempts
+failed, the suggested repair key stays the same across replays. Use a fresh
+key if that repair also fails.
 
 For a shared Grill correction, pass `action: "correct"`, the new `claim` and the complete `grill_group` from `grill answers` to the decision tool. The group supplies each target’s ID and expected revision. Each target keeps its own evidence and qualifiers unless the correction replaces those qualifiers. The CLI can take the group directly. [Correct a resolved question](grill.md#correct-a-resolved-question)
 

@@ -270,6 +270,13 @@ pub enum Command {
     GrillAnswers {
         job_id: String,
     },
+    DecisionCorrectionCheck {
+        invocation_id: String,
+        patch_id: String,
+        grill_job_id: Option<String>,
+    },
+    // Older daemons must reject the write before a CLI needs the post-sync check.
+    #[serde(rename = "decision_correct_checked", alias = "decision_correct")]
     DecisionCorrect {
         invocation_id: String,
         memory_id: String,

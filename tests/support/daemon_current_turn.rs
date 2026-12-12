@@ -307,53 +307,56 @@ fn bound_correction_is_idempotent_and_scoped_and_recall_reads_the_synced_revisio
     for span in captured["data"]["sources"].as_array().unwrap() {
         assert!(selected["source_spans"].as_array().unwrap().contains(span));
     }
-    // Seed two historical sync outcomes and replay the original committed correction.
+    // Reproduce a terminal outcome first observed after a caller stopped waiting.
     use akasha_otsuge::storage::{Change, CommitRequest, RecordKey, RecordKind, Storage};
     use sha2::{Digest, Sha256};
     let hash = |id: &str| akasha_otsuge::capture::encode_hex(&Sha256::digest(id.as_bytes()));
     let sync = corrected["sync_job_id"].as_str().unwrap();
     let retry = format!("decision-sync/retry/{}", hash(sync));
-    daemon.cli(&["daemon", "stop"]);
-    daemon.wait();
-    extraction_tests::runtime().block_on(async {
-        let store = Storage::open(&extraction_tests::storage_config(&daemon))
-            .await
-            .unwrap();
-        let job_key = |id: &str| RecordKey {
-            kind: RecordKind::Job,
-            id: format!("daemon-job/{}", hash(id)),
-        };
-        let first = store.current(&job_key(sync)).unwrap().unwrap();
-        let mut job: Value = serde_json::from_str(&first.content).unwrap();
-        job["retrieval_target_seq"] = json!(0);
-        let stale = Change {
-            key: first.key,
-            expected_revision: Some(first.commit_seq),
-            content: job.to_string(),
-        };
-        job["id"] = json!(retry);
-        job["state"] = json!("failed");
-        job["error"] = json!("INDEX_UNAVAILABLE");
-        job["result"] = Value::Null;
-        store
-            .commit(&CommitRequest {
-                request_id: "seed-terminal-syncs".into(),
-                config_generation: 1,
-                policy_revision: None,
-                changes: vec![
-                    stale,
-                    Change {
-                        key: job_key(&retry),
-                        expected_revision: None,
+    let seed_outcome = |daemon: &mut Daemon, target: &str, stale: bool| {
+        daemon.cli(&["daemon", "stop"]);
+        daemon.wait();
+        extraction_tests::runtime().block_on(async {
+            let store = Storage::open(&extraction_tests::storage_config(daemon))
+                .await
+                .unwrap();
+            let key = RecordKey {
+                kind: RecordKind::Job,
+                id: format!("daemon-job/{}", hash(target)),
+            };
+            let first = store.current(&key).unwrap().unwrap();
+            let mut job: Value = serde_json::from_str(&first.content).unwrap();
+            if stale {
+                job["retrieval_target_seq"] = json!(0);
+            } else {
+                job["state"] = json!("failed");
+                job["error"] = json!("INDEX_UNAVAILABLE");
+                job["result"] = Value::Null;
+            }
+            store
+                .commit(&CommitRequest {
+                    request_id: format!("seed-terminal-sync/{stale}/{}", hash(target)),
+                    config_generation: 1,
+                    policy_revision: None,
+                    changes: vec![Change {
+                        key,
+                        expected_revision: Some(first.commit_seq),
                         content: job.to_string(),
-                    },
-                ],
-            })
-            .await
-            .unwrap();
-        store.close().await.unwrap();
-    });
-    daemon.start();
+                    }],
+                })
+                .await
+                .unwrap();
+            store.close().await.unwrap();
+        });
+        daemon.start();
+    };
+    seed_outcome(&mut daemon, sync, true);
+    let replacement = daemon.cli(&args)["data"].clone();
+    assert_eq!(replacement["revision"], corrected["revision"]);
+    assert_eq!(replacement["sync_job_id"], retry);
+    assert_eq!(replacement["sync_state"], "succeeded");
+    assert_eq!(daemon.cli(&args)["data"], replacement);
+    seed_outcome(&mut daemon, &retry, false);
     let exhausted = daemon.command().args(args).output().unwrap();
     assert!(!exhausted.status.success());
     let exhausted: Value = serde_json::from_slice(&exhausted.stderr).unwrap();
@@ -361,6 +364,68 @@ fn bound_correction_is_idempotent_and_scoped_and_recall_reads_the_synced_revisio
     assert_eq!(exhausted["data"]["sync_recovery"], "new_index_sync");
     assert_eq!(exhausted["data"]["sync_job_id"], retry);
     assert_eq!(exhausted["data"]["revision"], corrected["revision"]);
+    let check =
+        json!({"op":"decision_correction_check","invocation_id":id,"patch_id":"correct-format"});
+    assert_eq!(
+        crate::notifier_tests::rpc(&daemon, check.clone())["data"],
+        true
+    );
+    let mut wrong_job = check.clone();
+    wrong_job["grill_job_id"] = json!("unrelated");
+    assert_eq!(
+        crate::notifier_tests::rpc(&daemon, wrong_job)["error"]["code"],
+        "BINDING_CONFLICT"
+    );
+    let old_op = json!({"op":"decision_correct","invocation_id":id,"memory_id":"format",
+        "expected_revision":before.parse::<u64>().unwrap(),"claim":args[7],"idempotency_key":"correct-format"});
+    let wire: akasha_otsuge::ipc::Command = serde_json::from_value(old_op).unwrap();
+    assert_eq!(
+        serde_json::to_value(wire).unwrap()["op"],
+        "decision_correct_checked"
+    );
+
+    // A generic patch with identical evidence and reason is not a correction.
+    let audit = daemon.cli(&["patch", "show", "correct-format"]);
+    let mut generic = audit["data"]["patch"].clone();
+    generic["changes"][0]["expected_revision"] = corrected["revision"].clone();
+    let claim = "Keep TSV for the spreadsheet.";
+    generic["changes"][0]["draft"]["claim"] = json!(claim);
+    let file = daemon.root.join("generic.json");
+    std::fs::write(&file, serde_json::to_vec(&generic).unwrap()).unwrap();
+    let patch = [
+        "memory",
+        "patch",
+        file.to_str().unwrap(),
+        "--idempotency-key",
+        "generic",
+    ];
+    let saved = daemon.cli(&patch);
+    assert_eq!(daemon.cli(&patch)["data"], saved["data"]);
+    let mut generic_check = check.clone();
+    generic_check["patch_id"] = json!("generic");
+    let denied = crate::notifier_tests::rpc(&daemon, generic_check);
+    assert_eq!(denied["error"]["code"], "BINDING_CONFLICT");
+    let revision = corrected["revision"].to_string();
+    let mut replay = args;
+    replay[5] = &revision;
+    replay[7] = claim;
+    replay[9] = "generic";
+    assert_eq!(command_error(&daemon, &replay), "IDEMPOTENCY_CONFLICT");
+    let other = daemon.root.join("other");
+    std::fs::create_dir(&other).unwrap();
+    daemon.configure(&format!(
+        "[access]\nread_roots=[{other:?}]\n[review]\nmode='automatic'\n"
+    ));
+    daemon.cli(&["config", "reload"]);
+    assert_eq!(
+        daemon.cli(&["job", "show", &retry])["data"]["state"],
+        "failed"
+    );
+    let denied = crate::notifier_tests::rpc(&daemon, check);
+    assert_eq!(denied["error"]["code"], "READ_DENIED");
+    assert!(denied.get("data").is_none());
+    daemon.configure(&settings);
+    daemon.cli(&["config", "reload"]);
     daemon.cli(&["access", "revoke"]);
     let denied = daemon.command().args(args).output().unwrap();
     assert_eq!(
@@ -525,7 +590,7 @@ fn native_decisions_check_recorded_arguments_and_return_a_fresh_revision() {
             before
         );
         let accepted = native(&daemon, host, event.clone());
-        let mut receipt = accepted["data"].clone();
+        let receipt = accepted["data"].clone();
         let old_id = accepted["data"]["invocation_id"]
             .as_str()
             .unwrap_or_else(|| panic!("{host}: {accepted}"));
@@ -563,13 +628,18 @@ fn native_decisions_check_recorded_arguments_and_return_a_fresh_revision() {
             "{host}: {accepted}"
         );
         if receipt["sync_pending"] == true {
-            let args = receipt["resume_command"].as_array().unwrap()[1..]
-                .iter()
-                .map(|word| word.as_str().unwrap())
-                .collect::<Vec<_>>();
-            receipt = daemon.cli(&args)["data"].clone();
+            let id = receipt["sync_job_id"].as_str().unwrap();
+            assert_eq!(
+                receipt["resume_command"],
+                json!(["akasha-otsuge", "job", "show", id])
+            );
+            assert_eq!(
+                extraction_tests::finished(&daemon, id)["state"],
+                "succeeded"
+            );
+        } else {
+            assert_eq!(receipt["sync_state"], "succeeded", "{host}: {receipt}");
         }
-        assert_eq!(receipt["sync_state"], "succeeded", "{host}: {receipt}");
         let fresh = daemon.cli(&[
             "decision",
             "recall",
@@ -769,6 +839,10 @@ fn native_grillme_binds_its_question_and_keeps_the_original_source() {
             .as_str()
             .unwrap_or_else(|| panic!("{response}"));
         assert_eq!(native(&daemon, "pi", event)["data"]["job_id"], id);
+        assert_eq!(
+            response["data"]["resume_command"],
+            json!(["akasha-otsuge", "grill", "answers", id])
+        );
         let job = daemon.cli(&["job", "show", id]);
         let plan = &job["data"]["grill_plan"];
         assert_eq!(plan["question"], query.unwrap_or(ORIGINAL));
@@ -1200,8 +1274,17 @@ fn allow_grill_correction_turn(daemon: &Daemon) {
 
 #[test]
 fn resolved_resume_includes_its_existing_working_choice_in_the_bound_correction() {
+    replay_resolved_correction(false);
+}
+
+#[test]
+fn resolved_resume_replays_the_reviewers_explicit_anchor() {
+    replay_resolved_correction(true);
+}
+
+fn replay_resolved_correction(reviewer: bool) {
     let (mut daemon, plan) = super::grill_tests::fixture_with_source(
-        "max_rounds=1\n[review]\nmode='automatic'",
+        "max_rounds=1\n[review]\nmode='automatic'\n[runtime]\nmax_concurrent_jobs=1",
         super::review_tests::tool_original,
     );
     let path = daemon.root.join("plan.json");
@@ -1250,7 +1333,12 @@ fn resolved_resume_includes_its_existing_working_choice_in_the_bound_correction(
     );
     allow_grill_correction_turn(&daemon);
     let claim = "Use hybrid search for offline reports.";
-    let action = json!({"action":"correct","claim":claim,"grill_group":group});
+    let mut action = json!({"action":"correct","claim":claim,"grill_group":group});
+    if reviewer {
+        assert_eq!(targets[1]["role"], "reviewer");
+        action["memory_id"] = targets[1]["memory_id"].clone();
+        action["revision"] = targets[1]["revision"].clone();
+    }
     let event = native_decision_with_text(
         &daemon,
         "pi",
@@ -1269,26 +1357,78 @@ fn resolved_resume_includes_its_existing_working_choice_in_the_bound_correction(
         native(&daemon, "pi", forged)["error"]["code"],
         "BINDING_CONFLICT"
     );
+    if reviewer {
+        super::grill_tests::hold_expert(&daemon, "hold-sync", &plan);
+    }
     let applied = native(&daemon, "pi", event);
     let receipt = &applied["data"];
     let turn = receipt["invocation_id"]
         .as_str()
         .unwrap_or_else(|| panic!("{applied}"));
     let key = receipt["patch_id"].as_str().unwrap();
-    let compact = group.to_string();
-    let args = [
-        "decision",
-        "correct",
-        turn,
-        "--grill-group",
-        &compact,
-        "--claim",
-        claim,
-        "--idempotency-key",
-        key,
-    ];
-    let final_receipt = daemon.cli(&args);
+    let final_receipt = if reviewer {
+        assert_eq!(receipt["memory_id"], targets[1]["memory_id"]);
+        assert_eq!(receipt["sync_pending"], true, "{receipt}");
+        let id = receipt["sync_job_id"].as_str().unwrap();
+        assert_eq!(
+            receipt["resume_command"],
+            json!(["akasha-otsuge", "job", "show", id])
+        );
+        let poll: Vec<_> = receipt["resume_command"].as_array().unwrap()[1..]
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        assert_eq!(daemon.cli(&poll)["data"]["state"], "queued");
+        for job in [id, "hold-sync"] {
+            daemon.cli(&["job", "cancel", job]);
+            assert_eq!(
+                extraction_tests::finished(&daemon, job)["state"],
+                "cancelled"
+            );
+        }
+        let args: Vec<_> = receipt["replay_command"].as_array().unwrap()[1..]
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        let retried = daemon.cli(&args);
+        assert_eq!(retried["data"]["memory_id"], targets[1]["memory_id"]);
+        assert_ne!(retried["data"]["sync_job_id"], id);
+        retried
+    } else {
+        daemon.cli(&[
+            "decision",
+            "correct",
+            turn,
+            "--grill-group",
+            &group.to_string(),
+            "--claim",
+            claim,
+            "--idempotency-key",
+            key,
+        ])
+    };
     assert_eq!(final_receipt["data"]["patch_id"], receipt["patch_id"]);
+    assert_eq!(final_receipt["data"]["grill_job_id"], "resolved");
+    let check = json!({"op":"decision_correction_check","invocation_id":turn,
+        "patch_id":key,"grill_job_id":"resolved"});
+    for unrelated in [Value::Null, json!("parent")] {
+        let mut mismatch = check.clone();
+        mismatch["grill_job_id"] = unrelated;
+        let refused = crate::notifier_tests::rpc(&daemon, mismatch);
+        assert_eq!(refused["error"]["code"], "BINDING_CONFLICT");
+        assert!(refused.get("data").is_none());
+    }
+    assert_eq!(
+        crate::notifier_tests::rpc(&daemon, check.clone())["data"],
+        true
+    );
+    let home = daemon.root.join("native-home");
+    let offline = daemon.root.join("offline");
+    std::fs::rename(&home, &offline).unwrap();
+    let refused = crate::notifier_tests::rpc(&daemon, check);
+    assert_eq!(refused["error"]["code"], "READ_DENIED");
+    assert!(refused.get("data").is_none());
+    std::fs::rename(offline, home).unwrap();
     assert_eq!(final_receipt["data"]["revision"], receipt["revision"]);
     assert_eq!(final_receipt["data"]["sync_state"], "succeeded");
     assert_eq!(

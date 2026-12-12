@@ -74,7 +74,7 @@ test('runner calls inherit the absolute deadline without restarting its budget',
   assert.deepEqual(timeouts, [600000, 30000, 19000, 1]);
 });
 
-async function fixture(initialCwd = '/workspace/A') {
+async function fixture(initialCwd = '/workspace/A', decisionReply) {
   const { register } = await import(`data:text/javascript;base64,${Buffer.from(fixtureSource).toString('base64')}#${instance++}`);
   const hooks = new Map(), registrations = new Map(), binds = [];
   let cwd = initialCwd;
@@ -97,6 +97,7 @@ async function fixture(initialCwd = '/workspace/A') {
         assert.ok(['consult','current_turn','decision'].includes(event.op));
         const registered = registrations.get(event.call.registration);
         assert.ok(registered);
+        if (event.op === 'decision' && decisionReply) return decisionReply;
         data = event.op === 'current_turn' ? {text:'original',sources:[],invocation_id:'fixture'} : {status:'pending',job_id:'consult-fixture',receipt_id:null};
         binds.push({...event.call, args:event.args, action:event.action, workspace:registered.cwd});
       }
@@ -120,6 +121,7 @@ async function fixture(initialCwd = '/workspace/A') {
     move: path => { cwd = path; },
     async decide(action) {
       const response=await hooks.get('mcp__akasha-otsuge__decision')($,{...action,tool_use_id:'fixture-decision'},async()=>assert.fail());
+      if (decisionReply) return response;
       assert.ok(JSON.parse(response.result).data);
       assert.deepEqual(binds.at(-1).action,action);
     },
@@ -151,6 +153,20 @@ async function fixture(initialCwd = '/workspace/A') {
     },
   };
 }
+
+test('only a structured correction conflict passes through the decision hook', async () => {
+  const stderr = JSON.stringify({schema_version:1,error:{code:'REVISION_CONFLICT',message:'private detail'}});
+  const failed = {exitCode:1,stdout:'',stderr};
+  for (const reply of [failed, {exitCode:0,stdout:stderr,stderr:''}]) {
+    const host = await fixture(undefined, reply);
+    assert.deepEqual(await host.decide({action:'correct'}), {deny:'REVISION_CONFLICT'});
+    assert.deepEqual(await host.decide({action:'recall'}), {deny:'BINDING_UNAVAILABLE'});
+  }
+  for (const reply of [{...failed,isStderrTruncated:true}, {...failed,stderr:'REVISION_CONFLICT'}, {...failed,exitCode:3}]) {
+    const host = await fixture(undefined, reply);
+    assert.deepEqual(await host.decide({action:'correct'}), {deny:'BINDING_UNAVAILABLE'});
+  }
+});
 
 test('a new session registers the current workspace for root and descendants', async () => {
   const host = await fixture('/workspace/B');

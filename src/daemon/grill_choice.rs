@@ -24,6 +24,9 @@ impl Service {
         self.authorize_job(&job)?;
         let plan = job.grill_plan.as_ref().ok_or(Error("INVALID_REQUEST"))?;
         let mut result = json!({"job_id":id,"state":job.state,"error":job.error});
+        if let Some(parent) = &plan.resume_from {
+            result["parent_job_id"] = json!(parent);
+        }
         if job.state == "succeeded" {
             let discussion = self.grill_checkpoint(&job, revision)?;
             result["questions"] = json!(discussion.questions);
@@ -46,7 +49,87 @@ impl Service {
                 }
             }
         }
+        self.report_partial_grill(&job, revision, &mut result)?;
         Ok(result)
+    }
+
+    // A process can die between a proposal commit and recording the final list.
+    // Only expose original, locally committed slots of this authorized discussion.
+    pub(super) fn report_partial_grill(
+        &self,
+        job: &Job,
+        revision: u64,
+        result: &mut Value,
+    ) -> Result<()> {
+        let interrupted = matches!(job.state.as_str(), "failed" | "cancelled");
+        if let Some(fields) = result.as_object_mut() {
+            if interrupted {
+                fields.remove("candidates");
+            }
+            fields.remove("committed_candidates");
+            fields.remove("candidate_inspection_error");
+        }
+        if !interrupted
+            || job.result.is_none()
+            || !self.storage.locally_created(&job_key(&job.id))?
+        {
+            return Ok(());
+        }
+        let mut committed = vec![];
+        if let Err(err) = self.inspect_grill_candidates(job, revision, &mut committed) {
+            if grill::access_failure(&err) {
+                return Err(err);
+            }
+            result["candidate_inspection_error"] = json!(err.0);
+        }
+        if !committed.is_empty() {
+            result["committed_candidates"] = Value::Array(committed);
+        }
+        Ok(())
+    }
+
+    fn inspect_grill_candidates(
+        &self,
+        job: &Job,
+        revision: u64,
+        committed: &mut Vec<Value>,
+    ) -> Result<()> {
+        let plan = job.grill_plan.as_ref().ok_or(Error("JOB_CORRUPT"))?;
+        let discussion = self.grill_checkpoint(job, revision)?;
+        if discussion.stop_reason.is_none() {
+            return Ok(());
+        }
+        let records = plan.sources(&self.storage, &context()?)?;
+        let domain = Domain::new(&self.storage);
+        for (slot, (draft, generator)) in discussion.drafts(plan, &records)?.into_iter().enumerate()
+        {
+            let id = grill::candidate_id(&job.id, slot);
+            let Some(receipt) = self.storage.receipt(&id)? else {
+                break;
+            };
+            let seq = receipt.commit_seq;
+            if seq >= revision || !self.storage.locally_written(seq)? {
+                return Err(Error("JOB_CORRUPT"));
+            }
+            let original = domain.revision(&id, seq)?.ok_or(Error("JOB_CORRUPT"))?;
+            let record = original.record;
+            if original.previous.is_some()
+                || !receipt.revisions.contains(&original.revision)
+                || record.provenance.origin != Origin::AutoGrill
+                || record.provenance.actor != Actor::Agent("auto-grill".into())
+                || record.provenance.binding != job.id
+                || record.provenance.generator != Some(generator)
+                || record.config_generation != job.config_generation
+                || record.policy_revision
+                    != format!("{}/{}", crate::grill::PROMPT_VERSION, job.config_generation)
+                || record.draft != draft
+            {
+                return Err(Error("JOB_CORRUPT"));
+            }
+            committed.push(json!({"memory_id":id, "revision":seq,
+                "authority_at_publication":record.authority, "lifecycle_at_publication":record.lifecycle}));
+        }
+        Ok(())
     }
 
     /// The publisher numbers the checkpoint's expert answers first, then its reviewer
@@ -74,7 +157,7 @@ impl Service {
             .enumerate()
             .filter(|(_, (_, answer))| answer.question == question.id)
         {
-            let memory_id = format!("grill/{}/{slot}", hash(id.as_bytes()));
+            let memory_id = grill::candidate_id(id, slot);
             let entry = candidates.get(slot).ok_or(Error("JOB_CORRUPT"))?;
             let seq = entry["revision"].as_u64().ok_or(Error("JOB_CORRUPT"))?;
             if entry["memory_id"].as_str() != Some(&memory_id)
@@ -146,6 +229,15 @@ impl Service {
         }))
     }
 
+    pub(in crate::daemon) fn correction_job(&self, id: &str) -> Result<(u64, Job)> {
+        let (revision, job) = self.local_job(id)?;
+        self.authorize_job(&job)?;
+        if job.state != "succeeded" || job.grill_plan.is_none() {
+            return Err(Error("GRILL_NOT_COMPLETE"));
+        }
+        Ok((revision, job))
+    }
+
     pub(in crate::daemon) fn check_grill_correction(
         &self,
         group: &CorrectionGroup,
@@ -157,12 +249,7 @@ impl Service {
         {
             return Err(Error("INVALID_REQUEST"));
         }
-        let (revision, job) = self.job(&group.job_id)?;
-        self.require_local_job(&group.job_id)?;
-        self.authorize_job(&job)?;
-        if job.state != "succeeded" || job.grill_plan.is_none() {
-            return Err(Error("GRILL_NOT_COMPLETE"));
-        }
+        let (revision, job) = self.correction_job(&group.job_id)?;
         // A committed group may have moved on. The patch audit checks the original
         // group and anchor through a binding a generic memory patch cannot produce.
         if !replay {

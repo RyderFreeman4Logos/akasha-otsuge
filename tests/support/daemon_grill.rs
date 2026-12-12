@@ -344,8 +344,25 @@ fn auto_grill_stops_at_start_budget_and_explicit_resume_retains_parent() {
     let continued = finished(&daemon, "continued");
     assert_eq!(continued["state"], "succeeded", "{continued}");
     assert_eq!(continued["grill_plan"]["resume_from"], "limited");
+    assert_eq!(
+        daemon.cli(&["grill", "answers", "continued"])["data"]["parent_job_id"],
+        "limited"
+    );
     assert_eq!(continued["result"]["usage"]["starts"], 2);
     assert_eq!(daemon.cli(&["job", "show", "limited"])["data"], original);
+
+    std::fs::write(daemon.root.join("scenario"), "grill_denied").unwrap();
+    daemon.cli(&["grill", "resume", "limited", "--idempotency-key", "denied"]);
+    let failed = daemon
+        .command()
+        .args(["grill", "answers", "denied"])
+        .output()
+        .unwrap();
+    assert!(!failed.status.success());
+    let reply: Value = serde_json::from_slice(&failed.stderr).unwrap();
+    assert_eq!(reply["data"]["state"], "failed");
+    assert_eq!(reply["data"]["parent_job_id"], "limited");
+    assert!(reply["data"].get("correction_groups").is_none());
 }
 
 #[test]
@@ -382,22 +399,22 @@ fn auto_grill_round_token_and_forbidden_tool_stops_are_bounded() {
     }
 }
 
-#[test]
-fn auto_grill_cancel_stops_native_process_and_keeps_completed_discussion_sources() {
-    let (daemon, plan) = fixture("");
+pub(super) fn hold_expert(daemon: &Daemon, id: &str, plan: &Value) -> String {
     std::fs::write(daemon.root.join("scenario"), "grill_wait").unwrap();
-    assert!(
-        submit(&daemon, "cancelled-grill", &plan)
-            .get("error")
-            .is_none()
-    );
+    assert!(submit(daemon, id, plan).get("error").is_none());
     let marker = daemon.root.join("grill-wait.pid");
     let deadline = Instant::now() + Duration::from_secs(15);
     while !marker.exists() {
         assert!(Instant::now() < deadline);
         std::thread::sleep(Duration::from_millis(20));
     }
-    let pid = std::fs::read_to_string(marker).unwrap();
+    std::fs::read_to_string(marker).unwrap()
+}
+
+#[test]
+fn auto_grill_cancel_stops_native_process_and_keeps_completed_discussion_sources() {
+    let (daemon, plan) = fixture("");
+    let pid = hold_expert(&daemon, "cancelled-grill", &plan);
     daemon.cli(&["job", "cancel", "cancelled-grill"]);
     let job = finished(&daemon, "cancelled-grill");
     assert_eq!(job["state"], "cancelled", "{job}");

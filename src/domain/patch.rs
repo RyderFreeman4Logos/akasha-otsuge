@@ -113,6 +113,25 @@ impl Domain<'_> {
         Ok(audit)
     }
 
+    pub(crate) async fn local_edit(
+        &self,
+        context: &ReadContext,
+        request: &str,
+    ) -> Result<(MemoryPatch, String)> {
+        self.storage
+            .serialized_read(|| {
+                let audit = self.patch_audit(context, request)?;
+                if !self.storage.locally_created(&key(request)?)?
+                    || audit.provenance.origin != Origin::MemoryEdit
+                    || audit.provenance.actor != Actor::Agent("external-editor".into())
+                {
+                    return Err(error("BINDING_CONFLICT"));
+                }
+                Ok((audit.patch, audit.provenance.binding))
+            })
+            .await
+    }
+
     pub(crate) async fn show_patch(
         &self,
         context: &ReadContext,
@@ -137,15 +156,27 @@ impl Domain<'_> {
                 self.permission(context, Some(&patch.scope))?;
                 patch.validate()?;
                 let audit_key = key(request)?;
-                let digest = hash(&serde_json::to_vec(&(
-                    &context.principal,
-                    patch,
-                    &ingress.provenance,
-                ))?);
+                let digest = |provenance: &Provenance| -> Result<String> {
+                    Ok(hash(&serde_json::to_vec(&(
+                        &context.principal,
+                        patch,
+                        provenance,
+                    ))?))
+                };
                 if let Some(receipt) = self.storage.receipt(request)? {
-                    if !receipt.revisions.iter().any(|r| r.key == audit_key)
-                        || self.patch_audit(context, request)?.input_sha256 != digest
+                    if !receipt.revisions.iter().any(|r| r.key == audit_key) {
+                        return Err(error("IDEMPOTENCY_CONFLICT"));
+                    }
+                    let audit = self.patch_audit(context, request)?;
+                    let mut requested = ingress.provenance.clone();
+                    // Only a retry may reproduce the old generic CLI provenance.
+                    let key = hash(request.as_bytes());
+                    if requested.binding == format!("patch-cli-v2/{key}")
+                        && audit.provenance.binding == format!("patch-cli/{key}")
                     {
+                        requested.binding = audit.provenance.binding;
+                    }
+                    if audit.input_sha256 != digest(&requested)? {
                         return Err(error("IDEMPOTENCY_CONFLICT"));
                     }
                     return Ok(crate::storage::CommitPlan::Reuse(receipt));
@@ -193,7 +224,7 @@ impl Domain<'_> {
                     content: serde_json::to_string(&PatchAudit {
                         schema_version: 1,
                         principal: context.principal.clone(),
-                        input_sha256: digest,
+                        input_sha256: digest(&ingress.provenance)?,
                         patch: patch.clone(),
                         provenance: ingress.provenance.clone(),
                         config_generation: policy.config_generation,

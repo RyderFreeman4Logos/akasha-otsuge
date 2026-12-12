@@ -248,6 +248,19 @@ impl Service {
                     .await
             }
             Command::GrillAnswers { job_id } => self.grill_answers(&job_id).await,
+            Command::DecisionCorrectionCheck {
+                invocation_id,
+                patch_id,
+                grill_job_id,
+            } => {
+                self.authorize_correction_receipt(
+                    &invocation_id,
+                    &patch_id,
+                    grill_job_id.as_deref(),
+                )
+                .await?;
+                Ok(serde_json::Value::Bool(true))
+            }
             Command::DecisionCorrect {
                 invocation_id,
                 memory_id,
