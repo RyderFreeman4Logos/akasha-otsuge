@@ -2,7 +2,7 @@ import { bridge, binary, args } from './config.js';
 
 let root;
 const children = new Map();
-const revisionConflict = new Error('REVISION_CONFLICT');
+const revisionConflict = Symbol('REVISION_CONFLICT');
 
 function stateFor(agent) {
   if (!root || !agent) return root;
@@ -20,7 +20,7 @@ async function send($, event) {
   if (result.exitCode !== 0 && !failed) throw new Error('BINDING_UNAVAILABLE');
   const response = JSON.parse(failed ? result.stderr : result.stdout);
   if (event.op === 'decision' && event.action?.action === 'correct' && response.schema_version === 1 &&
-      !response.data && response.error?.code === 'REVISION_CONFLICT') throw revisionConflict;
+      response.data == null && response.error?.code === 'REVISION_CONFLICT') return revisionConflict;
   if (failed || response.error || !response.data) throw new Error('BINDING_UNAVAILABLE');
   return response.data;
 }
@@ -120,6 +120,7 @@ export function register(on) {
     const result = await send($, {op, ...(action ? {action} : {}), ...(op === 'consult' ? {args:{hint:e.hint ?? null}} : {}), call:{
       registration:caller.registration, session_id:caller.session, agent_id:caller.agent || null,
       turn_id:caller.turn, tool_call_id:e.tool_use_id, cursor:caller.cursor, tip:caller.tip}});
+    if (result === revisionConflict) return {deny:'REVISION_CONFLICT'};
     return {result:JSON.stringify(op === 'consult' ? result : {schema_version:1,data:result})};
-  }).catch(error => ({deny: error === revisionConflict ? 'REVISION_CONFLICT' : 'BINDING_UNAVAILABLE'}));
+  }).catch(() => ({deny:'BINDING_UNAVAILABLE'}));
 }

@@ -97,7 +97,10 @@ async function fixture(initialCwd = '/workspace/A', decisionReply) {
         assert.ok(['consult','current_turn','decision'].includes(event.op));
         const registered = registrations.get(event.call.registration);
         assert.ok(registered);
-        if (event.op === 'decision' && decisionReply) return decisionReply;
+        if (event.op === 'decision' && decisionReply) {
+          if (decisionReply instanceof Error) throw decisionReply;
+          return decisionReply;
+        }
         data = event.op === 'current_turn' ? {text:'original',sources:[],invocation_id:'fixture'} : {status:'pending',job_id:'consult-fixture',receipt_id:null};
         binds.push({...event.call, args:event.args, action:event.action, workspace:registered.cwd});
       }
@@ -108,9 +111,13 @@ async function fixture(initialCwd = '/workspace/A', decisionReply) {
     const callback = args.at(-1);
     const key = event === 'tool.call' ? args[0].tool : event;
     hooks.set(key, callback);
-    return { catch: handler => hooks.set(key, async (...values) => {
-      try { return await callback(...values); } catch (error) { return handler(error); }
-    }) };
+    return { catch: handler => {
+      // Claude's validator treats the first parameter as $, so keep this fallback argument-free.
+      assert.equal(handler.length, 0, 'the hook fallback must not consume a thrown error');
+      hooks.set(key, async (...values) => {
+        try { return await callback(...values); } catch { return handler(); }
+      });
+    } };
   });
   await hooks.get('classic.SessionStart')($, { session_id: session, cwd, transcript_path: '/fixture/root.jsonl', source: 'startup' }, async () => {});
   for (const agentId of [undefined, 'child', 'grandchild']) {
@@ -162,7 +169,12 @@ test('only a structured correction conflict passes through the decision hook', a
     assert.deepEqual(await host.decide({action:'correct'}), {deny:'REVISION_CONFLICT'});
     assert.deepEqual(await host.decide({action:'recall'}), {deny:'BINDING_UNAVAILABLE'});
   }
-  for (const reply of [{...failed,isStderrTruncated:true}, {...failed,stderr:'REVISION_CONFLICT'}, {...failed,exitCode:3}]) {
+  for (const reply of [
+    {...failed,isStderrTruncated:true}, {...failed,stderr:'REVISION_CONFLICT'}, {...failed,exitCode:3},
+    {...failed,stderr:JSON.stringify({schema_version:2,error:{code:'REVISION_CONFLICT'}})},
+    {...failed,stderr:JSON.stringify({schema_version:1,data:false,error:{code:'REVISION_CONFLICT'}})},
+    new Error('REVISION_CONFLICT'),
+  ]) {
     const host = await fixture(undefined, reply);
     assert.deepEqual(await host.decide({action:'correct'}), {deny:'BINDING_UNAVAILABLE'});
   }
