@@ -347,8 +347,11 @@ async fn mixed_scan_retires_a_search_expiring_during_admission() {
         .await
         .unwrap();
     let (revision, mut oldest) = service.local_job("oldest").unwrap();
-    let deadline = ipc::now_ms().unwrap();
-    oldest.queue_deadline_ms = deadline;
+    // The save and submission can share a millisecond. Make the job ready at inspection.
+    let inspected_at_ms = ipc::now_ms().unwrap() - 1;
+    oldest.accepted_at_ms = inspected_at_ms;
+    oldest.retry_at_ms = inspected_at_ms;
+    oldest.queue_deadline_ms = inspected_at_ms + 1;
     service
         .save_job(&oldest, Some(revision), vec![])
         .await
@@ -362,7 +365,7 @@ async fn mixed_scan_retires_a_search_expiring_during_admission() {
                 &mut admission,
                 &service.config.pin(),
                 &mut ScanWait::Clear,
-                deadline - 1
+                inspected_at_ms
             )
             .await
             .unwrap()
