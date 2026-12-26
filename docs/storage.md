@@ -1,15 +1,18 @@
 # Authority storage format 2
 
-The authority store uses Apache-2.0 SurrealKV 1.0.0 with the upstream fix for
-writers waiting for L0 compaction. The backport starts at `4338a79` and changes
-compaction scheduling. Between merges it lets the storage runtime flush writes
-and process shutdown. `Cargo.lock` pins its source and dependencies.
-[Upstream fix](https://github.com/surrealdb/surrealkv/pull/519) · [Backport](https://github.com/RyderFreeman4Logos/akasha-otsuge/compare/4338a790c8edc56ef5ea1e46157427af4815be3c...44b0e6c7e864866ce97714283abf1d4fdabb6c01)
+The authority store uses Apache-2.0 SurrealKV 1.0.0 with the [upstream fix for
+writers waiting on L0 compaction](https://github.com/surrealdb/surrealkv/pull/519).
+Each tree runs one level merge at a time on a separate thread so the storage
+runtime can flush writes. Shutdown waits for an active merge. When the source
+and target levels each contain strictly disjoint point ranges, the default
+picker discounts candidates that would rewrite more than the target file size
+times the level multiplier. The merge still includes every overlapping table.
+[Engine changes](https://github.com/RyderFreeman4Logos/akasha-otsuge/compare/4338a790c8edc56ef5ea1e46157427af4815be3c...1f8ed2f7d89a9edd57876aaf98d5d7de15e938e2)
 
-Existing and new stores use the same native files and format-2 marker. New recall
-receipts record the backported engine revision. This build reads receipts from
-both revisions. RC2 can reopen the store but cannot replay receipts created by
-the backport. Keep a pre-upgrade checkpoint for a complete application rollback.
+The native files and format-2 marker are unchanged. New recall receipts record
+the exact writer revision pinned in Cargo.lock. This build also replays receipts
+from `4338a79` and `44b0e6c`. Those builds reject receipts written by this revision.
+Keep a pre-upgrade checkpoint for a complete application rollback.
 
 LanceDB stores the derived indexes.
 
@@ -84,7 +87,7 @@ save an incomplete single-block `Full` fragment in a private
 `authority/interrupted-*` file, sync it, truncate that suffix under the
 native lock and retry strict replay. These files may contain private record
 data. Complete records, including checksum failures, are never discarded.
-Both compatible engine versions switch to a fresh segment on successful
+All supported engine revisions switch to a fresh segment on successful
 open. A marker from an earlier segment cannot authorize a repair. Without
 a matching marker, including after reboot, strict replay errors remain errors.
 

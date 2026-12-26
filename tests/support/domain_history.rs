@@ -989,6 +989,85 @@ async fn queued_reads_and_receipt_preparation_observe_permission_shrink() {
 }
 
 #[tokio::test]
+async fn recall_replays_known_format_two_engines_only() {
+    use akasha_otsuge::storage::{Change, CommitRequest, RecordKey, RecordKind};
+    use sha2::{Digest, Sha256};
+
+    let fixture = Fixture::new();
+    let store = fixture.open().await;
+    let domain = Domain::new(&store);
+    grant(&domain).await;
+    let request = fact(&domain, "choice", "A").await;
+    let at = domain
+        .propose(
+            &request,
+            &agent(Origin::Extraction),
+            &policy(ReviewMode::Automatic),
+        )
+        .await
+        .unwrap()
+        .commit_seq;
+    let mut draft = recall(&domain.active("choice").unwrap().unwrap(), at);
+    domain.prepare_recall(&reader(), &draft).await.unwrap();
+    let mut record = domain
+        .recall_receipt(&reader(), &draft.request_id)
+        .await
+        .unwrap()
+        .data
+        .record;
+
+    for (revision, known) in [
+        ("4338a790c8edc56ef5ea1e46157427af4815be3c", true),
+        ("44b0e6c7e864866ce97714283abf1d4fdabb6c01", true),
+        ("44b0e6c7e864866ce97714283abf1d4fdabb6c00", false),
+    ] {
+        // Recreate a prepared pair using the historical writer's engine stamp.
+        draft.request_id = format!("legacy-{revision}");
+        record.receipt_id = draft.request_id.clone();
+        record.storage_engine = format!("surrealkv-1.0.0@{revision}");
+        record.validated_at_seq = store.sequence().unwrap();
+        record.prepared_seq = record.validated_at_seq + 1;
+        let digest = |bytes: &[u8]| akasha_otsuge::capture::encode_hex(&Sha256::digest(bytes));
+        record.request_sha256 = digest(&serde_json::to_vec(&(reader(), &draft)).unwrap());
+        let suffix = digest(draft.request_id.as_bytes());
+        let prepared = store
+            .commit(&CommitRequest {
+                request_id: draft.request_id.clone(),
+                config_generation: draft.config_generation,
+                policy_revision: None,
+                changes: vec![
+                    Change {
+                        key: RecordKey {
+                            kind: RecordKind::Evidence,
+                            id: format!("recall-body/{suffix}"),
+                        },
+                        expected_revision: None,
+                        content: draft.output.clone(),
+                    },
+                    Change {
+                        key: RecordKey {
+                            kind: RecordKind::State,
+                            id: format!("recall/{suffix}"),
+                        },
+                        expected_revision: None,
+                        content: serde_json::to_string(&record).unwrap(),
+                    },
+                ],
+            })
+            .await
+            .unwrap();
+        let replay = domain.prepare_recall(&reader(), &draft).await;
+        if known {
+            assert_eq!(replay.unwrap(), prepared);
+        } else {
+            assert_eq!(replay.unwrap_err().code, "RECALL_CORRUPT");
+        }
+        assert_eq!(store.sequence().unwrap(), prepared.commit_seq);
+    }
+    store.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn receipt_phase_updates_cannot_rewrite_the_original_retrieval_metadata() {
     use akasha_otsuge::storage::{Change, CommitRequest};
     let fixture = Fixture::new();
