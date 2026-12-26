@@ -121,8 +121,7 @@ def main():
         raise FileExistsError(receipt)
     with ExitStack() as run:
         scratch, release = run.enter_context(allocate(receipt, cgroup))
-        with ExitStack() as preflight:
-            preflight.callback(release)
+        try:
             required = int(os.environ.get("AKASHA_MEASURE_SCRATCH_MIN_BYTES",
                                           os.environ.get("AKASHA_SPIKE_DISK_RESERVE_BYTES", 0)))
             if required < 0:
@@ -130,7 +129,14 @@ def main():
             if required and available_bytes(scratch) < required:
                 raise ValueError("insufficient space for the planned native scratch and reserve")
             samples = run.enter_context(receipt.open("x", encoding="utf-8"))
-            preflight.pop_all()
+        except BaseException as error:
+            try:
+                cleanup = release()
+                if not cleanup["removed"] or cleanup.get("lease_retirement_confirmed") is False:
+                    error.add_note(f"scratch cleanup incomplete for {scratch}: {cleanup}")
+            except Exception as cleanup_error:
+                error.add_note(f"scratch cleanup failed for {scratch}: {cleanup_error}")
+            raise
         child = None
         try:
             env = dict(os.environ, TMPDIR=str(scratch))
