@@ -52,7 +52,9 @@ impl Service {
         if progress.lexical_watermark == 0 {
             return Err(Error("INDEX_NOT_READY"));
         }
-        let limit = config.resolved().config().retrieval.max_candidates;
+        let retrieval = &config.resolved().config().retrieval;
+        let limit = retrieval.max_candidates;
+        let top_k = retrieval.top_k;
         let keyword = {
             let index = index.clone();
             let query = query.clone();
@@ -163,23 +165,17 @@ impl Service {
         }
         let mut ranked: Vec<_> = ranked.into_iter().collect();
         ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
-        let candidates = ranked
-            .into_iter()
-            .take(config.resolved().config().retrieval.max_candidates)
-            .map(|(key, _)| key);
         let mut items = Vec::new();
         let now = i64::try_from(ipc::now_ms()?).map_err(|_| Error("CLOCK_INVALID"))?;
         let (mut rules, rules_complete) = domain
-            .applicable_rules(
-                &context,
-                &scope,
-                read_seq,
-                now,
-                config.resolved().config().retrieval.max_candidates,
-            )
+            .applicable_rules(&context, &scope, read_seq, now, limit)
             .await?;
         let mut selected: Vec<_> = rules.iter().map(|r| r.memory.revision.clone()).collect();
-        for (memory_id, revision) in candidates {
+        for ((memory_id, revision), _) in ranked.into_iter().take(limit) {
+            // Only a reranker can promote a later hit above an already valid prefix.
+            if retrieval.reranker.is_none() && selected.len() >= top_k {
+                break;
+            }
             if let MemoryState::Active(timed) = domain.get(&context, &memory_id, None).await?.data
                 && timed.memory.revision.commit_seq == revision
                 && revision <= read_seq
@@ -193,7 +189,7 @@ impl Service {
                 items.push(timed);
             }
         }
-        if let Some(profile) = &config.resolved().config().retrieval.reranker {
+        if let Some(profile) = &retrieval.reranker {
             let mut scores = Vec::new();
             let mut offset = 0;
             while offset < items.len() {
@@ -298,7 +294,6 @@ impl Service {
                 };
             }
         }
-        let top_k = config.resolved().config().retrieval.top_k;
         items.truncate(top_k.saturating_sub(rules.len()));
         if !rules_complete {
             gaps.push("rule_scan_budget".to_owned());

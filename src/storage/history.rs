@@ -2,7 +2,80 @@ use super::{
     RecordKey, Result, Revision, SEQUENCE, Storage, StorageError, check_id, number, read_revision,
     sequence,
 };
+use std::collections::BTreeMap;
 use surrealkv::LSMIterator;
+
+#[derive(Default)]
+pub(super) struct ReadState {
+    empty: EmptyStateRanges,
+    heads: BTreeMap<RecordKey, Revision>,
+    bytes: usize,
+    times: BTreeMap<u64, u64>,
+}
+
+impl ReadState {
+    fn charge(row: &Revision) -> usize {
+        // Include both copies of the key, the digest and tree/allocator overhead.
+        512 + 2 * row.key.id.len() + row.content.len()
+    }
+
+    fn remember(&mut self, row: &Revision, cap: usize) {
+        let charge = Self::charge(row);
+        if charge > cap {
+            return;
+        }
+        if self.bytes + charge > cap {
+            self.heads.clear();
+            self.bytes = 0;
+        }
+        self.heads.insert(row.key.clone(), row.clone());
+        self.bytes += charge;
+    }
+
+    pub(super) fn invalidate(&mut self, key: &RecordKey) {
+        if let Some(old) = self.heads.remove(key) {
+            self.bytes -= Self::charge(&old);
+        }
+    }
+}
+
+/// A store-local view valid only while the writer is excluded.
+pub(crate) struct CurrentRead<'a> {
+    store: &'a Storage,
+    state: &'a mut ReadState,
+}
+
+impl CurrentRead<'_> {
+    pub(crate) fn current(&mut self, key: &RecordKey) -> Result<Option<Revision>> {
+        if let Some(row) = self.state.heads.get(key) {
+            return Ok(Some(row.clone()));
+        }
+        // State heads use the same timestamped lookup as historical adoption.
+        let row = if key.kind == super::RecordKind::State {
+            self.store.at(key, self.store.sequence()?)?
+        } else {
+            self.store.current(key)?
+        };
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let cap = super::head_cache_mib(self.store.budget_mib()) * super::MIB;
+        self.state.remember(&row, cap);
+        Ok(Some(row))
+    }
+
+    pub(crate) fn recorded_at_ms(&mut self, seq: u64) -> Result<u64> {
+        if let Some(time) = self.state.times.get(&seq) {
+            return Ok(*time);
+        }
+        let time = self.store.recorded_at_ms(seq)?;
+        if self.state.times.len() >= 2048 {
+            self.state.times.clear();
+        }
+        self.state.times.insert(seq, time);
+        Ok(time)
+    }
+}
 
 /// Fully examined (exclusive lower, inclusive upper] ranges containing no active
 /// membership at one immutable scope/read point. The empty lower key means start.
@@ -60,12 +133,25 @@ impl RecordKey {
 }
 
 impl Storage {
+    pub(crate) async fn read_current<T>(
+        &self,
+        read: impl FnOnce(CurrentRead<'_>) -> Result<T>,
+    ) -> Result<T> {
+        let mut state = self.writer.lock().await;
+        // Do not populate a head before an interrupted commit has reconciled.
+        self.tree.ready_for_commit()?;
+        read(CurrentRead {
+            store: self,
+            state: &mut state,
+        })
+    }
+
     pub(crate) async fn read_state_ranges<T>(
         &self,
         read: impl FnOnce(&mut EmptyStateRanges) -> Result<T>,
     ) -> Result<T> {
         let mut ranges = self.writer.lock().await;
-        read(&mut ranges)
+        read(&mut ranges.empty)
     }
 
     pub(crate) fn check_point(&self, at: u64) -> Result<()> {
@@ -211,7 +297,36 @@ impl Storage {
 
 #[cfg(test)]
 mod tests {
-    use super::EmptyStateRanges;
+    use super::{EmptyStateRanges, ReadState};
+    use crate::storage::{RecordKey, RecordKind, Revision, head_cache_mib};
+
+    #[test]
+    fn bounded_heads_skip_oversize_and_release_invalidated_entries() {
+        assert_eq!((head_cache_mib(2047), head_cache_mib(2048)), (2, 16));
+        let mut state = ReadState::default();
+        let mut row = Revision {
+            key: RecordKey {
+                kind: RecordKind::Memory,
+                id: "a".into(),
+            },
+            commit_seq: 1,
+            previous: None,
+            content: "x".into(),
+            content_sha256: "0".repeat(64),
+        };
+        let cap = ReadState::charge(&row);
+        state.remember(&row, cap);
+        row.key.id = "long".into();
+        state.remember(&row, cap);
+        assert_eq!(state.heads.keys().next().unwrap().id, "a");
+        row.key.id = "b".into();
+        state.remember(&row, cap);
+        assert_eq!(state.heads.len(), 1);
+        assert_eq!(state.bytes, cap);
+        state.invalidate(&row.key);
+        assert!(state.heads.is_empty());
+        assert_eq!(state.bytes, 0);
+    }
 
     #[test]
     fn empty_state_ranges_merge_only_proven_positions_and_stay_bounded() {

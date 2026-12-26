@@ -172,6 +172,11 @@ impl ReadPermission {
         }
         Ok(self.revision)
     }
+
+    fn check_memory(&self, current: Option<MemoryView>) -> Result<Option<MemoryView>> {
+        self.check(current.as_ref().map(|v| &v.record.draft.scope))?;
+        Ok(current)
+    }
 }
 
 impl Domain<'_> {
@@ -331,11 +336,11 @@ impl Domain<'_> {
             .transpose()
     }
 
-    fn authorize_memory(&self, context: &ReadContext, memory: &str) -> Result<Option<MemoryView>> {
+    fn memory_permission(&self, context: &ReadContext, memory: &str) -> Result<ReadPermission> {
         if !id(memory) {
             return Err(error("INVALID_MEMORY"));
         }
-        self.granted_memory(&self.read_permission(context)?, memory)
+        self.read_permission(context)
     }
 
     pub(super) fn granted_memory(
@@ -343,9 +348,7 @@ impl Domain<'_> {
         permission: &ReadPermission,
         memory: &str,
     ) -> Result<Option<MemoryView>> {
-        let current = self.memory(memory)?;
-        permission.check(current.as_ref().map(|v| &v.record.draft.scope))?;
-        Ok(current)
+        permission.check_memory(self.memory(memory)?)
     }
 
     pub async fn get(
@@ -355,16 +358,35 @@ impl Domain<'_> {
         at: Option<u64>,
     ) -> Result<ReadResult<MemoryState>> {
         self.storage
-            .serialized_read(|| {
-                let current = self.authorize_memory(context, memory)?;
+            .read_current(|mut read| {
+                let permission = self.memory_permission(context, memory)?;
+                let current = read
+                    .current(&memory_key(memory))?
+                    .map(|row| self.read_memory(row))
+                    .transpose()?;
+                let current = permission.check_memory(current)?;
                 let validated = self.storage.sequence()?;
                 let read_seq = at.unwrap_or(validated);
-                let data = match self.adopted_at(memory, read_seq, current)? {
+                let adopted = match at {
+                    Some(point) => self.adopted_at(memory, point, current)?,
+                    None => read
+                        .current(&adoption_key(memory))?
+                        .map(|state| self.resolve_adoption(state, memory, current))
+                        .transpose()?,
+                };
+                let data = match adopted {
                     None => MemoryState::Absent,
-                    Some(memory) if memory.record.lifecycle == Lifecycle::Active => {
-                        MemoryState::Active(self.timed(memory)?)
+                    Some(memory) => {
+                        let timed = TimedMemory {
+                            recorded_at_ms: read.recorded_at_ms(memory.revision.commit_seq)?,
+                            memory,
+                        };
+                        if timed.memory.record.lifecycle == Lifecycle::Active {
+                            MemoryState::Active(timed)
+                        } else {
+                            MemoryState::Retired(timed)
+                        }
                     }
-                    Some(memory) => MemoryState::Retired(self.timed(memory)?),
                 };
                 Ok(ReadResult {
                     data,
@@ -642,7 +664,8 @@ impl Domain<'_> {
         }
         self.storage
             .serialized_read(|| {
-                let current = self.authorize_memory(context, memory)?;
+                let current =
+                    self.granted_memory(&self.memory_permission(context, memory)?, memory)?;
                 let seqs = self.storage.revision_seqs(
                     &memory_key(memory),
                     from,

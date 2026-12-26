@@ -341,6 +341,11 @@ fn published_sequence_clears_intent_before_reads_and_receipt_reuse() {
             tx.replace(SEQUENCE, &seq.to_be_bytes()).unwrap();
             store.tree.arm_commit(seq).unwrap();
             assert_eq!(store.sequence().unwrap(), seq - 1);
+            // A detached native commit could still publish after an ordinary read.
+            assert_eq!(
+                store.read_current(|_| Ok(())).await.unwrap_err().code,
+                "COMMIT_RESULT_UNKNOWN"
+            );
             assert_eq!(marker.metadata().unwrap().len(), 64);
             tx.commit().await.unwrap();
             if seq == 2 {
