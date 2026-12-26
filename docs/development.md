@@ -41,6 +41,12 @@ its temporary installation has been removed. If it cannot confirm process exit
 or directory ownership, inspect the reported path before reclaiming it.
 Installing into the user's PATH remains a separate action.
 
+The Linux upgrade and Claude Caller checks use the same directory and exit
+checks with private fixtures. When running either script in an isolated
+filesystem, include `check_daemon_command.py` and `cleanup_scratch.py` next to it.
+A successful upgrade or rollback must finish draining its own daemon. A forced
+stop during cleanup cannot turn a failed check into a pass.
+
 The capture component smoke reuses the debug example already compiled by
 [`cargo test`](https://doc.rust-lang.org/cargo/commands/cargo-test.html#target-selection).
 The installed product and daemon acceptance still use the release artifact.

@@ -20,6 +20,7 @@ GROUPS = Path("/sys/fs/cgroup")
 BOOT = Path("/proc/sys/kernel/random/boot_id")
 DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 RUN = re.compile(r"native-scratch-[0-9a-f]{32}")
+UNLINKED_PREFIX = b'{"unlinked": '
 
 
 def private_directory(path, create=False):
@@ -271,8 +272,25 @@ def tree(fd, mount, device, refs, remove):
             os.unlink(name, dir_fd=fd)
 
 
-def forget_lease(rootfd, lease, record, result):
-    # A retry can see a missing payload after the first directory sync failed.
+def verify_lease_header(lease_fd, record):
+    if os.fstat(lease_fd).st_nlink != 1:
+        raise ValueError("unexpected scratch lease link count")
+    flag = record["unlinked"]
+    if (type(flag) is not int or flag not in (0, 1)
+            or os.pread(lease_fd, len(UNLINKED_PREFIX) + 2, 0) != UNLINKED_PREFIX + str(flag).encode() + b","):
+        raise ValueError("unexpected scratch lease header")
+
+
+def forget_lease(rootfd, lease, record, result, lease_fd):
+    # A missing pathname alone cannot distinguish a rename from our own rmdir.
+    # Change just the reserved digit in the locked file, even without xattrs.
+    if record["version"] == 2:
+        result["payload_unlinked"] = True
+        if not record["unlinked"]:
+            verify_lease_header(lease_fd, record)
+            if os.pwrite(lease_fd, b"1", len(UNLINKED_PREFIX)) != 1:
+                raise OSError("could not record scratch removal")
+            os.fsync(lease_fd)
     os.fsync(rootfd)
     result.update(removed=True, lease_retirement_confirmed=False)
     registry = os.open("leases", DIRECTORY, dir_fd=rootfd)
@@ -286,16 +304,19 @@ def forget_lease(rootfd, lease, record, result):
         os.close(registry)
 
 
-def finish(root, name, record, lease, *, apply, owner_fd=None):
+def finish(root, name, record, lease, *, apply, lease_fd, owner_fd=None):
     owned = owner_fd is not None
     payload = root / name
     result = dict(path=str(payload), removed=False)
     try:
-        if (not RUN.fullmatch(name) or record["version"] != 1 or record["owner"] != OWNER
+        if (not RUN.fullmatch(name) or record["owner"] != OWNER
+                or type(record["version"]) is not int or record["version"] not in (1, 2)
                 or record["name"] != name or record["root"] != identity(root)
                 or record["uid"] != root.stat().st_uid or type(record["expires"]) is not int
                 or type(record["pid"]) is not int or record["pid"] <= 0):
             raise ValueError("invalid scratch registration")
+        if record["version"] == 2:
+            verify_lease_header(lease_fd, record)
         group = Path(record["cgroup"])
         if group == GROUPS or not group.is_relative_to(GROUPS) or group.resolve() != group:
             raise ValueError("invalid service cgroup")
@@ -320,8 +341,12 @@ def finish(root, name, record, lease, *, apply, owner_fd=None):
             try:
                 payload_id = identity(name, dir_fd=rootfd)
             except FileNotFoundError:
+                if owned and os.fstat(owner_fd).st_nlink:
+                    raise ValueError("scratch directory still linked at another path") from None
+                if not owned and record["version"] == 2 and not record["unlinked"]:
+                    raise ValueError("scratch directory missing without removal confirmation") from None
                 if apply:
-                    forget_lease(rootfd, lease, record, result)
+                    forget_lease(rootfd, lease, record, result, lease_fd)
                 return dict(result, eligible=True, removed=apply, reason="payload already absent")
             if payload_id != record["payload"]:
                 raise ValueError("payload identity changed")
@@ -345,7 +370,9 @@ def finish(root, name, record, lease, *, apply, owner_fd=None):
                     if identity(name, dir_fd=rootfd) != record["payload"]:
                         raise ValueError("payload identity changed")
                     os.rmdir(name, dir_fd=rootfd)
-                    forget_lease(rootfd, lease, record, result)
+                    if os.fstat(fd).st_nlink:
+                        raise ValueError("scratch directory still linked after rmdir")
+                    forget_lease(rootfd, lease, record, result, lease_fd)
             finally:
                 os.close(fd)
         finally:
@@ -407,7 +434,7 @@ def allocate(receipt, cgroup):
             # has not been recycled, using its continuously held descriptor.
             token = None
         now = int(time.time())
-        record = dict(version=1, owner=OWNER, name=name, uid=os.getuid(), root=identity(root),
+        record = dict(unlinked=0, version=2, owner=OWNER, name=name, uid=os.getuid(), root=identity(root),
                       lease=identity(lock.fileno()), payload=identity(owner_fd), registration=token,
                       pid=os.getpid(), start_ticks=proc_stat(os.getpid())[19], boot=BOOT.read_text().strip(),
                       pid_namespace=Path("/proc/self/ns/pid").stat().st_ino,
@@ -431,7 +458,7 @@ def allocate(receipt, cgroup):
         def release():
             nonlocal cleanup
             if cleanup is None:
-                cleanup = finish(root, name, record, lease, apply=True, owner_fd=owner_fd)
+                cleanup = finish(root, name, record, lease, apply=True, lease_fd=lock.fileno(), owner_fd=owner_fd)
             return cleanup
         try:
             yield payload, release
@@ -455,7 +482,7 @@ def collect(root, apply=False):
                 raise ValueError("unrecognized lease")
             if not stat.S_ISREG(lease.lstat().st_mode):
                 raise ValueError("invalid lease file")
-            fd = os.open(lease, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            fd = os.open(lease, (os.O_RDWR if apply else os.O_RDONLY) | os.O_NOFOLLOW | os.O_NONBLOCK)
             with os.fdopen(fd, "rb") as lock:
                 info = os.fstat(fd)
                 if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1 or info.st_size > 65536:
@@ -470,7 +497,7 @@ def collect(root, apply=False):
                 if identity(fd) != record["lease"]:
                     raise ValueError("invalid lease identity")
                 known.add(name)
-                yield finish(root, name, record, lease, apply=apply)
+                yield finish(root, name, record, lease, apply=apply, lease_fd=fd)
         except (OSError, ValueError, TypeError, KeyError) as error:
             yield dict(result, reason=str(error))
     for entry in sorted(root.iterdir()):

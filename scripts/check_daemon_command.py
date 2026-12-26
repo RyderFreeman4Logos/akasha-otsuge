@@ -33,6 +33,8 @@ def retire(root, parent_fd, fd, daemons, failure):
         finish_daemons(base, pid, original)
     if getattr(failure, 'unconfirmed_group', None) is not None:
         raise RuntimeError(f'cannot confirm exit of process group {failure.unconfirmed_group}')
+    if getattr(failure, 'unconfirmed_worker', None):
+        raise RuntimeError(f'cannot confirm exit of {failure.unconfirmed_worker}')
     mount = scratch.active_mount(parent_fd)
     refs = scratch.guard_consumers(root, mount, deferred=False, owner_fd=fd)
     for remove in (False, True):
@@ -43,9 +45,12 @@ def retire(root, parent_fd, fd, daemons, failure):
 
 
 @contextmanager
-def installed_fixture():
-    parent = pathlib.Path(tempfile.gettempdir()).resolve(strict=True)
-    root = parent / ('akasha-installed-' + secrets.token_urlsafe(6))
+def installed_fixture(root=None):
+    alternate_uid = root is None
+    if alternate_uid:
+        parent = pathlib.Path(tempfile.gettempdir()).resolve(strict=True)
+        root = parent / ('akasha-installed-' + secrets.token_urlsafe(6))
+    parent = root.parent
     with ExitStack() as files:
         parent_fd = os.open(parent, scratch.DIRECTORY)
         files.callback(os.close, parent_fd)
@@ -54,7 +59,8 @@ def installed_fixture():
         daemons = []
         try:
             fd = scratch.pin_empty(root, parent_fd, files)
-            os.fchmod(fd, 0o755)  # The alternate UID inherits this cwd.
+            if alternate_uid:
+                os.fchmod(fd, 0o755)  # The alternate UID inherits this cwd.
             yield root, daemons
         except BaseException as error:
             failure = error

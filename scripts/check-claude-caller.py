@@ -1,21 +1,25 @@
 import datetime, fcntl, hashlib, http.server, json, os, pathlib, pty, re, select, shutil, signal, struct, subprocess, sys, termios, threading, time
+from contextlib import ExitStack
+from check_daemon_command import installed_fixture
 
 # Uses the real Caller, daemon and Storage with local synthetic SSE.
 # Consult is replaced by a Bind probe here; this script does not qualify Runner execution.
-# The scratch path must be new; all owned processes and scratch files are removed.
+# The scratch path must be new. Unconfirmed worker exits retain both fixtures.
 REPO=pathlib.Path(__file__).resolve().parents[1]
 NATIVE, AKASHA, ROOT = [pathlib.Path(value).resolve() for value in sys.argv[1:]]
 assert NATIVE.is_file() and AKASHA.is_file() and not ROOT.exists()
 native_version = subprocess.check_output([str(NATIVE), '--version'], text=True, timeout=10).strip()
 assert native_version in ('2.1.311 (Claude Code)', '2.1.322 (Claude Code)'), native_version
 KEY='akasha-caller-fixture-not-real'
-ROOT.mkdir(mode=0o700)
-for name in ['home','config','workspace','plugin/.claude-plugin','plugin/hooks']:(ROOT/name).mkdir(parents=True,exist_ok=True)
-socket_root=pathlib.Path('/tmp')/('akasha-caller-'+str(os.getpid()));socket_root.mkdir(mode=0o700)
+socket_root=pathlib.Path('/tmp')/('akasha-caller-'+str(os.getpid()))
 socket=socket_root/'service.sock'
-config=ROOT/'akasha.toml';config.write_text('[paths]\ndata_dir='+json.dumps(str(ROOT/'data'))+'\nsocket_path='+json.dumps(str(socket))+'\n[access]\nread_roots=['+json.dumps(str(ROOT))+']\n')
+config=ROOT/'akasha.toml'
 argv=[str(AKASHA),'--config',str(config),'--socket',str(socket)]
-wrapper=ROOT/'bridge';wrapper.write_text('#!/usr/bin/python3\n'+'''import json,subprocess,sys,pathlib
+
+def prepare():
+ for name in ['home','config','workspace','plugin/.claude-plugin','plugin/hooks']:(ROOT/name).mkdir(parents=True,exist_ok=True)
+ config.write_text('[paths]\ndata_dir='+json.dumps(str(ROOT/'data'))+'\nsocket_path='+json.dumps(str(socket))+'\n[access]\nread_roots=['+json.dumps(str(ROOT))+']\n')
+ wrapper=ROOT/'bridge';wrapper.write_text('#!/usr/bin/python3\n'+'''import json,subprocess,sys,pathlib
 event=json.load(sys.stdin)
 if event.get('hook_event_name')=='SessionStart':
  if event.get('source')=='fork':
@@ -35,13 +39,15 @@ if consult_probe and result.returncode==0:
 else:sys.stdout.buffer.write(result.stdout)
 sys.stderr.buffer.write(result.stderr);sys.exit(result.returncode)
 '''.replace('ARGV',repr(argv)).replace('LOG',"pathlib.Path("+repr(str(ROOT/'bridge.jsonl'))+")"));wrapper.chmod(0o700)
-(ROOT/'plugin/.claude-plugin/plugin.json').write_text('{"name":"akasha-otsuge","version":"0.1.0","description":"Native caller protocol fixture"}')
-(ROOT/'plugin/hooks/hooks.json').write_text(json.dumps({'modules':['./entry.js'], 'hooks':{'SessionStart':[{'matcher':'fork','hooks':[{'type':'command','command':str(wrapper)}]}]}}))
-shutil.copyfile(REPO/'src/adapter/claude/caller.js',ROOT/'plugin/hooks/caller.js')
-(ROOT/'plugin/hooks/config.js').write_text('export const bridge='+json.dumps(str(wrapper))+';\nexport const binary='+json.dumps(str(NATIVE))+';\nexport const args=[];\n')
-(ROOT/'plugin/hooks/entry.js').write_text("import {register as callerRegister} from './caller.js';\nexport function register(on){callerRegister(on);}")
-workspace=str((ROOT/'workspace').resolve())
-(ROOT/'config/.claude.json').write_text(json.dumps({'hasCompletedOnboarding':True,'lastOnboardingVersion':native_version.split()[0],'customApiKeyResponses':{'approved':[KEY[-20:]],'rejected':[]},'projects':{workspace:{'hasTrustDialogAccepted':True}}}))
+ (ROOT/'plugin/.claude-plugin/plugin.json').write_text('{"name":"akasha-otsuge","version":"0.1.0","description":"Native caller protocol fixture"}')
+ (ROOT/'plugin/hooks/hooks.json').write_text(json.dumps({'modules':['./entry.js'], 'hooks':{'SessionStart':[{'matcher':'fork','hooks':[{'type':'command','command':str(wrapper)}]}]}}))
+ shutil.copyfile(REPO/'src/adapter/claude/caller.js',ROOT/'plugin/hooks/caller.js')
+ (ROOT/'plugin/hooks/config.js').write_text('export const bridge='+json.dumps(str(wrapper))+';\nexport const binary='+json.dumps(str(NATIVE))+';\nexport const args=[];\n')
+ (ROOT/'plugin/hooks/entry.js').write_text("import {register as callerRegister} from './caller.js';\nexport function register(on){callerRegister(on);}")
+ workspace=str((ROOT/'workspace').resolve())
+ (ROOT/'config/.claude.json').write_text(json.dumps({'hasCompletedOnboarding':True,'lastOnboardingVersion':native_version.split()[0],'customApiKeyResponses':{'approved':[KEY[-20:]],'rejected':[]},'projects':{workspace:{'hasTrustDialogAccepted':True}}}))
+ return workspace
+
 stage = ''
 count = 0
 child_called = False
@@ -93,18 +99,96 @@ class Handler(http.server.BaseHTTPRequestHandler):
         except Exception as error:
             errors.append(type(error).__name__);self.send_error(400)
 
-server=http.server.HTTPServer(('127.0.0.1',0),Handler);thread=threading.Thread(target=server.serve_forever);thread.start()
-env=dict(HOME=str(ROOT/'home'),USER='obj',LOGNAME='obj',PATH='/usr/bin:/bin',LANG='C.UTF-8',CLAUDE_CONFIG_DIR=str(ROOT/'config'),DISABLE_AUTOUPDATER='1',CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC='1',CLAUDE_CODE_DISABLE_CLAUDE_MDS='1',ANTHROPIC_API_KEY=KEY,ANTHROPIC_BASE_URL='http://127.0.0.1:'+str(server.server_port))
+def require_exit(stack, name, stop):
+ def finish(kind, failure, traceback):
+  try:stop()
+  except BaseException as error:
+   if failure is None:
+    error.unconfirmed_worker=name
+    raise
+   failure.unconfirmed_worker=name
+   failure.add_note(f'cannot confirm exit of {name}: {error}')
+ stack.push(finish)
+
+def serve():
+ server=http.server.HTTPServer(('127.0.0.1',0),Handler)
+ require_exit(workers,'HTTP server',server.server_close)
+ # shutdown() can block forever on a stalled request.
+ server.timeout=.1
+ done=threading.Event()
+ def run():
+  while not done.is_set():server.handle_request()
+ thread=threading.Thread(target=run,daemon=True)
+ def stop():
+  done.set()
+  if thread.ident is not None:thread.join(timeout=2)
+  if thread.is_alive():raise RuntimeError('HTTP thread still running')
+ require_exit(workers,'HTTP thread',stop)
+ thread.start()
+ return server
+
+def check_group(pid):
+ # Helpers may exit just after the session leader. Never signal a reaped PID.
+ for _ in range(40):
+  try:os.killpg(pid,0)
+  except ProcessLookupError:return
+  time.sleep(.05)
+ raise RuntimeError(f'process group {pid} still running')
+
+def launch_child(args, *, service=False, **kwargs):
+ child=subprocess.Popen(args,start_new_session=True,**kwargs)
+ def stop():
+  if child.poll() is None:
+   try:os.killpg(child.pid,signal.SIGKILL)
+   except ProcessLookupError:pass
+   child.wait(timeout=5)
+  check_group(child.pid)
+ require_exit(workers,f'process group {child.pid}',stop)
+ if service:
+  # Run first. Even a successful fallback kill cannot certify a clean shutdown.
+  def drain(kind, failure, traceback):
+   try:
+    status=child.poll()
+    if status is not None:raise RuntimeError(f'daemon exited before stop ({status})')
+    result=subprocess.run(argv+['daemon','stop'],env=env,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=10)
+    if result.returncode!=0:raise RuntimeError(f'daemon stop failed ({result.returncode})')
+    status=child.wait(timeout=15)
+    if status!=0:raise RuntimeError(f'daemon exited abnormally ({status})')
+   except BaseException as error:
+    if failure is None:raise
+    failure.add_note(f'daemon shutdown failed: {error}')
+  workers.push(drain)
+ return child
+
 def tui(args, expected, followups=()):
  global stage,count
  initial=stage;steps=[];remaining=iter(followups);need_idle=True;offset=0
  pid,master=pty.fork()
  if pid==0:
-  os.chdir(workspace)
-  fcntl.ioctl(0,termios.TIOCSWINSZ,struct.pack('HHHH',40,160,0,0))
-  os.execve(str(NATIVE),args,dict(env,TERM='xterm-256color'))
+  try:
+   os.chdir(workspace)
+   fcntl.ioctl(0,termios.TIOCSWINSZ,struct.pack('HHHH',40,160,0,0))
+   os.execve(str(NATIVE),args,dict(env,TERM='xterm-256color'))
+  finally:os._exit(127)  # Never unwind the parent's cleanup stack in the fork.
  raw=bytearray();status=None;observed=False;tty=None;end=time.monotonic()+30
- try:
+ def stop():
+  nonlocal status
+  for sig in (signal.SIGTERM,signal.SIGKILL):
+   if status is not None:break
+   ended,candidate=os.waitpid(pid,os.WNOHANG)
+   if ended:status=candidate;break
+   try:os.killpg(pid,sig)
+   except ProcessLookupError:pass
+   until=time.monotonic()+5
+   while time.monotonic()<until:
+    ended,candidate=os.waitpid(pid,os.WNOHANG)
+    if ended:status=candidate;break
+    time.sleep(.05)
+  if status is None:raise RuntimeError(f'TUI {pid} did not exit')
+  check_group(pid)
+ with ExitStack() as tty_workers:
+  require_exit(tty_workers,'PTY master',lambda:os.close(master))
+  require_exit(tty_workers,f'TUI {pid}',stop)
   while time.monotonic()<end:
    ready,_,_=select.select([master],[],[],.1)
    if ready:
@@ -124,26 +208,18 @@ def tui(args, expected, followups=()):
      else:observed=True;os.write(master,b'/exit\r')
    ended,candidate=os.waitpid(pid,os.WNOHANG)
    if ended:status=candidate;break
- finally:
-  if status is None:
-   ended,candidate=os.waitpid(pid,os.WNOHANG)
-   if ended:status=candidate
-   else:
-    os.killpg(pid,signal.SIGTERM);end=time.monotonic()+5
-    while time.monotonic()<end:
-     ended,candidate=os.waitpid(pid,os.WNOHANG)
-     if ended:status=candidate;break
-     time.sleep(.05)
-    if status is None:os.killpg(pid,signal.SIGKILL);_,status=os.waitpid(pid,0)
-  os.close(master)
  assert observed and os.waitstatus_to_exitcode(status)==0 and int(tty or 0)!=0,raw[-4000:].decode(errors='replace')
  return {'stage':initial,'pid':pid,'tty_nr':tty,'requests':sum(s['requests'] for s in steps),'steps':steps,'stdout_sha256':hashlib.sha256(raw).hexdigest()}
-daemon_log=(ROOT/'daemon.log').open('wb')
-daemon=None
-checks=[]
-try:
+
+with installed_fixture(ROOT), installed_fixture(socket_root), ExitStack() as workers:
+ workspace=prepare()
+ server=serve()
+ env=dict(HOME=str(ROOT/'home'),USER='obj',LOGNAME='obj',PATH='/usr/bin:/bin',LANG='C.UTF-8',CLAUDE_CONFIG_DIR=str(ROOT/'config'),DISABLE_AUTOUPDATER='1',CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC='1',CLAUDE_CODE_DISABLE_CLAUDE_MDS='1',ANTHROPIC_API_KEY=KEY,ANTHROPIC_BASE_URL='http://127.0.0.1:'+str(server.server_port))
+ daemon_log=(ROOT/'daemon.log').open('wb')
+ require_exit(workers,'daemon log',daemon_log.close)
+ checks=[]
  assert not any(shutil.which(host,path=env['PATH']) for host in ['codex','hermes','pi'])
- daemon=subprocess.Popen(argv+['daemon','run'],env=env,stdin=subprocess.DEVNULL,stdout=daemon_log,stderr=subprocess.STDOUT,start_new_session=True)
+ daemon=launch_child(argv+['daemon','run'],service=True,env=env,stdin=subprocess.DEVNULL,stdout=daemon_log,stderr=subprocess.STDOUT)
  validation=subprocess.run([str(NATIVE),'plugin','validate',str(ROOT/'plugin')],env=env,capture_output=True,timeout=10)
  (ROOT/'plugin-validation.log').write_bytes(validation.stdout+validation.stderr)
  assert validation.returncode==0,('native plugin validation failed', (validation.stdout+validation.stderr)[-2000:].decode(errors='replace'))
@@ -157,11 +233,8 @@ try:
  for stage,flags in [('start',['--session-id',session]),('resume',['--resume',session]),
      ('fork',['--resume',session,'--fork-session','--session-id',fork_session]),
      ('parent_later',['--resume',session]),('child',['--session-id',child_session])]:
-  count=0;child=subprocess.Popen(base+flags,cwd=workspace,env=env,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,start_new_session=True)
-  try:stdout,stderr=child.communicate(('PRIVATE_CALLER_INPUT '+stage).encode(),timeout=30)
-  finally:
-   if child.poll() is None:
-    os.killpg(child.pid,signal.SIGKILL);child.wait(timeout=5)
+  count=0;child=launch_child(base+flags,cwd=workspace,env=env,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE)
+  stdout,stderr=child.communicate(('PRIVATE_CALLER_INPUT '+stage).encode(),timeout=30)
   (ROOT/(stage+'.stdout')).write_bytes(stdout);(ROOT/(stage+'.stderr')).write_bytes(stderr)
   assert child.returncode==0 and (4<=count<=8 if stage=='child' else count==2),(stage,child.returncode,count)
   if stage=='child': assert child_result_seen,'native child fixture tool did not execute'
@@ -195,27 +268,20 @@ try:
  validation=subprocess.run([str(NATIVE),'plugin','validate',str(installed)],env=env,capture_output=True,timeout=10)
  assert validation.returncode==0,validation.stdout+validation.stderr
  stage='installed';count=0
- child=subprocess.Popen(launch+['-p','--output-format','stream-json','--verbose','--tools','ToolSearch','--strict-mcp-config','--mcp-config','{"mcpServers":{}}','--setting-sources','','--session-id',installed_session],cwd=workspace,env=env,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,start_new_session=True)
- try:stdout,stderr=child.communicate(b'PRIVATE_INSTALLED_PLUGIN_INPUT',timeout=30)
- finally:
-  if child.poll() is None:
-   os.killpg(child.pid,signal.SIGKILL);child.wait(timeout=5)
+ child=launch_child(launch+['-p','--output-format','stream-json','--verbose','--tools','ToolSearch','--strict-mcp-config','--mcp-config','{"mcpServers":{}}','--setting-sources','','--session-id',installed_session],cwd=workspace,env=env,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE)
+ stdout,stderr=child.communicate(b'PRIVATE_INSTALLED_PLUGIN_INPUT',timeout=30)
  assert child.returncode==0 and count==1 and b'Observed caller installed' in stdout,(child.returncode,count,stderr)
  parallel_sessions=['66666666-6666-4666-8666-666666666666','77777777-7777-4777-8777-777777777777']
  stage='parallel';count=0;parallel=[]
- try:
-  for name,identity in zip(['A','B'],parallel_sessions,strict=True):
-   child=subprocess.Popen(launch+['-p','PRIVATE_PARALLEL_'+name,'--session-id',identity,'--tools','ToolSearch','--strict-mcp-config','--mcp-config','{"mcpServers":{}}','--setting-sources',''],cwd=workspace,env=env,stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.PIPE,start_new_session=True)
-   parallel.append(child)
-  assert all(child.poll() is None for child in parallel),'native sessions did not overlap'
-  for name,child in zip(['A','B'],parallel,strict=True):
-   output,error=child.communicate(timeout=30)
-   assert child.returncode==0 and ('Observed caller parallel '+name).encode() in output,(child.returncode,error)
-   checks.append({'stage':'parallel_'+name,'pid':child.pid,'stdout_sha256':hashlib.sha256(output).hexdigest()})
-  assert count==2
- finally:
-  for child in parallel:
-   if child.poll() is None:os.killpg(child.pid,signal.SIGKILL);child.wait(timeout=5)
+ for name,identity in zip(['A','B'],parallel_sessions,strict=True):
+  child=launch_child(launch+['-p','PRIVATE_PARALLEL_'+name,'--session-id',identity,'--tools','ToolSearch','--strict-mcp-config','--mcp-config','{"mcpServers":{}}','--setting-sources',''],cwd=workspace,env=env,stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.PIPE)
+  parallel.append(child)
+ assert all(child.poll() is None for child in parallel),'native sessions did not overlap'
+ for name,child in zip(['A','B'],parallel,strict=True):
+  output,error=child.communicate(timeout=30)
+  assert child.returncode==0 and ('Observed caller parallel '+name).encode() in output,(child.returncode,error)
+  checks.append({'stage':'parallel_'+name,'pid':child.pid,'stdout_sha256':hashlib.sha256(output).hexdigest()})
+ assert count==2
  stage='tui';count=0;tui_session='55555555-5555-4555-8555-555555555555'
  tui_check=tui(launch+['PRIVATE_TUI_INPUT','--session-id',tui_session,'--tools','ToolSearch','--strict-mcp-config','--mcp-config','{"mcpServers":{}}','--setting-sources',''],'Observed caller tui')
  tui_requests=[r for r in requests if r['stage']=='tui']
@@ -274,17 +340,6 @@ try:
  tui_check['capture_jobs']=sum(j['binding']['source']['session']==tui_session for j in jobs);checks.append(tui_check)
  checks.append(tui_resume)
  assert not errors,errors
- print(json.dumps({'native_sha256':hashlib.sha256(NATIVE.read_bytes()).hexdigest(),'akasha_sha256':hashlib.sha256(AKASHA.read_bytes()).hexdigest(),'native_version':native_version.split()[0],'fork_session_start_fields':fork_events[0]['fields'],'native_bindings':len(bindings),'native_backfill_jobs':len(syncs),'checks':checks,'traces':traces,'authenticated_model_acceptance':False,'consult_execution':'not_exercised_caller_probe_only'}),flush=True)
-finally:
- server.shutdown();thread.join(timeout=2);server.server_close()
- try:
-  if daemon is not None and daemon.poll() is None:
-   try:
-    subprocess.run(argv+['daemon','stop'],env=env,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=10)
-    daemon.wait(timeout=15)
-   except subprocess.TimeoutExpired:
-    os.killpg(daemon.pid,signal.SIGKILL);daemon.wait(timeout=5)
- finally:
-  daemon_log.close()
-  shutil.rmtree(socket_root)
-  shutil.rmtree(ROOT)
+ receipt=json.dumps({'native_sha256':hashlib.sha256(NATIVE.read_bytes()).hexdigest(),'akasha_sha256':hashlib.sha256(AKASHA.read_bytes()).hexdigest(),'native_version':native_version.split()[0],'fork_session_start_fields':fork_events[0]['fields'],'native_bindings':len(bindings),'native_backfill_jobs':len(syncs),'checks':checks,'traces':traces,'authenticated_model_acceptance':False,'consult_execution':'not_exercised_caller_probe_only'})
+assert not errors,errors
+print(receipt,flush=True)

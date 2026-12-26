@@ -196,7 +196,9 @@ checkpoint/result but the job records `JOB_TIMEOUT`. A completed reconcile can s
 tail, unavailable source, rotation/truncation loss or invalid frame. Inspect the
 checkpoint coverage and pending/loss fields; job completion is not proof of full
 source coverage. Accepted archive events/checkpoints are reused without duplicate
-effects.
+effects. The result counts the last physical batch. When a single JSONL frame
+ends at a verified EOF, that batch can finish with `processed = 1`. A replay
+already positioned at EOF can finish with `processed = 0`.
 
 ## History, receipts and live access
 

@@ -262,6 +262,12 @@ Repeat with `--apply` to remove eligible runs. Run the collector in the owner's
 PID namespace with access to its same-user processes. Keep use of the private
 run directory within the measured service. An inaccessible process,
 open handle, mount, or nested Btrfs subvolume can keep a run in the report.
+Version 2 leases record when the pinned directory has been unlinked. If its
+path disappears without this confirmation, the collector retains the lease
+because the directory may have moved. A cleanup result with `payload_unlinked`
+true and `removed` false means the observer saw the deletion but could not
+confirm persistence. Version 1 leases keep their original missing-path retry
+behavior after a failed directory sync.
 For crash recovery the observer persists a random registration ID on the native
 directory itself. Filesystems without user extended attributes permit cleanup
 by the live observer only. Unregistered directories and historical campaigns

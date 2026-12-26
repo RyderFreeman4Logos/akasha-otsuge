@@ -2,14 +2,14 @@
 """Verify a stopped-store upgrade using two distinct Linux executable releases."""
 
 import argparse
+from contextlib import contextmanager
 import hashlib
 import json
 import os
 from pathlib import Path
+import secrets
 import select
-import shutil
 import subprocess
-import tempfile
 import time
 import sys
 
@@ -106,7 +106,47 @@ def verify_originals(revisions, expected):
     assert seen == expected.keys()
 
 
-def exercise(args, root):
+@contextmanager
+def running(daemons, base, cli, socket, *, helper_stops=False):
+    from check_daemon_command import identity
+
+    # A timed out start can leave a detached worker even before returning its pid.
+    daemons.append((base, None, None))
+    pid = cli("daemon", "start")["pid"]
+    daemons[-1] = (base, pid, identity(pid))
+    fd = os.pidfd_open(pid)
+    try:
+        assert os.path.samefile(base[0], Path("/proc") / str(pid) / "exe")
+        watcher = select.poll()
+        watcher.register(fd, select.POLLIN)
+
+        def drain(*, recovering):
+            if not helper_stops or (recovering and socket.exists()):
+                assert cli("daemon", "status")["pid"] == pid
+                assert cli("daemon", "stop")["state"] == "draining"
+            if not watcher.poll(0 if helper_stops and not recovering else 120000) or socket.exists():
+                raise RuntimeError("daemon did not close storage")
+            daemons.pop()
+
+        try:
+            yield
+        except BaseException as failure:
+            try:
+                drain(recovering=True)
+            except Exception as error:
+                failure.add_note(f"upgrade fixture drain failed: {error}")
+                if hasattr(error, "unconfirmed_group"):
+                    failure.unconfirmed_group = error.unconfirmed_group
+            raise
+        else:
+            drain(recovering=False)
+    finally:
+        os.close(fd)
+
+
+def exercise(args, root, daemons):
+    from check_daemon_command import command
+
     home, runtime = root / "home", root / "run"
     home.mkdir(mode=0o700)
     runtime.mkdir(mode=0o700)
@@ -119,27 +159,18 @@ def exercise(args, root):
     config_hash = file_hash(config)
 
     def run(*cmd, cwd=root):
-        p = subprocess.run([str(x) for x in cmd], cwd=cwd, env=env, capture_output=True,
-                           stdin=subprocess.DEVNULL, text=True, timeout=180)
+        p = command([str(x) for x in cmd], cwd=cwd, env=env, timeout=180)
         if p.returncode:
             raise RuntimeError((str(cmd[0]), p.returncode, p.stderr[-1000:]))
         return p.stdout
 
-    def cli(*cmd):
-        return json.loads(run(app, "--config", config, *cmd))["data"]
+    base = [str(app), "--config", str(config)]
 
-    def stop():
-        pid = cli("daemon", "status")["pid"]
-        assert os.path.samefile(app, Path("/proc") / str(pid) / "exe")
-        fd = os.pidfd_open(pid)
-        try:
-            watcher = select.poll()
-            watcher.register(fd, select.POLLIN)
-            assert cli("daemon", "stop")["state"] == "draining"
-            assert watcher.poll(120000), "daemon did not close storage"
-        finally:
-            os.close(fd)
-        assert not socket.exists()
+    def cli(*cmd):
+        # Rollback deliberately breaks config while the candidate is still running.
+        if cmd in (("daemon", "status"), ("daemon", "stop")):
+            return json.loads(run(app, "--socket", socket, *cmd))["data"]
+        return json.loads(run(*base, *cmd))["data"]
 
     def capture(key):
         return cli("capture", "reconcile", root / f"{key}.bind", root / f"{key}.jsonl",
@@ -197,23 +228,19 @@ def exercise(args, root):
             bad_sums.write_text(line)
         else:
             bad_sums.unlink()
-        attempt = subprocess.run(["bash", "-c", verify_download + first_install], cwd=download,
-                                 env={**env, "archive": args.archive.name}, capture_output=True, timeout=30)
+        attempt = command(["bash", "-c", verify_download + first_install], cwd=download,
+                          env={**env, "archive": args.archive.name}, timeout=30)
         assert attempt.returncode and not (download / package.name).exists()
         assert file_hash(app) == args.baseline_sha256
     helper = package / "scripts/linux-upgrade.py"
     backup = root / "rollback"
-    cli("daemon", "start")
-    try:
+    with running(daemons, base, cli, socket, helper_stops=True):
         cli("doctor", "--json")
         capture("before")
         before = finished("before")
         accepted = capture("pending")
         assert accepted["state"] in ("queued", "running")
         run(sys.executable, helper, "upgrade", new, backup, "--app", app, "--config", config)
-    finally:
-        if socket.exists():
-            stop()
 
     assert not socket.exists() and file_hash(backup / "binary") == args.baseline_sha256
     assert file_hash(backup / "config") == config_hash and (backup.stat().st_mode & 0o777) == 0o700
@@ -225,8 +252,7 @@ def exercise(args, root):
     assert paused["state"] in ("queued", "running")
     binary_hash = file_hash(app)
     assert binary_hash == file_hash(new) and file_hash(config) == config_hash
-    cli("daemon", "start")
-    try:
+    with running(daemons, base, cli, socket):
         cli("doctor", "--json")
         done = finished("pending")
         assert cli("job", "show", "before") == before and capture("pending") == done
@@ -238,36 +264,27 @@ def exercise(args, root):
                 assert paused[field] == done[field], field
         checkpoint = done["result"]["checkpoint"]["checkpoint"]
         assert not checkpoint["loss"] and checkpoint["pending"] is None
-    finally:
-        stop()
     cli("archive", "export", root / "post")
     post_commits, post = read_archive(root / "post")
     assert all(post_commits[seq] == commit for seq, commit in pre_commits.items())
     assert all(post[ref] == value for ref, value in pre.items())
     assert job_record(post, "pending") == done
     verify_originals(post, expected)
-    cli("daemon", "start")
-    try:
+    with running(daemons, base, cli, socket, helper_stops=True):
         # The saved socket and binary must still drain a running candidate after a bad config edit.
         config.write_text("[broken")
         run(sys.executable, helper, "restore", backup)
-    finally:
-        if socket.exists():
-            run(backup / "binary", "--socket", socket, "daemon", "stop")
     assert not socket.exists() and file_hash(app) == args.baseline_sha256 and file_hash(config) == config_hash
     assert (backup / "failed-config").read_text() == "[broken"
     assert store_hashes(backup / "failed-store") != snapshot
     assert store_hashes(store) == snapshot == store_hashes(backup / "store")
-    shutil.rmtree(package)
-    cli("daemon", "start")
-    try:
+    package.rename(root / "offline-package")
+    with running(daemons, base, cli, socket):
         cli("doctor", "--json")
         recovered = finished("pending")
         assert cli("job", "show", "before") == before and capture("pending") == recovered
         for field in ("id", "request_sha256", "config_digest", "config_generation", "accepted_at_ms"):
             assert recovered[field] == paused[field]
-    finally:
-        stop()
     cli("archive", "export", root / "restored")
     restored_commits, restored = read_archive(root / "restored")
     assert all(restored_commits[seq] == commit for seq, commit in pre_commits.items())
@@ -297,6 +314,9 @@ if __name__ == "__main__":
     args.baseline = args.baseline.resolve(strict=True)
     args.archive = args.archive.resolve(strict=True)
     os.umask(0o077)
-    with tempfile.TemporaryDirectory(prefix="u26-", dir=args.scratch) as directory:
-        result = exercise(args, Path(directory))
+    from check_daemon_command import installed_fixture
+
+    directory = args.scratch.resolve(strict=True) / ("u26-" + secrets.token_urlsafe(6))
+    with installed_fixture(directory) as (root, daemons):
+        result = exercise(args, root, daemons)
     print(json.dumps(result, sort_keys=True))

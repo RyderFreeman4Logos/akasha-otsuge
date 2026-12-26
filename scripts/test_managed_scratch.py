@@ -83,22 +83,129 @@ with allocate(Path(sys.argv[1]), Path(sys.argv[2])) as (payload, release):
             self.assertTrue(payload.exists())
             finish.assert_called_once()
 
+    def test_renamed_live_payload_cannot_be_retired_as_missing(self):
+        from spikes import measure
+        with scratch.allocate(self.receipt, self.group) as (payload, release):
+            lease = self.root / "leases" / (payload.name + ".json")
+            (payload / "data").write_text("still here")
+            moved = payload.rename(self.base / "moved")
+            with self.receipt.open("w") as samples:
+                self.assertEqual(measure.record_exit(samples, release, 0, result=0), 1)
+        terminal = json.loads(self.receipt.read_text().splitlines()[-1])
+        self.assertEqual(terminal["native_code"], 0)
+        self.assertFalse(terminal["scratch_cleanup"]["removed"])
+        self.assertIn("linked", terminal["scratch_cleanup"]["reason"])
+        with patch.object(scratch, "proc_stat", return_value=None):
+            for apply in (False, True):
+                row = self.check(payload, apply=apply)
+                self.assertFalse(row.get("eligible", False))
+                self.assertFalse(row["removed"])
+                self.assertTrue(lease.exists())
+        self.assertEqual((moved / "data").read_text(), "still here")
+
+    def test_old_lease_without_removal_proof_still_retries_missing_payload(self):
+        payload = self.abandoned()
+        lease = self.root / "leases" / (payload.name + ".json")
+        record = json.loads(lease.read_text())
+        record.pop("unlinked")
+        record["version"] = 1
+        lease.write_text(json.dumps(record))
+        (payload / "data").unlink()
+        payload.rmdir()
+        self.assertTrue(self.check(payload, apply=True)["removed"])
+        self.assertFalse(lease.exists())
+
+    def test_live_release_does_not_change_an_aliased_lease(self):
+        with scratch.allocate(self.receipt, self.group) as (payload, release):
+            lease = self.root / "leases" / (payload.name + ".json")
+            original = lease.read_bytes()
+            other = self.base / "retained"
+            os.link(lease, other)
+            result = release()
+            self.assertFalse(result["removed"])
+            self.assertIn("link", result["reason"])
+            self.assertEqual(other.read_bytes(), original)
+            self.assertTrue(payload.exists())
+
+    def test_live_owner_can_confirm_a_directory_already_unlinked(self):
+        with scratch.allocate(self.receipt, self.group) as (payload, release):
+            payload.rmdir()
+            self.assertTrue(release()["removed"])
+        self.assertFalse(list((self.root / "leases").iterdir()))
+
+    def test_removal_proof_failure_leaves_original_lease_without_xattrs(self):
+        with patch.object(os, "setxattr", side_effect=OSError(errno.EOPNOTSUPP, "no user xattrs")), \
+                scratch.allocate(self.receipt, self.group) as (payload, release):
+            lease = self.root / "leases" / (payload.name + ".json")
+            original = lease.read_bytes()
+            with patch.object(os, "pwrite", side_effect=OSError(errno.ENOSPC, "proof failed")):
+                row = release()
+            self.assertTrue(row["payload_unlinked"])
+            self.assertFalse(row["removed"])
+            self.assertIn("proof failed", row["reason"])
+            self.assertFalse(payload.exists())
+        with patch.object(scratch, "proc_stat", return_value=None):
+            self.assertFalse(self.check(payload, apply=True)["removed"])
+        self.assertEqual(lease.read_bytes(), original)
+
+    def test_changed_lease_header_blocks_deletion_before_removing_data(self):
+        payload = self.abandoned()
+        lease = self.root / "leases" / (payload.name + ".json")
+        lease.write_text(json.dumps(json.loads(lease.read_text()), sort_keys=True))
+        with patch.object(scratch, "guard_consumers", return_value=set()):
+            row = self.check(payload, apply=True)
+        self.assertIn("lease header", row["reason"])
+        self.assertTrue((payload / "data").exists())
+        self.assertTrue(lease.exists())
+
+    def test_preflight_surfaces_failed_cleanup_without_creating_receipt(self):
+        from spikes import measure
+        receipt = self.base / "denied.jsonl"
+        files = {"cgroup.procs": str(os.getpid()), "memory.max": "4096",
+                 "memory.swap.max": "0", "memory.high": "max"}
+        read_text = Path.read_text
+
+        def read(path, *args, **kwargs):
+            if path.is_relative_to(scratch.GROUPS) and path.name in files:
+                return files[path.name]
+            return read_text(path, *args, **kwargs)
+
+        with patch.dict(os.environ, AKASHA_MEASURE_SCRATCH_MIN_BYTES="1"), \
+                patch.object(Path, "read_text", read), patch.object(measure, "available_bytes", return_value=0), \
+                patch.object(sys, "argv", ["measure", str(receipt), "false"]), \
+                patch.object(scratch, "finish", return_value=dict(removed=False, reason="busy")) as finish, \
+                patch.object(measure.subprocess, "Popen") as spawn:
+            with self.assertRaisesRegex(ValueError, "planned native scratch") as raised:
+                measure.main()
+        finish.assert_called_once()
+        spawn.assert_not_called()
+        self.assertFalse(receipt.exists())
+        payload, = self.root.glob("native-scratch-*")
+        self.assertIn(str(payload), raised.exception.__notes__[0])
+        self.assertIn("busy", raised.exception.__notes__[0])
+
     def test_missing_payload_retry_must_persist_removal_before_forgetting_lease(self):
         payload = self.abandoned()
         registry = self.root / "leases"
         lease = registry / (payload.name + ".json")
         if json.loads(lease.read_text())["registration"] is None:
             self.skipTest("deferred cleanup requires user xattrs")
-        with patch.object(scratch, "guard_consumers", return_value=set()), \
-                patch.object(os, "fsync", side_effect=OSError(errno.EIO, "sync failed")):
+        fsync = os.fsync
+
+        def fail_root_sync(fd):
+            if scratch.identity(fd) == scratch.identity(self.root):
+                raise OSError(errno.EIO, "sync failed")
+            fsync(fd)
+
+        with patch.object(scratch, "guard_consumers", return_value=set()), patch.object(os, "fsync", fail_root_sync):
             for _ in range(2):
                 row = self.check(payload, apply=True)
                 self.assertFalse(row["removed"])
+                self.assertTrue(row["payload_unlinked"])
                 self.assertIn("sync failed", row["reason"])
                 self.assertFalse(payload.exists())
                 self.assertTrue(lease.exists())
         synced = []
-        fsync = os.fsync
 
         def sync(fd):
             synced.append((scratch.identity(fd), lease.exists()))
