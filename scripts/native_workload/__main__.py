@@ -279,14 +279,15 @@ def assess(report, samples, seconds, target, peak, interval):
         and start + r["number"] <= r["observed_monotonic_s"] < start + r["number"] + 1
     }
     measured = [r for r in valid if "status_error" not in r]
-    complete_status = len(ticks) == seconds and len(measured) == len(valid)
-    if not complete_status or any("error" in r for r in samples):
+    complete_ticks = len(ticks) == seconds
+    if not complete_ticks or len(measured) != len(valid) or any("error" in r for r in samples):
         gaps.append("resource sample coverage")
     # Retain independent queue observations even when the sequence comparison is unavailable.
     observed = [
-        r["backlog"] for r in valid if has_backlog_sample(r, require_status="status_error" not in r)
+        r["backlog"] for r in valid
+        if has_backlog_sample(r, require_status="status_error" not in r or r.get("resources") is not None)
     ]
-    if not complete_status or len(observed) != len(valid):
+    if not complete_ticks or not all(has_backlog_sample(r) for r in valid):
         gaps.append("queue and index sample coverage")
     rss = sorted(daemon_rss(r["resources"]) for r in measured)
     if not rss or rss[math.ceil(0.99 * len(rss)) - 1] > target * 1024**2:
@@ -428,6 +429,19 @@ async def run(plan_path, config_path, root):
         else:
             if status["pid"] != plan["daemon"]["pid"]:
                 raise RuntimeError("status daemon identity changed")
+            # A raced process census invalidates coverage. Keep the kernel checks
+            # and let already admitted writes reach a recorded outcome.
+            measurement = status["resources"]["measurement"]
+            if (
+                group_path is not None
+                and measurement["complete"] is False
+                and measurement.get("error") == "RESOURCE_MEASUREMENT_UNAVAILABLE"
+                and all(measurement[k] is None for k in ("daemon_group", "runner_group", "service_total"))
+            ):
+                status_error = {
+                    "code": measurement["error"],
+                    "observed_monotonic_s": time.monotonic(),
+                }
         # The authenticated index observer reads only the bounded active-job index.
         try:
             index = await ops.request(
@@ -443,7 +457,7 @@ async def run(plan_path, config_path, root):
             native = status["resources"]["cgroup"]
             group = native["daemon_group"]
             group_path = pathlib.Path(group["path"])
-            group_rss = daemon_rss(status["resources"])
+            group_rss = None if status_error else daemon_rss(status["resources"])
         daemon, lookup = await asyncio.gather(
             asyncio.to_thread(process_sample, plan["daemon"]),
             asyncio.to_thread(process_sample, plan["lookup"]),
@@ -487,7 +501,7 @@ async def run(plan_path, config_path, root):
                 2048 * 1024**2,
             ):
                 raise RuntimeError("native resource profile changed")
-            if group_rss > peak * 1024**2:
+            if group_rss is not None and group_rss > peak * 1024**2:
                 raise RuntimeError("native peak or OOM")
         if events.get("oom_kill", 0) or daemon["VmHWM"] > peak * 1024**2:
             raise RuntimeError("native peak or OOM")

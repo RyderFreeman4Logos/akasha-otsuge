@@ -216,6 +216,46 @@ pub(super) async fn ensure_indexes(
     Ok(())
 }
 
+// Rewriting even one fragment can remap its entire inverted segment. Apply the same
+// input limits to that work; leave oversized segments in place with their deletion masks.
+pub(super) async fn compaction_exclusions(
+    table: &Table,
+    max_fragments: usize,
+    max_rows: usize,
+) -> Result<Vec<u32>> {
+    let wrapper = table.dataset().ok_or_else(|| error("INDEX_MISSING"))?;
+    let dataset = wrapper.get().await.map_err(index_error)?;
+    if dataset.manifest().uses_stable_row_ids() {
+        return Ok(Vec::new());
+    }
+    let indices = dataset.load_indices().await.map_err(index_error)?;
+    let live = dataset
+        .iter_fragments()
+        .map(|f| Ok((u32::try_from(f.id).map_err(index_error)?, f.physical_rows)))
+        .collect::<Result<BTreeMap<_, _>>>()?;
+    let mut protected = None;
+    for segment in indices.iter().filter(|s| s.name == "body_idx") {
+        let Some(ids) = &segment.fragment_bitmap else {
+            return Ok(live.into_keys().collect());
+        };
+        if ids.len() > max_fragments as u64
+            || ids
+                .iter()
+                .try_fold(0usize, |n, id| n.checked_add((*live.get(&id)?)?))
+                .is_none_or(|rows| rows > max_rows)
+        {
+            match &mut protected {
+                Some(bitmap) => *bitmap |= ids,
+                None => protected = Some(ids.clone()),
+            }
+        }
+    }
+    Ok(live
+        .into_keys()
+        .filter(|id| protected.as_ref().is_some_and(|ids| ids.contains(*id)))
+        .collect())
+}
+
 // On a heavily segmented table Lance opens every old scalar index before choosing
 // a merge. A complete, known fragment map lets us train just the affected rows.
 pub(super) async fn extend_segmented_tail(

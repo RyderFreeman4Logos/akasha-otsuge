@@ -11,6 +11,14 @@ from scripts.native_workload import __main__ as runner
 from scripts.native_workload.journal import records
 from scripts.native_workload.operations import OperationError
 
+UNAVAILABLE = {
+    "complete": False,
+    "error": "RESOURCE_MEASUREMENT_UNAVAILABLE",
+    "daemon_group": None,
+    "runner_group": None,
+    "service_total": None,
+}
+
 
 class WorkloadMonitor(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
@@ -79,19 +87,22 @@ class WorkloadMonitor(unittest.IsolatedAsyncioTestCase):
                     }
                 }
             if command["op"] == "status":
+                measurement = {
+                    "complete": True,
+                    "daemon_group": {"rss_bytes": 80 * 2**20},
+                }
                 if request_id == f"test/metrics/{tick}":
                     self.events.write_text(f"oom_kill {oom}\nhigh 7\n")
                     if isinstance(code, runner.TransportError):
                         raise code
-                    raise OperationError(code)
+                    if not isinstance(code, dict):
+                        raise OperationError(code)
+                    measurement = code
                 return {
                     "pid": self.pid,
                     "storage_seq": 10,
                     "resources": {
-                        "measurement": {
-                            "complete": True,
-                            "daemon_group": {"rss_bytes": 80 * 2**20},
-                        },
+                        "measurement": measurement,
                         "cgroup": {
                             "enforced": True,
                             "complete": True,
@@ -203,6 +214,50 @@ class WorkloadMonitor(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(assessment["resource_samples"], 1)
         self.assertEqual(assessment["backlog_samples"], 2)
         self.assertEqual(assessment["queue_high_water"]["queued"], 2)
+
+    async def test_missing_procfs_sample_preserves_outcomes_but_fails_coverage(self):
+        result = await self.run_fixture(UNAVAILABLE)
+        rows = list(records(self.output / "requests.jsonl"))
+        self.assertEqual(rows[-1]["event"], "drained")
+        self.assertEqual(sum(r["event"] == "offered" for r in rows), rows[0]["planned"])
+        sample = next(r for r in records(self.output / "metrics.jsonl") if r["number"] == 0)
+        self.assertEqual(sample["status_error"]["code"], UNAVAILABLE["error"])
+        self.assertEqual(sample["resources"]["measurement"], UNAVAILABLE)
+        self.assertTrue(sample["resources"]["cgroup"]["enforced"])
+        self.assertEqual(sample["events"]["high"], 7)
+        assessment = result["assessment"]
+        self.assertFalse(assessment["interval_thresholds_pass"])
+        self.assertIn("resource sample coverage", assessment["gaps"])
+        self.assertNotIn("queue and index sample coverage", assessment["gaps"])
+        self.assertEqual(assessment["kernel_samples"], 2)
+        self.assertEqual(assessment["resource_samples"], 1)
+        self.assertEqual(assessment["backlog_samples"], 2)
+
+    async def test_missing_procfs_sample_still_rejects_older_index_sequence(self):
+        await self.run_fixture(UNAVAILABLE)
+        sample = next(r for r in records(self.output / "metrics.jsonl") if r["number"] == 0)
+        sample["status_storage_seq"] = sample["backlog"]["storage_seq"] + 1
+        result = runner.assess(
+            dict(complete=True, kinds={}), [sample], 1, 512, 640,
+            dict(started_monotonic_s=sample["observed_monotonic_s"]),
+        )
+        self.assertIn("queue and index sample coverage", result["gaps"])
+        self.assertEqual(result["backlog_samples"], 0)
+
+    async def test_partial_procfs_result_still_fails(self):
+        with self.assertRaises(ExceptionGroup) as raised:
+            await self.run_fixture(dict(UNAVAILABLE, daemon_group={"rss_bytes": 0}))
+        self.assertIn("incomplete", str(raised.exception.exceptions[0]))
+
+    async def test_missing_procfs_preflight_still_refuses_admission(self):
+        with self.assertRaisesRegex(ValueError, "incomplete"):
+            await self.run_fixture(UNAVAILABLE, tick=-1)
+        self.execute.assert_not_awaited()
+
+    async def test_missing_procfs_sample_still_checks_kernel_oom(self):
+        with self.assertRaises(ExceptionGroup) as raised:
+            await self.run_fixture(UNAVAILABLE, oom=1)
+        self.assertIn("native peak or OOM", str(raised.exception.exceptions[0]))
 
     async def test_status_timeout_during_drain_keeps_outstanding_outcomes(self):
         async def finish_after_interval(*args):

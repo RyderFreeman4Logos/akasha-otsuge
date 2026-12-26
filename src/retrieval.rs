@@ -236,7 +236,7 @@ fn table_name(generation: &str) -> String {
 pub(crate) struct IndexOwner {
     budget_mib: u32,
     connection: Connection,
-    fts_witnesses: LanceCache,
+    search_cache: LanceCache,
 }
 
 #[derive(Default)]
@@ -404,13 +404,13 @@ impl IndexOwner {
         crate::daemon::private_dir(&root).map_err(|e| error(e.0))?;
         let bytes = config.config().runtime.memory_budget_mib as usize * 1024 * 1024;
         let metadata_bytes = bytes / 64;
-        // Keep small page hashes available when decoded dictionaries cycle through metadata.
-        let witness_bytes = (metadata_bytes / 4).min(2 << 20);
-        let fts_witnesses =
-            LanceCache::with_backend(Arc::new(QuickCacheBackend::with_capacity(witness_bytes)));
+        // Keep rankings and FST page hashes available when dictionaries cycle through metadata.
+        let search_bytes = (metadata_bytes / 4).min(2 << 20);
+        let search_cache =
+            LanceCache::with_backend(Arc::new(QuickCacheBackend::with_capacity(search_bytes)));
         let session = Session::new(
             bytes / 32,
-            metadata_bytes - witness_bytes,
+            metadata_bytes - search_bytes,
             Arc::new(ObjectStoreRegistry::default()),
         )
         .with_spill_store(Arc::new(
@@ -424,7 +424,7 @@ impl IndexOwner {
         Ok(Self {
             budget_mib: config.config().runtime.memory_budget_mib,
             connection,
-            fts_witnesses,
+            search_cache,
         })
     }
 }
@@ -867,6 +867,13 @@ impl Index {
             {
                 continue;
             }
+            let max_fragments = 64;
+            let max_rows = if bulk { 16384 } else { 1024 };
+            let excluded_fragment_ids = if vector.is_none() {
+                lexical::compaction_exclusions(table, max_fragments, max_rows).await?
+            } else {
+                Vec::new()
+            };
             table
                 .optimize(lancedb::table::OptimizeAction::Compact {
                     options: lancedb::table::CompactionOptions {
@@ -878,8 +885,9 @@ impl Index {
                         num_threads: Some(1),
                         batch_size: Some(buffer_mib * 2),
                         io_buffer_size: Some((buffer_mib * 1024 * 1024) as u64),
-                        max_source_fragments: Some(64),
-                        max_source_rows: Some(if bulk { 16384 } else { 1024 }),
+                        max_source_fragments: Some(max_fragments),
+                        max_source_rows: Some(max_rows),
+                        excluded_fragment_ids,
                         // Cover valid wide rows without increasing the scan buffer.
                         max_source_bytes: Some(256 * 1024 * 1024),
                         ..Default::default()
@@ -965,13 +973,7 @@ impl Index {
             .is_none_or(|v| v.generation != progress.generation)
         {
             *vector = Some(Arc::new(
-                vector::VectorIndex::open(
-                    &self.owner.connection,
-                    &progress,
-                    &self.generation,
-                    self.owner.budget_mib,
-                )
-                .await?,
+                vector::VectorIndex::open(&self.owner, &progress, &self.generation).await?,
             ));
         }
         Ok(vector.as_ref().unwrap().clone())

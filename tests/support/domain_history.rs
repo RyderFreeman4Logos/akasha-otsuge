@@ -361,6 +361,24 @@ async fn as_of_separates_known_state_from_reality_time_and_pending_proposals() {
             .commit_seq,
         b
     );
+    let pending = domain.memory("choice").unwrap().unwrap();
+    assert_eq!(pending.revision.commit_seq, c);
+    assert_eq!(
+        active(&domain.get(&reader(), "choice", None).await.unwrap()),
+        active(&now)
+    );
+    assert_eq!(
+        domain
+            .prepare_recall(&reader(), &recall(&pending, c))
+            .await
+            .unwrap_err()
+            .code,
+        "STALE_RECALL"
+    );
+    domain
+        .prepare_recall(&reader(), &recall(&active(&now).memory, c))
+        .await
+        .unwrap();
     let history = domain
         .history(&reader(), "choice", 1..=c, None, budget(8))
         .await

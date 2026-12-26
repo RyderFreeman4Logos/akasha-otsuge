@@ -187,14 +187,13 @@ impl Domain<'_> {
             if reference.commit_seq > at {
                 return Err(error("STALE_RECALL"));
             }
-            if draft.retrieval_mode != RetrievalMode::RevisionHistory {
-                let active = self.adopted_at(&reference.key.id, at)?;
-                if !active.is_some_and(|v| {
-                    v.record.lifecycle == Lifecycle::Active && v.revision == *reference
-                }) {
-                    return Err(error("STALE_RECALL"));
-                }
-            }
+            let memory = if draft.retrieval_mode == RetrievalMode::RevisionHistory {
+                memory
+            } else {
+                self.adopted_at(&reference.key.id, at, Some(memory))?
+                    .filter(|v| v.record.lifecycle == Lifecycle::Active && v.revision == *reference)
+                    .ok_or_else(|| error("STALE_RECALL"))?
+            };
             for span in memory
                 .record
                 .draft
@@ -471,8 +470,9 @@ impl Domain<'_> {
                 if check_selected {
                     let now = now_ms()?;
                     for reference in &data.record.selected {
-                        self.authorize_memory(context, &reference.key.id)?;
-                        let current = self.adopted_at(&reference.key.id, validated_at_seq)?;
+                        let loaded = self.authorize_memory(context, &reference.key.id)?;
+                        let current =
+                            self.adopted_at(&reference.key.id, validated_at_seq, loaded)?;
                         if !current.is_some_and(|memory| {
                             memory.revision == *reference
                                 && memory.record.lifecycle == Lifecycle::Active

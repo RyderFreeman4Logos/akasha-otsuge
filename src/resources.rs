@@ -496,16 +496,22 @@ impl Resources {
 }
 
 fn measure(root: u32, roots: &BTreeMap<u32, (u64, Identity)>) -> Option<Measurement> {
-    measure_with(root, roots, |path| read(path))
+    measure_with(root, roots, |path| read(path), std::thread::sleep)
 }
 
 fn measure_with(
     root: u32,
     roots: &BTreeMap<u32, (u64, Identity)>,
     mut read_proc: impl FnMut(&std::path::Path) -> Option<String>,
+    mut sleep: impl FnMut(std::time::Duration),
 ) -> Option<Measurement> {
-    // A normal child/thread exit can race procfs; discard the whole incomplete sample.
-    (0..3).find_map(|_| measure_once(root, roots, &mut read_proc))
+    // Let exiting threads settle before restarting the entire procfs scan.
+    (0..3).find_map(|attempt| {
+        if attempt > 0 {
+            sleep(std::time::Duration::from_millis(attempt));
+        }
+        measure_once(root, roots, &mut read_proc)
+    })
 }
 
 fn measure_once(
@@ -746,17 +752,22 @@ sys.stdin.readline()
         let child: u32 = line.trim().parse().unwrap();
         let child_rollup = std::path::PathBuf::from(format!("/proc/{child}/smaps_rollup"));
         let mut released = false;
-        let measured = measure_with(owner.id(), &BTreeMap::new(), |path| {
-            if path == child_rollup && !released {
-                writeln!(owner.stdin.as_mut().unwrap(), "release").unwrap();
-                line.clear();
-                output.read_line(&mut line).unwrap();
-                assert_eq!(line.trim(), "reaped");
-                released = true;
-                assert!(!path.exists());
-            }
-            read(path)
-        });
+        let measured = measure_with(
+            owner.id(),
+            &BTreeMap::new(),
+            |path| {
+                if path == child_rollup && !released {
+                    writeln!(owner.stdin.as_mut().unwrap(), "release").unwrap();
+                    line.clear();
+                    output.read_line(&mut line).unwrap();
+                    assert_eq!(line.trim(), "reaped");
+                    released = true;
+                    assert!(!path.exists());
+                }
+                read(path)
+            },
+            |_| {},
+        );
         drop(owner.stdin.take());
         assert!(owner.wait().unwrap().success());
         assert!(
@@ -768,15 +779,57 @@ sys.stdin.readline()
         assert!(measured.service_total.rss_bytes > 0);
 
         let mut reads = 0;
-        let unavailable = measure_with(std::process::id(), &BTreeMap::new(), |_| {
-            reads += 1;
-            None
-        });
+        let unavailable = measure_with(
+            std::process::id(),
+            &BTreeMap::new(),
+            |_| {
+                reads += 1;
+                None
+            },
+            |_| {},
+        );
         assert!(
             unavailable.is_none(),
             "persistent unknown memory must not be admitted"
         );
         assert!(reads <= 3, "sampling retries must be bounded");
+    }
+
+    #[test]
+    fn memory_sampling_backs_off_only_between_fresh_procfs_scans() {
+        for failures in 0..=3 {
+            let mut stat_reads = 0;
+            let mut scans = 0;
+            let sleeps = std::cell::Cell::new(0);
+            let measured = measure_with(
+                std::process::id(),
+                &BTreeMap::new(),
+                |path| {
+                    if path.ends_with("stat") {
+                        stat_reads += 1;
+                        return read(path);
+                    }
+                    if path.ends_with("smaps_rollup") {
+                        assert_eq!(sleeps.get(), scans);
+                        scans += 1;
+                        return Some(format!("Rss: {scans} kB\nPss: 1 kB\n"));
+                    }
+                    assert!(path.ends_with("children"));
+                    (scans > failures).then(String::new)
+                },
+                |delay| {
+                    sleeps.set(sleeps.get() + 1);
+                    assert_eq!(delay, std::time::Duration::from_millis(sleeps.get()));
+                },
+            );
+            assert_eq!(scans, (failures + 1).min(3));
+            assert_eq!(sleeps.get(), failures.min(2));
+            assert_eq!(stat_reads, scans + u64::from(failures < 3));
+            assert_eq!(
+                measured.map(|sample| sample.service_total.rss_bytes),
+                (failures < 3).then_some(scans * 1024)
+            );
+        }
     }
 
     #[test]

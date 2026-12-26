@@ -552,7 +552,7 @@ impl<'a> Domain<'a> {
         let Some(state) = self.storage.current(&adoption_key(memory_id))? else {
             return Ok(None);
         };
-        let memory = self.resolve_adoption(state, memory_id)?;
+        let memory = self.resolve_adoption(state, memory_id, None)?;
         Ok((memory.record.lifecycle == Lifecycle::Active).then_some(memory))
     }
 
