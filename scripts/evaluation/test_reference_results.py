@@ -9,7 +9,13 @@ from unittest.mock import patch
 
 from build_reference import BASE, verify_observer
 from reference_campaign import PREFLIGHT, status
-from reference_judgment import blind_packet, returned_item_failures, score_packet
+from reference_judgment import (
+    blind_packet,
+    capture_id,
+    fixture_source_id,
+    returned_item_failures,
+    score_packet,
+)
 from reference_results import (
     direct_reads,
     public_diagnostics,
@@ -27,6 +33,7 @@ from reference_suite import (
     file_hash,
     plan,
     read_reference,
+    sha,
 )
 
 
@@ -405,10 +412,9 @@ class PublicResults(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "refused episode import"):
                 check()
 
-    @staticmethod
-    def native_span(source):
+    def native_span(self, source, task=None):
         return {
-            "event_id": f"native-{source['sequence']}",
+            "event_id": fixture_source_id(task or self.task, source),
             "revision": 101,
             "content_sha256": source["sha256"],
             "start": 0,
@@ -600,7 +606,7 @@ class PublicResults(unittest.TestCase):
             clean = self.score_pair(task, answer, review, [], [], [])
             source = next(s for s in task["sources"] if s["id"] in memory["source_ids"])
             direct = {**memory, "sources": [source]}
-            spans = [self.native_span(source)]
+            spans = [self.native_span(source, task)]
             consult = {
                 **memory,
                 "reference": {"key": {"id": memory["id"]}, "commit_seq": 17},
@@ -630,6 +636,67 @@ class PublicResults(unittest.TestCase):
                     if full == [span]
                     else ["consult_returned_item_provenance_mismatch"],
                 )
+
+    def test_consult_extra_spans_must_be_visible_and_in_bounds(self):
+        task = copy.deepcopy(self.task)
+        source = task["sources"][0]
+        original = self.native_span(source)
+        text = "这次请求"
+        task["current_task"] = text
+        event = {
+            "source": {
+                "adapter": "codex",
+                "profile": "frozen-reference",
+                "session": "t",
+                "thread": "t",
+                "agent": "main",
+            },
+            "event_id": "user/t",
+        }
+        live = {
+            **original,
+            "event_id": capture_id(event),
+            "content_sha256": sha(text.encode()),
+            "end": 3,
+        }
+        full = [original]
+        publication = {"memories": [], "evidence": []}
+        receipt = {
+            "consult_terminal": {
+                "publication": publication,
+                "receipt": {"data": {"record": {"sources": full}}},
+            }
+        }
+        receipt["invocation"] = {
+            "current_request": {"event": event, "utf8_sha256": sha(text.encode())}
+        }
+
+        def check():
+            return returned_item_failures(task, "consult", receipt)
+
+        full.append(live)
+        publication["evidence"] = [live]
+        self.assertEqual(check(), [])
+        failure = ["consult_returned_item_provenance_mismatch"]
+        for invalid in (
+            {**live, "event_id": "unregistered"},
+            {**original, "revision": 999},
+            {**live, "content_sha256": "0" * 64},
+            {**live, "end": 1},
+            {**live, "start": -1},
+            {**live, "end": len(text.encode()) + 1},
+            {**live, "start": 3},
+            {**live, "end": True},
+        ):
+            full[-1] = invalid
+            for evidence in ([], [invalid]):
+                publication["evidence"] = evidence
+                self.assertEqual(check(), failure)
+        full[:] = [original]
+        publication["evidence"] = []
+        self.assertEqual(check(), [])
+        task["caller"]["allowed_event_ids"].remove(source["id"])
+        self.assertEqual(check(), failure)
 
     def test_returned_revision_selection_is_independent_of_registry_order(self):
         task = copy.deepcopy(self.task)
@@ -683,9 +750,10 @@ class PublicResults(unittest.TestCase):
             "sources": [s for s in task["sources"] if s["id"] in memory["source_ids"]],
         }
         consult = {**memory, "reference": {"key": {"id": extra_id}}}
-        original = self.native_span(direct["sources"][0])
+        original = self.native_span(direct["sources"][0], task)
         unrelated = self.native_span(
-            next(s for s in task["sources"] if s["id"] not in memory["source_ids"])
+            next(s for s in task["sources"] if s["id"] not in memory["source_ids"]),
+            task,
         )
         record = {"sources": [original]}
         terminal = {
@@ -701,6 +769,12 @@ class PublicResults(unittest.TestCase):
             ["consult_returned_item_provenance_mismatch"],
         )
         record["sources"] = [original, unrelated]
+        consult["sources"] = [original, unrelated]
+        self.assertEqual(
+            returned_item_failures(task, "consult", returned),
+            ["consult_returned_item_provenance_mismatch"],
+        )
+        consult.pop("sources")
         for arm, item, receipt in (
             ("direct", direct, {"reads": [{"response": {"items": [direct]}}]}),
             ("consult", consult, returned),

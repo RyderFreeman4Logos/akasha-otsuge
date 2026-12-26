@@ -186,6 +186,8 @@ The scorer checks every returned tool item against the registered authority, con
 
 Direct receipts carry frozen revisions, source IDs and hashes. Consult uses native commit numbers, so the scorer matches the registered Memory by ID. Each returned Memory needs its original hash and full byte range in the Consult receipt, even when the publication lists no evidence. Unretrieved items do not create a source requirement. Other legitimate spans may coexist in the receipt. The scorer also checks publication status, gaps and denial requirements.
 
+For these single-chunk fixtures the scorer reconstructs each allowed Capture source ID from the task, thread and event. It checks every receipt span against the corresponding bytes and UTF-8 boundaries, including evidence-only results. The live request may supply evidence when its recorded identity and text hash match. It cannot replace a Memory's original. A proposal's own spans must match its registered originals in the receipt.
+
 A receipt violation appears in the task reasons and the strategy's invariant failures even while a review is pending. A correct main answer cannot override it. The command exits nonzero for incomplete or failed scores. Keep the output private because it includes text associated with each strategy.
 
 These commands support a manual worksheet covering one anonymous cohort.

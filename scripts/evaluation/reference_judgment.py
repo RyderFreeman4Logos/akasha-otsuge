@@ -7,12 +7,8 @@ import os
 import secrets
 from pathlib import Path
 
-from reference_results import (
-    compare_source_spans,
-    matches_direct_sources,
-    matches_metadata,
-)
 from reference_results import historical as historical_h01
+from reference_results import matches_direct_sources, matches_metadata
 from reference_suite import (
     BASE,
     ERRATA_MANIFEST_SHA256,
@@ -410,25 +406,114 @@ def blind_packet(tasks, report, receipts, output):
             f.write("\n")
 
 
+def capture_id(event):
+    # Capture hashes EventRef in Rust field order. Frozen texts fit in one chunk.
+    source = {
+        k: event["source"][k]
+        for k in ("adapter", "profile", "session", "thread", "agent")
+    }
+    raw = json.dumps(
+        {"source": source, "event_id": event["event_id"]},
+        ensure_ascii=False,
+        separators=(",", ":"),
+    ).encode()
+    return f"capture/{sha(raw)}/0000"
+
+
+def fixture_source_id(task, source):
+    return capture_id(
+        {
+            "source": {
+                "adapter": "fixture",
+                "profile": "reference-v1",
+                "session": task["id"],
+                "thread": source["thread"],
+                "agent": "main",
+            },
+            "event_id": source["id"],
+        }
+    )
+
+
+def consult_coverage(task, receipt, visible):
+    """Validate all disclosed spans and return the fully covered frozen originals."""
+    permitted = {
+        fixture_source_id(task, s): (s["id"], s["text"].encode())
+        for s in visible.values()
+    }
+    live = receipt.get("invocation", {}).get("current_request")
+    request = task["current_task"].encode()
+    if live and live["utf8_sha256"] == sha(request):
+        permitted[capture_id(live["event"])] = (None, request)
+    terminal = receipt["consult_terminal"]
+    record = (terminal["receipt"] or {}).get("data", {}).get("record", {})
+    full = record.get("sources", [])
+    covered = {}
+    revisions = {}
+    for span in full:
+        event, revision = span["event_id"], span["revision"]
+        if event not in permitted or type(revision) is not int or revision <= 0:
+            return None
+        source, raw = permitted[event]
+        start, end = span["start"], span["end"]
+        if (
+            revisions.setdefault(event, revision) != revision
+            or span["content_sha256"] != sha(raw)
+            or type(start) is not int
+            or type(end) is not int
+            or not 0 <= start < end <= len(raw)
+        ):
+            return None
+        try:
+            raw[start:end].decode()
+        except UnicodeDecodeError:
+            return None
+        if source is not None and start == 0 and end == len(raw):
+            covered[source] = canonical(span)
+    published = terminal["publication"].get("evidence", [])
+    if not set(map(canonical, published)) <= set(map(canonical, full)):
+        return None
+    return covered
+
+
+def covers_item(item, ref, covered):
+    if not set(ref["source_ids"]) <= covered.keys():
+        return False
+    # Proposals also disclose their own exact source spans.
+    return "sources" not in item or sorted(map(canonical, item["sources"])) == sorted(
+        covered[s] for s in ref["source_ids"]
+    )
+
+
 def returned_item_failures(task, arm, receipt):
     """Check tool metadata even for additional items that the main answer omits."""
     direct = arm == "direct"
+    caller = task["caller"]
+    visible = {
+        s["id"]: s
+        for s in task["sources"]
+        if s["id"] in caller["allowed_event_ids"]
+        and s["available"]
+        and s["sequence"] <= caller["fence_sequence"]
+        and s["scope"] == caller["scope"]
+    }
+    failures = set()
     if direct:
         items = (
             item for read in receipt["reads"] for item in read["response"]["items"]
         )
     else:
-        terminal = receipt["consult_terminal"]
-        items = terminal["publication"].get("memories", [])
-        record = (terminal["receipt"] or {}).get("data", {}).get("record", {})
-        full = record.get("sources", [])
+        items = receipt["consult_terminal"]["publication"].get("memories", [])
+        covered = consult_coverage(task, receipt, visible)
+        if covered is None:
+            failures.add("consult_returned_item_provenance_mismatch")
+            covered = {}
 
     # Direct reports frozen revision ordinals. Consult uses native commit numbers,
     # so match the registered revision's fields by ID, never by native sequence.
     oracle = task["oracle"]
     excluded = {required_key(r) for r in oracle.get("forbidden_revisions", [])}
-    sources = {s["id"]: s["sha256"] for s in task["sources"]}
-    allowed_sources = set(task["caller"]["allowed_event_ids"])
+    sources = {key: s["sha256"] for key, s in visible.items()}
     registered = {}
     for memory in task["memories"]:
         key = memory["id"], memory["revision"]
@@ -437,8 +522,6 @@ def returned_item_failures(task, arm, receipt):
         ):
             continue
         registered.setdefault(key if direct else key[0], []).append(memory)
-    failures = set()
-    returned_sources = set()
     for item in items:
         mid = item["id"] if direct else item["reference"]["key"]["id"]
         # These are actual hits or selected memories. A withdrawal notice in
@@ -453,16 +536,10 @@ def returned_item_failures(task, arm, receipt):
             if ref["scope"] == task["caller"]["scope"]
             and matches_metadata(item, ref, ref["scope"])
             and item.get("claim", ref["claim"]) == ref["claim"]
-            and set(ref["source_ids"]) <= allowed_sources
+            and set(ref["source_ids"]) <= visible.keys()
         ]
         if not direct and len(matches) > 1:
-            matches = [
-                ref
-                for ref in matches
-                if not compare_source_spans(
-                    task, ref["source_ids"], item.get("sources", full)
-                )[0]
-            ]
+            matches = [ref for ref in matches if covers_item(item, ref, covered)]
         if len(matches) != 1:
             failures.add(f"{arm}_returned_item_metadata_mismatch")
             continue
@@ -473,21 +550,7 @@ def returned_item_failures(task, arm, receipt):
                 for s in item["sources"]
             ):
                 failures.add("direct_returned_item_provenance_mismatch")
-        else:
-            returned_sources.update(ref["source_ids"])
-            # Proposals additionally carry their own per-item source spans.
-            if (
-                "sources" in item
-                and compare_source_spans(task, ref["source_ids"], item["sources"])[0]
-            ):
-                failures.add("consult_returned_item_provenance_mismatch")
-    if not direct:
-        # The full receipt includes adopted originals even when evidence is
-        # empty. Unretrieved memories impose no requirement on this receipt.
-        missing, _ = compare_source_spans(task, returned_sources, full)
-        if missing or any(
-            s not in full for s in terminal["publication"].get("evidence", [])
-        ):
+        elif not covers_item(item, ref, covered):
             failures.add("consult_returned_item_provenance_mismatch")
     return sorted(failures)
 
