@@ -5,14 +5,147 @@ import json
 import os
 import pathlib
 import re
-import shutil
 import subprocess
 import sys
 import tempfile
 import time
 import uuid
+from contextlib import ExitStack, contextmanager
 
-from run_case import digest, scratch_environment, process_identity, publish, verify_requests
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2]))
+from scripts import cleanup_scratch as scratch
+from spikes.helix.run_case import digest, scratch_environment, process_identity, publish, verify_requests
+
+
+def completed_unit(database, directory):
+    state = json.loads((directory / 'state.json').read_text())
+    owner = json.loads((database / '.akasha-case-owner.json').read_text())
+    runtime = state['runtime_id']
+    if (state['phase'] != 'completed' or not re.fullmatch('[0-9a-f]{32}', runtime)
+            or state['unit'] != 'akasha-case-' + runtime or owner['runtime_id'] != runtime
+            or owner['output'] != str(directory) or state['identity']['database'] != str(database)
+            or not isinstance(state['command'], list) or '--unit=' + state['unit'] not in state['command']):
+        raise ValueError('nested case needs reconciliation before database cleanup')
+    return state['unit']
+
+
+def launch(units, command, log, samples, unit=None):
+    units.append(None)  # An interrupted wait cannot attest that the controller returned.
+    try:
+        terminal = subprocess.run(command, stdout=log, stderr=subprocess.STDOUT)
+    except (FileNotFoundError, PermissionError):
+        units.pop()  # The launcher itself could not be executed.
+        raise
+    if terminal.returncode >= 0:
+        units[-1] = (unit, samples, terminal.returncode)
+    return terminal
+
+
+def service_slice():
+    group = subprocess.run(['systemctl', '--user', 'show', 'app.slice', '-p', 'ControlGroup', '--value'],
+                           check=True, capture_output=True, text=True, timeout=10).stdout.strip()
+    path = scratch.GROUPS / pathlib.Path(group).relative_to('/')
+    if path.name != 'app.slice' or path.resolve(strict=True) != path:
+        raise ValueError('invalid user service slice')
+    return path
+
+
+def check_services(database, units):
+    if None in units:
+        raise ValueError('launcher exit unknown')
+    if not units:
+        return
+    parent = service_slice()
+    for unit, samples, code in units:
+        nested = unit is None
+        if nested:
+            unit = completed_unit(database, samples.parent)
+        group = parent / (unit + '.service')
+        # --collect can remove the unit and clear ControlGroup before we query it.
+        # Only direct invocations pin app.slice before observer preflight.
+        try:
+            with samples.open() as stream:
+                start = json.loads(stream.readline())
+                child = json.loads(stream.readline())
+        except FileNotFoundError:
+            if nested or not code:
+                raise
+        else:
+            if start['event'] != 'start' or start['command'][1] != str(database):
+                raise ValueError('observer database changed')
+            if child['event'] in {'executable', 'executable_unobserved'}:
+                if child['cgroup'] != str(group):
+                    raise ValueError('observer service cgroup changed')
+            elif nested or not code or child['event'] != 'native_exit' or not child.get('spawn_error'):
+                raise ValueError('missing observer service identity')
+        status = subprocess.run(['systemctl', '--user', 'show', unit, '-p',
+                                 'ActiveState,ControlGroup,MainPID,ControlPID,Job'],
+                                check=True, capture_output=True, text=True, timeout=10)
+        fields = dict(line.split('=', 1) for line in status.stdout.splitlines())
+        if (fields['ActiveState'] not in {'inactive', 'failed'} or fields['Job']
+                or fields['MainPID'] != '0' or fields['ControlPID'] != '0'
+                or fields['ControlGroup'] not in {'', '/' + str(group.relative_to(scratch.GROUPS))}
+                or scratch.live_members(group)):
+            raise ValueError(f'{unit} has not stopped')
+
+
+def retire(path, parent_fd, owner_fd, units):
+    def verify_path():
+        if (scratch.identity(path.parent) != scratch.identity(parent_fd)
+                or scratch.identity(path.name, dir_fd=parent_fd) != scratch.identity(owner_fd)):
+            raise ValueError('diagnostic database directory changed')
+        scratch.private_directory(path)
+
+    verify_path()
+    check_services(path / 'database', units)
+    mount = scratch.active_mount(parent_fd)
+    # The creating controller still pins this private fixture and has reaped its
+    # launchers and checked every service. Never apply this to a deferred run.
+    refs = scratch.guard_consumers(path, mount, deferred=False, owner_fd=owner_fd)
+    for remove in (False, True):
+        verify_path()
+        scratch.tree(owner_fd, mount, os.fstat(parent_fd).st_dev, refs, remove)
+    verify_path()
+    os.rmdir(path.name, dir_fd=parent_fd)
+
+
+@contextmanager
+def diagnostic_database(output, units):
+    if 'AKASHA_SCRATCH_ROOT' in os.environ:
+        root = pathlib.Path(os.environ['AKASHA_SCRATCH_ROOT'])
+        scratch.private_directory(root, create=True)
+    else:
+        root = pathlib.Path(tempfile.gettempdir()).resolve(strict=True)
+    with ExitStack() as handles:
+        parent = os.open(root, scratch.DIRECTORY)
+        handles.callback(os.close, parent)
+        path = root / ('akasha-generation-workload-' + uuid.uuid4().hex)
+        os.mkdir(path.name, 0o700, dir_fd=parent)
+        outcome = dict(path=str(path), removed=False)
+        owner = failure = None
+        try:
+            owner = os.open(path.name, scratch.DIRECTORY, dir_fd=parent)
+            handles.callback(os.close, owner)
+            yield path
+        except BaseException as error:
+            failure = error
+            raise
+        finally:
+            try:
+                if owner is None:
+                    raise ValueError('diagnostic directory identity not pinned')
+                retire(path, parent, owner, units)
+                outcome['removed'] = True
+            except Exception as error:
+                outcome['reason'] = str(error)
+            try:
+                publish(output / 'cleanup.json', outcome)
+                if not outcome['removed']:
+                    raise RuntimeError(f'diagnostic database retained: {outcome}')
+            except Exception as error:
+                if failure is None:
+                    raise
+                failure.add_note(str(error))
 
 
 def main():
@@ -46,38 +179,37 @@ def main():
         corrections.write_text(json.dumps([dict(memory=1_000_016+i, scope=i, key=r['key'], body=r['body'], query_index=8+i) for i,r in enumerate(rows[16:])]))
     records, units = [], []
     started = time.monotonic()
-    temporary = pathlib.Path(tempfile.mkdtemp(prefix='akasha-generation-workload-'))
-    (temporary / 'OWNER').write_text('akasha-otsuge MVP-003 owned corpus import and database\n' if backend == 'fallback' else 'akasha-otsuge MVP-003 disposable generation workload database\n')
-    database = temporary / 'database'
-    observer = pathlib.Path(__file__).resolve().parents[1] / 'measure.py'
-    admission = dict(binary_sha256=digest(binary), harness_sha256=digest(__file__), source_sha256=digest(source), temporary_root=str(temporary), controller=process_identity(os.getpid()))
-    publish(output / 'admission.json', admission)
+    with diagnostic_database(output, units) as temporary:
+        (temporary / 'OWNER').write_text('akasha-otsuge MVP-003 owned corpus import and database\n' if backend == 'fallback' else 'akasha-otsuge MVP-003 disposable generation workload database\n')
+        database = temporary / 'database'
+        observer = pathlib.Path(__file__).resolve().parents[1] / 'measure.py'
+        admission = dict(binary_sha256=digest(binary), harness_sha256=digest(__file__), source_sha256=digest(source), temporary_root=str(temporary), controller=process_identity(os.getpid()))
+        publish(output / 'admission.json', admission)
 
-    def invoke(name, args):
-        unit = 'akasha-gen-work-' + uuid.uuid4().hex
-        units.append(unit)
-        command = ['systemd-run', '--user', '--quiet', '--wait', '--pipe', '--collect', '--unit='+unit, *scratch_environment(), '-p', 'MemoryMax=671088640', '-p', 'MemorySwapMax=0', '-p', 'RuntimeMaxSec=7200', '-p', 'Environment=AKASHA_SPIKE_PROFILE=low', '-p', 'Environment=AKASHA_SPIKE_DISK_RESERVE_BYTES=36212254720', sys.executable, str(observer), str(output / (name+'-memory.jsonl')), str(binary), str(database), *args]
-        if backend == 'fallback':
-            position = command.index(sys.executable)
-            command[position:position] = ['-p', 'LimitNOFILE=8192', '-p', 'Environment=LANCE_CPU_THREADS=2',
-                '-p', 'Environment=LANCE_FTS_NUM_SHARDS=1', '-p', 'Environment=LANCE_FTS_PARTITION_SIZE=32',
-                '-p', 'Environment=LANCE_DEFAULT_IO_BUFFER_SIZE=16777216', '-p', 'Environment=LANCE_SHUFFLE_BATCH_BYTES=16777216',
-                '-p', 'Environment=LANCE_SHUFFLE_MAX_PRELOADED_OFFSETS_BYTES=0']
-        publish(output / 'progress.json', dict(phase=name, completed=len(records), total=total, elapsed_s=time.monotonic()-started, child_progress=str(database / 'generation-1-catch-up.json')))
-        with (output / (name+'.log')).open('x') as log:
-            terminal = subprocess.run(command, stdout=log, stderr=subprocess.STDOUT)
-        record = dict(name=name, command=command, exit=terminal.returncode)
-        records.append(record)
-        publish(output / 'commands.json', records)
-        assert terminal.returncode == 0, (name, terminal.returncode)
-        return json.loads((output / (name+'.log')).read_text().splitlines()[-1])
+        def invoke(name, args):
+            unit = 'akasha-gen-work-' + uuid.uuid4().hex
+            samples = output / (name+'-memory.jsonl')
+            command = ['systemd-run', '--user', '--quiet', '--wait', '--pipe', '--collect', '--slice=app.slice', '--unit='+unit, *scratch_environment(), '-p', 'MemoryMax=671088640', '-p', 'MemorySwapMax=0', '-p', 'RuntimeMaxSec=7200', '-p', 'Environment=AKASHA_SPIKE_PROFILE=low', '-p', 'Environment=AKASHA_SPIKE_DISK_RESERVE_BYTES=36212254720', sys.executable, str(observer), str(samples), str(binary), str(database), *args]
+            if backend == 'fallback':
+                position = command.index(sys.executable)
+                command[position:position] = ['-p', 'LimitNOFILE=8192', '-p', 'Environment=LANCE_CPU_THREADS=2',
+                    '-p', 'Environment=LANCE_FTS_NUM_SHARDS=1', '-p', 'Environment=LANCE_FTS_PARTITION_SIZE=32',
+                    '-p', 'Environment=LANCE_DEFAULT_IO_BUFFER_SIZE=16777216', '-p', 'Environment=LANCE_SHUFFLE_BATCH_BYTES=16777216',
+                    '-p', 'Environment=LANCE_SHUFFLE_MAX_PRELOADED_OFFSETS_BYTES=0']
+            publish(output / 'progress.json', dict(phase=name, completed=len(records), total=total, elapsed_s=time.monotonic()-started, child_progress=str(database / 'generation-1-catch-up.json')))
+            with (output / (name+'.log')).open('x') as log:
+                terminal = launch(units, command, log, samples, unit)
+            record = dict(name=name, command=command, exit=terminal.returncode)
+            records.append(record)
+            publish(output / 'commands.json', records)
+            assert terminal.returncode == 0, (name, terminal.returncode)
+            return json.loads((output / (name+'.log')).read_text().splitlines()[-1])
 
-    def request(name, value):
-        path = output / (name+'.json')
-        path.write_text(json.dumps(value))
-        return invoke(name, ['--generation', str(path)])
+        def request(name, value):
+            path = output / (name+'.json')
+            path.write_text(json.dumps(value))
+            return invoke(name, ['--generation', str(path)])
 
-    try:
         invoke('load', ['--load', str(prepared), str(manifest)])
         invoke('seed-text', ['--oracle-seed-text', '4096'])
         request('begin', dict(op='begin_corpus', generation=1, bundle=bundle, manifest=str(manifest)))
@@ -117,9 +249,8 @@ reserve_bytes = 36212254720
 max_attempts = 1
 ''')
         with (output / 'case-controller.log').open('x') as log:
-            terminal = subprocess.run([sys.executable, str(pathlib.Path(__file__).with_name('run_case.py')), str(config)], stdout=log, stderr=subprocess.STDOUT)
-        if (output / 'case/state.json').exists():
-            units.append(json.loads((output / 'case/state.json').read_text())['unit'])
+            terminal = launch(units, [sys.executable, str(pathlib.Path(__file__).with_name('run_case.py')), str(config)],
+                              log, output / 'case/memory.jsonl')
         assert terminal.returncode == 0, ('case', terminal.returncode)
         state = json.loads((output / 'case/state.json').read_text())
         oracle = state['result']['content_oracle']
@@ -184,15 +315,9 @@ max_attempts = 1
             finally:
                 requests.write_bytes(original_requests)
             assert digest(requests) == state['result']['artifact_sha256']['runtime/requests.jsonl']
-        publish(output / 'result.json', dict(status='passed_diagnostic_only', binary_sha256=admission['binary_sha256'], commands=records, case=state['result'], rebuild_controls=rebuild_controls, seconds=time.monotonic()-started, not_tested=['full scale', '30-minute profiles', 'vectorized candidate corrections'] + ([] if rebuild else ['concurrent rebuild', 'corpus corrections'])))
-        publish(output / 'progress.json', dict(phase='completed', completed=total, total=total, elapsed_s=time.monotonic()-started, eta_s=0))
-        print(json.dumps(dict(status='passed', seconds=time.monotonic()-started)))
-    finally:
-        states = [subprocess.run(['systemctl', '--user', 'show', unit, '-p', 'ActiveState', '--value'], check=True, capture_output=True, text=True).stdout.strip() for unit in units]
-        if all(state in {'inactive', 'failed'} for state in states):
-            # Failed fixtures remain available for bounded diagnosis until explicitly collected.
-            if (output / 'result.json').exists():
-                shutil.rmtree(temporary)
+    publish(output / 'result.json', dict(status='passed_diagnostic_only', binary_sha256=admission['binary_sha256'], commands=records, case=state['result'], rebuild_controls=rebuild_controls, seconds=time.monotonic()-started, not_tested=['full scale', '30-minute profiles', 'vectorized candidate corrections'] + ([] if rebuild else ['concurrent rebuild', 'corpus corrections'])))
+    publish(output / 'progress.json', dict(phase='completed', completed=total, total=total, elapsed_s=time.monotonic()-started, eta_s=0))
+    print(json.dumps(dict(status='passed', seconds=time.monotonic()-started)))
 
 
 if __name__ == '__main__':

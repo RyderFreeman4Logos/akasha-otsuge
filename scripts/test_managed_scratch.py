@@ -287,6 +287,37 @@ with allocate(Path(sys.argv[1]), Path(sys.argv[2])) as (payload, release):
             self.assertIn("hidden /proc/123/fd", self.check(payload, apply=True)["reason"])
         self.assertTrue((payload / "data").exists())
 
+    def test_visible_btrfs_locks_and_maps_protect_files_with_closed_or_hidden_fds(self):
+        dev = self.base.stat().st_dev
+        minor = 26 if dev != os.makedev(0, 26) else 27
+        mount = scratch.Mount("1", f"0:{minor}", Path("/"), Path("/"), "btrfs", "")
+        proc = Path("/proc") / str(os.getpid())
+        locks = (f"1: FLOCK ADVISORY WRITE 123 00:{minor:02x}:101 0 EOF\n"
+                 f"2: POSIX ADVISORY READ 456 {os.major(dev):x}:{os.minor(dev):x}:102 0 EOF\n"
+                 f"3: FLOCK ADVISORY WRITE 789 {os.major(dev) + 1:x}:{minor:02x}:103 0 EOF\n")
+        maps = (f"1000-2000 r--p 00000000 00:{minor:02x} 201 /sample one\n"
+                f"2000-3000 r--p 00000000 {os.major(dev):x}:{os.minor(dev):x} 202 /sample two\n"
+                f"3000-4000 r--p 00000000 {os.major(dev) + 1:x}:{minor:02x} 203 /other\n").encode()
+        read_text = Path.read_text
+
+        def read(path, **kwargs):
+            return locks if path == Path("/proc/locks") else read_text(path, **kwargs)
+
+        with patch.object(Path, "read_text", read), patch.object(Path, "glob", return_value=[proc]), \
+                patch.object(scratch, "mountinfo", return_value=[]), patch.object(Path, "read_bytes", return_value=maps) as table, \
+                patch.object(scratch, "descriptor_inodes", return_value=[]) as descriptors:
+            for error in (None, PermissionError):
+                descriptors.side_effect = error
+                self.assertEqual(scratch.guard_consumers(self.base, mount, deferred=False), {101, 102, 201, 202})
+                other = mount._replace(fstype="ext4")
+                self.assertEqual(scratch.guard_consumers(self.base, other, deferred=False), {102, 202})
+            table.side_effect = PermissionError
+            descriptors.side_effect = None
+            descriptors.return_value = [301]
+            self.assertEqual(scratch.guard_consumers(self.base, mount, deferred=False), {101, 102, 301})
+            with self.assertRaisesRegex(ValueError, "cannot inspect process mappings"):
+                scratch.guard_consumers(self.base, mount, deferred=True)
+
     def test_nested_btrfs_subvolume_retains_whole_payload(self):
         if not shutil.which("btrfs"):
             self.skipTest("btrfs utility unavailable")
