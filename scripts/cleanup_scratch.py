@@ -224,6 +224,22 @@ def mount_id(fd):
     raise ValueError("cannot establish mount identity")
 
 
+def pin_empty(path, parent_fd, handles):
+    """Do not adopt an existing tree swapped in between mkdir and open."""
+    fd = os.open(path.name, DIRECTORY, dir_fd=parent_fd)
+    handles.callback(os.close, fd)
+    info = os.fstat(fd)
+    if (info.st_uid != os.getuid() or info.st_mode & 0o077
+            or info.st_dev != os.fstat(parent_fd).st_dev or mount_id(fd) != mount_id(parent_fd)
+            or identity(path.parent) != identity(parent_fd)
+            or identity(path.name, dir_fd=parent_fd) != identity(fd)):
+        raise ValueError(f"new scratch directory identity changed: {path}")
+    with os.scandir(fd) as entries:
+        if next(entries, None) is not None:
+            raise ValueError(f"expected an empty scratch directory: {path}")
+    return fd
+
+
 def tree(fd, mount, device, refs, remove):
     # Pin every directory before descent. A bind mount added after preflight
     # must not make deletion walk into a different tree.
@@ -232,6 +248,8 @@ def tree(fd, mount, device, refs, remove):
         raise ValueError("refusing a mount boundary or possible Btrfs subvolume")
     if info.st_ino in refs:
         raise ValueError("scratch directory is in use")
+    # On Btrfs a pinned directory can retain its opening view until rewound.
+    os.lseek(fd, 0, os.SEEK_SET)
     entries = os.listdir(fd)
     if entries and (os.fstatvfs(fd).f_flag & os.ST_RDONLY or not os.access(".", os.W_OK | os.X_OK, dir_fd=fd, effective_ids=True)):
         raise ValueError("scratch directory is not writable")
@@ -355,13 +373,29 @@ def allocate(receipt, cgroup):
     lease = registry / (name + ".json")
     lease_fd = os.open(lease, os.O_CREAT | os.O_EXCL | os.O_RDWR | os.O_NOFOLLOW, 0o600)
     with os.fdopen(lease_fd, "w+") as lock, ExitStack() as handles, ExitStack() as rollback:
-        rollback.callback(lease.unlink)
+        owner_fd = None
+
+        @rollback.push
+        def undo_registration(_kind, failure, _traceback):
+            try:
+                if owner_fd is not None:
+                    if identity(name, dir_fd=parent_fd) != identity(owner_fd):
+                        raise ValueError(f"scratch directory changed: {payload}")
+                    os.rmdir(name, dir_fd=parent_fd)
+                if identity(lease) != identity(lock.fileno()):
+                    raise ValueError(f"scratch lease changed: {lease}")
+                lease.unlink()
+            except (ValueError, OSError) as error:
+                if failure is None:
+                    raise
+                failure.add_note(f"scratch rollback incomplete: {error}")
+
         fcntl.flock(lock, fcntl.LOCK_EX)
         payload = root / name
-        payload.mkdir(mode=0o700)
-        rollback.callback(payload.rmdir)
-        owner_fd = os.open(payload, DIRECTORY)
-        handles.callback(os.close, owner_fd)
+        parent_fd = os.open(root, DIRECTORY)
+        handles.callback(os.close, parent_fd)
+        os.mkdir(name, 0o700, dir_fd=parent_fd)
+        owner_fd = pin_empty(payload, parent_fd, handles)
         token = uuid.uuid4().hex
         try:
             os.setxattr(owner_fd, REGISTRATION, token.encode("ascii"), os.XATTR_CREATE)

@@ -121,11 +121,10 @@ def diagnostic_database(output, units):
         handles.callback(os.close, parent)
         path = root / ('akasha-generation-workload-' + uuid.uuid4().hex)
         os.mkdir(path.name, 0o700, dir_fd=parent)
-        outcome = dict(path=str(path), removed=False)
+        outcome = dict(path=str(path), removed=False, removal_persistence_confirmed=False)
         owner = failure = None
         try:
-            owner = os.open(path.name, scratch.DIRECTORY, dir_fd=parent)
-            handles.callback(os.close, owner)
+            owner = scratch.pin_empty(path, parent, handles)
             yield path
         except BaseException as error:
             failure = error
@@ -136,12 +135,17 @@ def diagnostic_database(output, units):
                     raise ValueError('diagnostic directory identity not pinned')
                 retire(path, parent, owner, units)
                 outcome['removed'] = True
+                # The receipt may be on another filesystem. Persist the removal here first.
+                os.fsync(parent)
+                outcome['removal_persistence_confirmed'] = True
             except Exception as error:
                 outcome['reason'] = str(error)
             try:
                 publish(output / 'cleanup.json', outcome)
                 if not outcome['removed']:
                     raise RuntimeError(f'diagnostic database retained: {outcome}')
+                if not outcome['removal_persistence_confirmed']:
+                    raise RuntimeError(f'diagnostic database removed, persistence unconfirmed: {outcome}')
             except Exception as error:
                 if failure is None:
                     raise

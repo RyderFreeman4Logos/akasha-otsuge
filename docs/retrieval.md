@@ -152,10 +152,11 @@ Memory revision references in their stored order. An empty array means
 `not_required`. Ordinary incremental syncs retain the individual completion keys.
 
 The bulk writer appends first revisions in bounded native batches. After reopen,
-each table checks its native revision column for unpublished rows when the writer
-first reaches a Memory revision that has not been superseded. Metadata-only
-windows leave that check pending. Replay uses keyed merges when it could
-encounter an unpublished row. Updates retain keyed replacement semantics.
+each table checks for unpublished rows before it can append or skip deletion of
+an excluded first revision. Metadata-only windows leave that check pending.
+If a window first needs to update or remove a row, the writer can use keyed
+merges for the whole window without scanning the revision column. Replay also
+uses keyed merges when it could encounter an unpublished row.
 The public lexical table builds FTS before exposing its first checkpoint.
 A private rebuild can defer lexical indexing until the target. For large
 candidates it builds the key, scope, and full-text indexes in groups of Lance
