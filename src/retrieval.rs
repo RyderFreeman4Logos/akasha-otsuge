@@ -1080,9 +1080,7 @@ impl Index {
         let end = mode.end(before, target);
         let mut changed = false;
         let mut completions = CompletionLedger::new(mode.bulk());
-        let mut pending = mode
-            .batch(&self.table, self.owner.budget_mib, before, authorize)
-            .await?;
+        let mut pending = NativeBatch::new(self.owner.budget_mib);
         for seq in before + 1..=end {
             if (seq - before).is_multiple_of(32) {
                 mode.check()?;
@@ -1110,6 +1108,8 @@ impl Index {
                 if outcome == "superseded" {
                     continue;
                 }
+                mode.prepare_batch(&mut pending, &self.table, before, authorize)
+                    .await?;
                 if let Some(memory) = memory {
                     pending.append_only &= memory.previous.is_none();
                     let body = format!(

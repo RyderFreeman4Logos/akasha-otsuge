@@ -151,9 +151,11 @@ corresponds to outbox sequence `first + i`. Its values follow that transaction's
 Memory revision references in their stored order. An empty array means
 `not_required`. Ordinary incremental syncs retain the individual completion keys.
 
-The bulk writer appends first revisions in bounded native batches. On reopen it
-checks the native revision column for unpublished rows and uses keyed merges
-when replay could encounter one. Updates retain keyed replacement semantics.
+The bulk writer appends first revisions in bounded native batches. After reopen,
+each table checks its native revision column for unpublished rows when the writer
+first reaches a Memory revision that has not been superseded. Metadata-only
+windows leave that check pending. Replay uses keyed merges when it could
+encounter an unpublished row. Updates retain keyed replacement semantics.
 The public lexical table builds FTS before exposing its first checkpoint.
 A private rebuild can defer lexical indexing until the target. For large
 candidates it builds the key, scope, and full-text indexes in groups of Lance

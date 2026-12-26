@@ -618,6 +618,19 @@ async fn bulk_rechecks_the_lease_at_publication_and_recovers_in_the_same_writer(
     );
     assert_eq!(status(&store).unwrap().lexical_watermark, 0);
     assert_eq!(index.table.count_rows(None).await.unwrap(), 1);
+    // The source-only prefix cannot certify the unpublished native row as safe to append.
+    let prefix = index
+        .sync_window(&store, target - 1, 1, &mut mode, &|| Ok(()))
+        .await
+        .unwrap();
+    assert_eq!(prefix.lexical_watermark, target - 1);
+    assert!(matches!(
+        mode,
+        SyncMode::Bulk {
+            native_ceiling: None,
+            ..
+        }
+    ));
     let progress = index
         .sync_window(&store, target, 1, &mut mode, &|| Ok(()))
         .await
@@ -628,12 +641,27 @@ async fn bulk_rechecks_the_lease_at_publication_and_recovers_in_the_same_writer(
     );
     // A short published range (also possible at the Memory-outcome limit) must
     // permit subsequent disjoint appends at its true watermark.
-    assert!(
-        mode.batch(&index.table, index.budget_mib, target, &|| Ok(()))
-            .await
-            .unwrap()
-            .append_only
-    );
+    let mut batch = NativeBatch::new(index.budget_mib);
+    mode.prepare_batch(&mut batch, &index.table, target, &|| Ok(()))
+        .await
+        .unwrap();
+    assert!(batch.append_only);
+
+    let old = memory(&store, "partial", "old update", Some(target)).await;
+    memory(&store, "partial", "new update", Some(old)).await;
+    let mut mode = SyncMode::for_backlog(2048, false, &|| Ok(()));
+    let skipped = index
+        .sync_window(&store, old, 1, &mut mode, &|| Ok(()))
+        .await
+        .unwrap();
+    assert_eq!(skipped.lexical_watermark, old);
+    assert!(matches!(
+        mode,
+        SyncMode::Bulk {
+            native_ceiling: None,
+            ..
+        }
+    ));
     drop(index);
     store.close().await.unwrap();
 }
