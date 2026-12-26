@@ -770,6 +770,8 @@ async def close_observers(host, state, readers):
     for error in (*stopped, *diagnostics):
         if isinstance(error, BaseException):
             raise error
+    if state is not None and state.returncode != 0:
+        raise RuntimeError(f"reference observer exited with {state.returncode}")
 
 
 def main():

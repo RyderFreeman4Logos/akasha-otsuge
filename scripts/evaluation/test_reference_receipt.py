@@ -558,6 +558,22 @@ class ReceiptTests(unittest.TestCase):
 
         asyncio.run(check())
 
+    def test_observer_failure_after_the_last_frame_is_not_clean_shutdown(self):
+        async def check():
+            observer = await asyncio.create_subprocess_exec(
+                sys.executable,
+                "-c",
+                "import sys; print('ready', flush=True); sys.stdin.read(); sys.exit(101)",
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                start_new_session=True,
+            )
+            self.assertEqual(await observer.stdout.readline(), b"ready\n")
+            with self.assertRaisesRegex(RuntimeError, "observer.*101"):
+                await driver.close_observers(None, observer, ())
+
+        asyncio.run(check())
+
     def test_already_exited_group_at_final_shutdown_signal(self):
         async def check():
             stdout = asyncio.StreamReader()

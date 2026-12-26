@@ -814,8 +814,12 @@ class PublicResults(unittest.TestCase):
                 native_import={
                     "binary_sha256": "import",
                     "compiled_library_commit": BASE,
+                    "exit_code": 0,
+                    "refused_revisions": [],
                 },
+                episode_input_sha256=plan(self.task)["subject_sha256"],
                 registered_input_sha256=plan(self.task)["subject_sha256"],
+                private_scratch_removed=True,
                 model_turn_accepted=False,
                 model_turn_submitted=False,
             )
@@ -824,6 +828,25 @@ class PublicResults(unittest.TestCase):
                 status(target, self.task, "direct", BASE, "preflight", pins),
                 PREFLIGHT["direct"],
             )
+            for change in (
+                {"cleanup_failure": {"class": "TimeoutError"}},
+                {"private_scratch_removed": False},
+                {"submission_pending": True},
+                {"failure": {"class": "RuntimeError"}},
+                {"episode_input_sha256": "other"},
+                {"native_import": {**row["native_import"], "exit_code": 1}},
+                {
+                    "native_import": {
+                        **row["native_import"],
+                        "refused_revisions": [{"revision": 1}],
+                    }
+                },
+            ):
+                with self.subTest(change=change):
+                    target.write_text(json.dumps({**row, **change}))
+                    with self.assertRaises(ValueError):
+                        status(target, self.task, "direct", BASE, "preflight", pins)
+            target.write_text(json.dumps(row))
             for changed in (
                 {**pins, "codex": "different"},
                 {
@@ -855,6 +878,14 @@ class PublicResults(unittest.TestCase):
             target.write_text(json.dumps(row))
             checks = (target, self.task, "direct", BASE, "model", pins)
             self.assertEqual(status(*checks, "a" * 64), row["status"])
+            subscription = {**row, "auth": {"type": "chatgpt"}}
+            del subscription["api_key_sha256"]
+            target.write_text(json.dumps(subscription))
+            self.assertEqual(status(*checks), row["status"])
+            target.write_text(json.dumps({**subscription, "submission_pending": True}))
+            with self.assertRaisesRegex(ValueError, "unresolved"):
+                status(*checks)
+            target.write_text(json.dumps(row))
             for pin in (None, "b" * 64):
                 with self.assertRaisesRegex(ValueError, "credential mismatch"):
                     status(*checks, pin)
