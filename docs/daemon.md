@@ -172,14 +172,15 @@ The current concurrency cap is checked while claiming a queued job under that
 same boundary; lowering it allows existing jobs to drain without admitting extra
 work from a stale scheduling decision.
 
-With at least two slots, a running ordinary search can share capacity with
-waiting captures. When another ordinary search would take the last slot, it
-can yield to captures already admitted when the scheduler first considers the
-oldest waiting search for that slot. An empty set stays empty. Later captures
+With one slot, an ordinary search can yield to captures already waiting when
+the scheduler first considers that search for the free slot. With two or more
+slots, this rule applies to the last slot when a search is already running.
+The eligible set for a search cannot grow. An empty set stays empty. Later captures
 wait behind that search, including after a cancellation or a concurrency change.
 A search that temporarily cannot run keeps its eligible captures. Another
 search can still share a slot with captures already waiting for its turn.
-On restart the scheduler determines eligible captures from the recovered queue.
+The same process keeps those turns across a storage reopen after a budget change.
+On process restart the scheduler determines eligible captures from the recovered queue.
 Capture promotion preserves an earlier queued maintenance, model, or other job.
 After transient pressure clears, an ordinary search can resume in queue order.
 Existing workers keep their slots until they finish.

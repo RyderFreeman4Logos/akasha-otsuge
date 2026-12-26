@@ -1824,9 +1824,10 @@ async fn constrained_wide_ann_routes_only_fully_indexed_sparse_scopes() {
         for (is_first, requested, key) in [(true, scope(), &first), (false, other.clone(), &second)]
         {
             let filter = format!("scope = '{key}'");
-            let grouped = vector::segments::search(&old, &query, &filter, 8, &|| Ok(()))
-                .await
-                .unwrap();
+            let grouped =
+                vector::segments::search(&old, &query, &filter, 8, &mut Vec::new(), &|| Ok(()))
+                    .await
+                    .unwrap();
             let sparse = (0..ROWS).filter(|&i| in_first(i) == is_first).count() <= ROWS / 4;
             assert_eq!(
                 grouped.is_none(),
@@ -1868,7 +1869,7 @@ async fn constrained_wide_ann_routes_only_fully_indexed_sparse_scopes() {
         let filter = format!("scope = '{first}'");
         let current = table.dataset().unwrap().get().await.unwrap();
         assert_eq!(
-            vector::segments::search(&current, &query, &filter, 8, &|| Ok(()))
+            vector::segments::search(&current, &query, &filter, 8, &mut Vec::new(), &|| Ok(()))
                 .await
                 .unwrap()
                 .unwrap(),
@@ -1878,7 +1879,7 @@ async fn constrained_wide_ann_routes_only_fully_indexed_sparse_scopes() {
             index.search(&query, &scope(), 8, || Ok(())).await.unwrap(),
             oracle(ROWS + 1, true)
         );
-        // Cycling file metadata must not evict the ordinary scan's snapshot ranking.
+        // Both the ordinary scan and the grouped scan cache the final snapshot ranking.
         current.session().file_metadata_cache().clear().await;
         for _ in 0..2 {
             assert_eq!(scans(), before_append_read + usize::from(budget == 2048));
@@ -1888,9 +1889,13 @@ async fn constrained_wide_ann_routes_only_fully_indexed_sparse_scopes() {
             );
         }
         assert_eq!(scans(), before_append_read + usize::from(budget == 2048));
-        assert_eq!(projections(), if budget == 2048 { 3 } else { 1 });
+        assert_eq!(
+            projections(),
+            3,
+            "both repeated reads must reproject the winners"
+        );
         assert!(
-            vector::segments::search(&old, &query, &filter, 8, &|| Ok(()))
+            vector::segments::search(&old, &query, &filter, 8, &mut Vec::new(), &|| Ok(()))
                 .await
                 .unwrap()
                 .is_none()
@@ -2023,7 +2028,7 @@ async fn segmented_ann_preserves_unindexed_rows_and_snapshot_during_native_updat
     let filter = format!("scope = '{key}'");
     // Three ANN groups, tail discovery, one flat group, then the final row fetch.
     let checkpoints = std::cell::Cell::new(0);
-    let grouped = vector::segments::search(&previous, &query, &filter, 8, &|| {
+    let grouped = vector::segments::search(&previous, &query, &filter, 8, &mut Vec::new(), &|| {
         checkpoints.set(checkpoints.get() + 1);
         Ok(())
     })
@@ -2035,16 +2040,17 @@ async fn segmented_ann_preserves_unindexed_rows_and_snapshot_during_native_updat
     assert!(checkpoints.get() >= 4 * 3 + 3);
     for (stop, code) in [(2, "CANCELLED"), (5, "WORKFLOW_TIMEOUT")] {
         let calls = std::cell::Cell::new(0);
-        let stopped = vector::segments::search(&previous, &query, &filter, 8, &|| {
-            calls.set(calls.get() + 1);
-            if calls.get() == stop {
-                Err(error(code))
-            } else {
-                Ok(())
-            }
-        })
-        .await
-        .unwrap_err();
+        let stopped =
+            vector::segments::search(&previous, &query, &filter, 8, &mut Vec::new(), &|| {
+                calls.set(calls.get() + 1);
+                if calls.get() == stop {
+                    Err(error(code))
+                } else {
+                    Ok(())
+                }
+            })
+            .await
+            .unwrap_err();
         assert_eq!(stopped.code, code);
         assert_eq!(calls.get(), stop);
     }
@@ -2062,7 +2068,14 @@ async fn segmented_ann_preserves_unindexed_rows_and_snapshot_during_native_updat
     let stopped = PROJECTED_ROWS
         .scope(
             std::cell::Cell::new(0),
-            vector::segments::search(&previous, &query, &filter, 8, &after_projection),
+            vector::segments::search(
+                &previous,
+                &query,
+                &filter,
+                8,
+                &mut Vec::new(),
+                &after_projection,
+            ),
         )
         .await
         .unwrap_err();
@@ -2132,7 +2145,7 @@ async fn segmented_ann_preserves_unindexed_rows_and_snapshot_during_native_updat
     drop(old_generation);
     drop(high);
     let old_query = async {
-        vector::segments::search(&previous, &query, &filter, 8, &|| Ok(()))
+        vector::segments::search(&previous, &query, &filter, 8, &mut Vec::new(), &|| Ok(()))
             .await
             .unwrap()
             .unwrap()
@@ -2156,7 +2169,7 @@ async fn segmented_ann_preserves_unindexed_rows_and_snapshot_during_native_updat
     assert_eq!(old, hits(294, &[]));
     assert!(table.version().await.unwrap() > previous_version);
     assert_eq!(
-        vector::segments::search(&previous, &query, &filter, 8, &|| Ok(()))
+        vector::segments::search(&previous, &query, &filter, 8, &mut Vec::new(), &|| Ok(()))
             .await
             .unwrap()
             .unwrap(),

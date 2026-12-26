@@ -705,25 +705,26 @@ impl VectorIndex {
             authorize()?;
             return result;
         }
-        if self.group_search
-            && let Some(rows) =
-                segments::search(&dataset, vector, &filter, limit, &authorize).await?
-        {
-            return Ok(rows);
-        }
-        #[cfg(test)]
-        self.ordinary_scans
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let stream = nearest(&table)?.with_row_id().execute().await;
-        authorize()?;
         let mut ids = Vec::new();
-        let result = candidates(
-            stream.map_err(index_error)?,
-            limit,
-            &authorize,
-            Some(&mut ids),
-        )
-        .await?;
+        let result = if self.group_search
+            && let Some(rows) =
+                segments::search(&dataset, vector, &filter, limit, &mut ids, &authorize).await?
+        {
+            rows
+        } else {
+            #[cfg(test)]
+            self.ordinary_scans
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let stream = nearest(&table)?.with_row_id().execute().await;
+            authorize()?;
+            candidates(
+                stream.map_err(index_error)?,
+                limit,
+                &authorize,
+                Some(&mut ids),
+            )
+            .await?
+        };
         if !ids.is_empty() {
             cache
                 .insert_with_key(

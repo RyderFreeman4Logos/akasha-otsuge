@@ -774,7 +774,16 @@ pub async fn run(
             .await
             .map_err(|_| Error("CGROUP_ENROLLMENT_UNCONFIRMED"))?,
     );
-    let service = open_service(config, config_path, profile, None, resources, 0).await?;
+    let service = open_service(
+        config,
+        config_path,
+        profile,
+        None,
+        resources,
+        0,
+        jobs::JobAdmission::default(),
+    )
+    .await?;
     serve(service, || listener.accept()).await
 }
 
@@ -785,6 +794,7 @@ async fn open_service(
     last_config: Option<(String, serde_json::Value)>,
     resources: Arc<resources::Resources>,
     index_epoch: u64,
+    admission: jobs::JobAdmission,
 ) -> Result<Arc<Service>> {
     let reconcile_input = last_config.is_none();
     resources
@@ -812,7 +822,7 @@ async fn open_service(
         config: manager,
         config_path,
         profile,
-        admission: Mutex::default(),
+        admission: Mutex::new(admission),
         operations: Mutex::new(JoinSet::new()),
         last_config: Mutex::new(last_config),
         stop: Notify::new(),
@@ -863,6 +873,34 @@ async fn open_service(
         service.close(Err(error)).await?;
     }
     Ok(service)
+}
+
+async fn reopen_service(service: Arc<Service>) -> Result<Arc<Service>> {
+    let config = service.config.pin().resolved().clone();
+    let path = service.config_path.clone();
+    let profile = service.profile.clone();
+    let last_config = service.last_config.lock().await.clone();
+    let resources = service.resources.clone();
+    let index_epoch = service
+        .index_epoch
+        .load(std::sync::atomic::Ordering::Acquire);
+    let admission = std::mem::take(&mut *service.admission.lock().await);
+    drop(service);
+    // Native initialization and filesystem sync must not block the listener runtime.
+    let runtime = tokio::runtime::Handle::current();
+    tokio::task::spawn_blocking(move || {
+        runtime.block_on(open_service(
+            config,
+            path,
+            profile,
+            last_config,
+            resources,
+            index_epoch,
+            admission,
+        ))
+    })
+    .await
+    .map_err(|_| Error("JOB_ERROR"))?
 }
 
 async fn serve<A, F>(mut service: Arc<Service>, mut accept: A) -> Result<()>
@@ -969,30 +1007,7 @@ where
             {
                 return Ok(None);
             }
-            let config = service.config.pin().resolved().clone();
-            let path = service.config_path.clone();
-            let profile = service.profile.clone();
-            let last_config = service.last_config.lock().await.clone();
-            let resources = service.resources.clone();
-            let index_epoch = service
-                .index_epoch
-                .load(std::sync::atomic::Ordering::Acquire);
-            drop(service);
-            // Native initialization and filesystem sync must not block the listener runtime.
-            let runtime = tokio::runtime::Handle::current();
-            tokio::task::spawn_blocking(move || {
-                runtime.block_on(open_service(
-                    config,
-                    path,
-                    profile,
-                    last_config,
-                    resources,
-                    index_epoch,
-                ))
-            })
-            .await
-            .map_err(|_| Error("JOB_ERROR"))?
-            .map(Some)
+            reopen_service(service).await.map(Some)
         };
         tokio::pin!(transition);
         let (next, accepting) = loop {

@@ -23,6 +23,7 @@ pub(in crate::retrieval) async fn search(
     query: &[f32],
     filter: &str,
     limit: usize,
+    row_ids: &mut Vec<u64>,
     authorize: &impl Fn() -> Result<()>,
 ) -> Result<Option<Vec<(String, u64)>>> {
     let column = dataset.schema().field_id("vector").map_err(index_error)? as u32;
@@ -154,9 +155,9 @@ pub(in crate::retrieval) async fn search(
     if best.is_empty() {
         return Ok(Some(Vec::new()));
     }
-    let row_ids: Vec<_> = best.into_iter().map(|(_, id)| id).collect();
+    *row_ids = best.into_iter().map(|(_, id)| id).collect();
     authorize()?;
-    let result = super::super::ranking::project(dataset, &row_ids, limit).await;
+    let result = super::super::ranking::project(dataset, row_ids, limit).await;
     #[cfg(test)]
     if let Ok(rows) = &result {
         let _ = PROJECTED_ROWS.try_with(|count| count.set(rows.len()));

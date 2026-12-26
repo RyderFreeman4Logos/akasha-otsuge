@@ -120,6 +120,7 @@ pub async fn run() -> Result<()> {
         None,
         Arc::new(resources::Resources::open().await?),
         0,
+        Default::default(),
     )
     .await?;
     let gen_id = service.config.pin().generation();
