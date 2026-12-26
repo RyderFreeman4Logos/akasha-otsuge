@@ -107,9 +107,15 @@ Queries outside the active vector generation's selection use lexical results
 and report `vector_scope_excluded` without sending the query for embedding.
 The selection is an indexing boundary; existing read permissions still apply.
 
-Every candidate is checked against the current authoritative Memory revision,
-scope, lifecycle, current read grant and validity window. Stale physical rows do
-not make retired or corrected records current. Publication rechecks the selected
+Search takes candidates in fused rank order, up to `max_candidates`. It checks
+each against the current authoritative Memory revision, scope, lifecycle, read
+grant and validity window. Without a reranker, it stops fetching candidates
+once rules and distinct valid hits fill `top_k`. This leaves any read errors
+in the unvisited tail undetected by that search. With a reranker, search
+checks the entire bounded ranking before sending eligible candidates for scoring.
+
+Stale physical rows cannot make retired or corrected records current.
+Publication rechecks the selected
 revisions, all evidence/approval spans, permissions and wall-clock validity.
 Permission changes during a provider call can therefore fail the job without
 publishing its old output. Historical views remain available through the

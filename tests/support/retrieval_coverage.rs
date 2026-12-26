@@ -83,7 +83,7 @@ fn build(daemon: &Daemon, id: &str) -> Value {
     job["result"].clone()
 }
 
-fn search(daemon: &Daemon, project: &str, id: &str) -> Value {
+pub(super) fn search(daemon: &Daemon, project: &str, id: &str) -> Value {
     let file = daemon.root.join("scope.json");
     std::fs::write(&file, serde_json::to_vec(&scope(project)).unwrap()).unwrap();
     daemon.cli(&[
@@ -97,6 +97,69 @@ fn search(daemon: &Daemon, project: &str, id: &str) -> Value {
     let job = finished(daemon, id);
     assert_eq!(job["state"], "succeeded", "{job}");
     serde_json::from_str(job["result"]["output"].as_str().unwrap()).unwrap()
+}
+
+#[test]
+fn top_one_skips_expired_hits_and_allows_the_reranker_to_promote_the_tail() {
+    let mut daemon = Daemon::new();
+    // Four-token bodies contain the query four times, twice and once.
+    // The reranker sees only claims and prefers the last valid document.
+    seed_records_with(
+        &daemon,
+        &[
+            ("expired", Some("alpha"), "offline offline offline offline"),
+            ("first", Some("alpha"), "local mode"),
+            ("last", Some("alpha"), "offline without a connection"),
+        ],
+        1,
+        |draft| {
+            draft.rationale.clear();
+            if draft.claim == "local mode" {
+                draft.rationale = "offline offline".into();
+            } else if draft.claim.starts_with("offline offline") {
+                draft.valid_until_ms = Some(1);
+            }
+        },
+    );
+    daemon.configure("[retrieval]\ntop_k=1\nmax_candidates=1");
+    daemon.start();
+    assert_eq!(build(&daemon, "rank-build")["indexed_rows"], 3);
+    let limited = search(&daemon, "alpha", "rank-first-only");
+    assert_eq!(limited["items"], json!([]), "{limited}");
+
+    daemon.configure("[retrieval]\ntop_k=1");
+    daemon.cli(&["config", "reload"]);
+    let plain = search(&daemon, "alpha", "rank-first-valid");
+    assert_eq!(plain["coverage"]["complete"], true, "{plain}");
+    assert_eq!(plain["items"].as_array().unwrap().len(), 1, "{plain}");
+    assert_eq!(
+        plain["items"][0]["memory"]["revision"]["key"]["id"],
+        "first"
+    );
+
+    let endpoint = super::super::model_tests::Endpoint::retrieval();
+    daemon.configure(&format!(
+        "[retrieval]\ntop_k=1\nreranker='rank'\n[models.rank]\nkind='reranker'\nendpoint={:?}\nmodel='ranking'\nlocal=true\ntimeout='2s'",
+        endpoint.address
+    ));
+    daemon.cli(&["config", "reload"]);
+    let ranked = search(&daemon, "alpha", "rank-promoted");
+    assert_eq!(ranked["mode"], "keyword_reranked", "{ranked}");
+    assert_eq!(ranked["items"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        ranked["items"][0]["memory"]["revision"]["key"]["id"],
+        "last"
+    );
+    let calls = endpoint.requests.lock().unwrap();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].0, "/v1/rerank");
+    assert_eq!(
+        calls[0].1["documents"],
+        json!(["local mode", "offline without a connection"])
+    );
+    drop(calls);
+    daemon.cli(&["daemon", "stop"]);
+    daemon.wait();
 }
 
 #[test]

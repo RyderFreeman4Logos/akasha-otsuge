@@ -5,7 +5,7 @@ fn applicable_rules_survive_query_mismatch_but_never_widen_a_read_grant() {
     let endpoint = super::super::model_tests::Endpoint::retrieval();
     let mut daemon = Daemon::new();
     seed(&daemon);
-    daemon.configure(&format!("[retrieval]\nreranker='rank'\n[models.rank]\nkind='reranker'\nendpoint={:?}\nmodel='ranking'\nlocal=true\ntimeout='15s'", endpoint.address));
+    daemon.configure("[retrieval]\ntop_k=1");
     let config = resolve(
         "",
         None,
@@ -107,6 +107,18 @@ fn applicable_rules_survive_query_mismatch_but_never_widen_a_read_grant() {
     daemon.start();
     daemon.cli(&["index", "sync", "--idempotency-key", "build-rules"]);
     assert_eq!(finished(&daemon, "build-rules")["state"], "succeeded");
+    let capped = super::coverage::search(&daemon, "alpha", "rules-capped");
+    assert_eq!(capped["rules"].as_array().unwrap().len(), 1, "{capped}");
+    assert_eq!(capped["items"], json!([]));
+    assert!(
+        capped["coverage"]["gaps"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("rule_budget"))
+    );
+
+    daemon.configure(&format!("[retrieval]\nreranker='rank'\n[models.rank]\nkind='reranker'\nendpoint={:?}\nmodel='ranking'\nlocal=true\ntimeout='15s'", endpoint.address));
+    daemon.cli(&["config", "reload"]);
     daemon.cli(&[
         "search",
         "离线",

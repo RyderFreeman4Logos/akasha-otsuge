@@ -49,6 +49,18 @@ requesting `historical_semantic` returns `HISTORICAL_SEMANTIC_UNSUPPORTED`.
 
 ## Record time and live permissions
 
+Current memory lookups can reuse a store-local copy of the latest revision and
+adoption head. The writer evicts every changed key before committing, including
+when the caller may lose the response. If a native write is still unresolved
+after the writer releases its lease, these reads return `COMMIT_RESULT_UNKNOWN`
+until that write is reconciled. Each lookup still checks the current
+grant and scope, resolves adoption separately from pending proposals, and
+reports the current validation sequence. Historical adoption uses the requested
+read point. Immutable commit clocks can be reused across lookups. Storage
+reserves 2 MiB of its block-cache budget for charged head data, or 16 MiB
+when the runtime budget is at least 2,048 MiB. Another 1 MiB from the same
+budget covers up to 2,048 commit clocks.
+
 Each commit now stores one immutable `clock/{seq}` observation in the same native
 transaction. `TimedMemory.recorded_at_ms` is this system-clock millisecond value,
 distinct from original event time, observed source time and optional reality

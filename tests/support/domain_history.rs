@@ -317,6 +317,9 @@ async fn as_of_separates_known_state_from_reality_time_and_pending_proposals() {
         .unwrap()
         .commit_seq;
     assert_eq!(a, 10);
+    let first = domain.get(&reader(), "choice", None).await.unwrap();
+    assert_eq!(active(&first).memory.revision.commit_seq, a);
+    assert_eq!(first, domain.get(&reader(), "choice", None).await.unwrap());
     assert!(matches!(
         domain
             .get(&reader(), "choice", Some(a - 1))
@@ -330,12 +333,27 @@ async fn as_of_separates_known_state_from_reality_time_and_pending_proposals() {
     request.draft.claim = "B".into();
     request.draft.valid_from_ms = Some(-100_000);
     advance_to(&store, 19).await;
+    let padded = domain.get(&reader(), "choice", None).await.unwrap();
+    assert_eq!(padded.data, first.data);
+    assert_eq!((padded.read_seq, padded.validated_at_seq), (19, 19));
+    // Lose the reply after admission. The retry must see the committed head exactly once.
+    let mut submission = Box::pin(domain.propose(&request, &ingress, &auto));
+    assert!(
+        std::future::poll_fn(|cx| std::task::Poll::Ready(
+            submission.as_mut().poll(cx).is_pending()
+        ))
+        .await
+    );
+    drop(submission);
+    let admitted = domain.get(&reader(), "choice", None).await.unwrap();
+    assert_eq!(active(&admitted).memory.record.draft.claim, "B");
     let b = domain
         .propose(&request, &ingress, &auto)
         .await
         .unwrap()
         .commit_seq;
     assert_eq!(b, 20);
+    assert_eq!(active(&admitted).memory.revision.commit_seq, b);
     let old = domain.get(&reader(), "choice", Some(a)).await.unwrap();
     assert_eq!(active(&old).memory.record.draft.claim, "A");
     assert!(active(&old).recorded_at_ms > 1_000_000);
@@ -816,7 +834,18 @@ async fn retired_and_rejected_history_is_bounded_and_keeps_approval_sources() {
             .sources
             .contains(&view.record.approval.unwrap().source)
     );
+    assert_eq!(
+        active(&domain.get(&reader(), "reviewed", None).await.unwrap())
+            .memory
+            .revision
+            .commit_seq,
+        approved
+    );
     let retired = review_action(&domain, "reviewed", ReviewAction::Reject, "retire").await;
+    assert!(matches!(
+        domain.get(&reader(), "reviewed", None).await.unwrap().data,
+        MemoryState::Retired(_)
+    ));
     assert!(matches!(
         domain
             .get(&reader(), "reviewed", Some(retired))
@@ -971,6 +1000,13 @@ async fn queued_reads_and_receipt_preparation_observe_permission_shrink() {
         .commit_seq;
     let draft = recall(&domain.active("choice").unwrap().unwrap(), at);
     let context = reader();
+    assert_eq!(
+        active(&domain.get(&context, "choice", None).await.unwrap())
+            .memory
+            .revision
+            .commit_seq,
+        at
+    );
     let narrower = Scope {
         project: Some("other-project".into()),
         ..scope()
@@ -983,6 +1019,10 @@ async fn queued_reads_and_receipt_preparation_observe_permission_shrink() {
     assert_eq!(shrink.unwrap().commit_seq, at + 1);
     assert_eq!(read.unwrap_err().code, "READ_DENIED");
     assert_eq!(prepare.unwrap_err().code, "READ_DENIED");
+    assert_eq!(
+        domain.get(&context, "choice", None).await.unwrap_err().code,
+        "READ_DENIED"
+    );
     assert_eq!(store.sequence().unwrap(), at + 1);
     assert!(store.receipt(&draft.request_id).unwrap().is_none());
     store.close().await.unwrap();

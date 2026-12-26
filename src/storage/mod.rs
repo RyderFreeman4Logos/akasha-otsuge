@@ -168,6 +168,10 @@ pub const FORMAT_VERSION: u8 = 2;
 pub(crate) const MAX_RECORD_CONTENT_BYTES: usize = 128 * 1024;
 const MIB: usize = 1024 * 1024;
 
+fn head_cache_mib(budget_mib: u32) -> usize {
+    if budget_mib >= 2048 { 16 } else { 2 }
+}
+
 fn valid_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= 256
 }
@@ -218,7 +222,7 @@ impl CommitRequest {
 
 pub struct Storage {
     tree: Arc<PinnedTree>,
-    writer: Arc<Mutex<history::EmptyStateRanges>>,
+    writer: Arc<Mutex<history::ReadState>>,
     root: std::path::PathBuf,
     budget_mib: u32,
 }
@@ -357,10 +361,12 @@ impl Storage {
         } else {
             (8, 32, 8)
         };
+        let reserved = head_cache_mib(config.config().runtime.memory_budget_mib) + 1;
         let options = Options::new()
             .with_path(root.path().join("kv"))
             .with_max_memtable_size(memtable * MIB)
-            .with_block_cache_capacity((cache * MIB) as u64)
+            // Reserve part of the same read budget for validated heads and commit clocks.
+            .with_block_cache_capacity(((cache - reserved) * MIB) as u64)
             .with_target_file_size((sst * MIB) as u64)
             .with_compression_per_level(vec![CompressionType::ZstdCompression])
             .with_enable_vlog(true)
@@ -413,7 +419,7 @@ impl Storage {
         prepare: impl FnOnce() -> Result<CommitPlan>,
         use_reserved_space: bool,
     ) -> Result<CommitReceipt> {
-        let writer = self.writer.clone().lock_owned().await;
+        let mut writer = self.writer.clone().lock_owned().await;
         self.tree.ready_for_commit()?;
         let mut request = match prepare()? {
             CommitPlan::Write(request) => request,
@@ -506,6 +512,10 @@ impl Storage {
             format!("clock/{seq:020}").as_bytes(),
             recorded_at_ms.to_be_bytes().as_slice(),
         )?;
+        // Evict before handing off the commit. The lease covers cancellation and unknown results.
+        for change in &request.changes {
+            writer.invalidate(&change.key);
+        }
         let tree = self.tree.clone();
         // Once admitted, the transaction and its serialization lease outlive a cancelled caller.
         tokio::spawn(async move {
