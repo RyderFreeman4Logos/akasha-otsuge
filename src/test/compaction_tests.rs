@@ -1152,6 +1152,35 @@ fn test_l1_to_l2_table_selection() {
 }
 
 #[test]
+fn prefer_a_smaller_merge_when_the_largest_sources_span_a_dense_target() {
+	let mut env = TestEnv::new();
+	Arc::get_mut(&mut env.options).unwrap().target_file_size = 1024;
+	let strategy = Strategy::from_options(env.options.clone());
+	let mut source = Level::default();
+	for (id, prefix, count) in [(1, "a", 60), (2, "b", 50), (3, "c", 40)] {
+		source.insert_sorted_by_key(
+			env.create_test_table(id, create_ordered_entries(prefix, 0, count, 100, None)).unwrap(),
+		);
+	}
+	// One dense target spans both large candidates. It counts against both.
+	let mut target = Level::default();
+	let mut dense = create_ordered_entries("a", 0, 2000, 1, None);
+	dense.extend(create_ordered_entries("b", 0, 2000, 1, None));
+	target.insert_sorted_by_key(env.create_test_table(4, dense).unwrap());
+	target.insert_sorted_by_key(
+		env.create_test_table(5, create_ordered_entries("c", 10, 5, 1, None)).unwrap(),
+	);
+	assert!(source[0].file_size > source[1].file_size && source[1].file_size > source[2].file_size);
+	assert!(target[0].file_size > 10 * source[0].file_size);
+	assert_eq!(strategy.select_tables_for_compaction(&source, &target, 2).unwrap(), [3, 5]);
+
+	// Once the cheaper range leaves, keep making progress with the entire overlap.
+	source.remove(3);
+	assert_eq!(strategy.select_tables_for_compaction(&source, &target, 2).unwrap(), [1, 4]);
+	assert_eq!(strategy.select_tables_for_compaction(&source, &source, 2).unwrap(), [1]);
+}
+
+#[test]
 fn test_l1_compaction_bounds_correctness() {
 	// This test verifies that compaction uses the CORRECT table's bounds
 	// when selecting overlapping tables from the next level.
@@ -2041,7 +2070,7 @@ fn test_table_properties_population() {
 	let mut test_level = Level::with_capacity(10);
 	test_level.insert(table);
 
-	let selected = strategy.select_by_compensated_size(&test_level);
+	let selected = strategy.select_by_compensated_size(&test_level, &Level::default());
 	assert_eq!(selected, Some(table_id));
 }
 

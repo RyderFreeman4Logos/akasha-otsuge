@@ -205,7 +205,7 @@ impl Strategy {
 			}
 		} else {
 			// L1+ → L(n+1): Select best table for compaction
-			let selected_table_id = self.select_best_table_for_compaction(source_level);
+			let selected_table_id = self.select_best_table_for_compaction(source_level, next_level);
 			if let Some(table_id) = selected_table_id {
 				// Include all files sharing boundary user keys
 				let overlapping_table_ids =
@@ -244,7 +244,11 @@ impl Strategy {
 		Ok(tables)
 	}
 
-	fn select_best_table_for_compaction(&self, source_level: &Level) -> Option<u64> {
+	fn select_best_table_for_compaction(
+		&self,
+		source_level: &Level,
+		next_level: &Level,
+	) -> Option<u64> {
 		if source_level.tables.is_empty() {
 			return None;
 		}
@@ -256,7 +260,9 @@ impl Strategy {
 			CompactionPriority::OldestLargestSeqFirst => {
 				self.select_oldest_largest_seq_first(source_level)
 			}
-			CompactionPriority::ByCompensatedSize => self.select_by_compensated_size(source_level),
+			CompactionPriority::ByCompensatedSize => {
+				self.select_by_compensated_size(source_level, next_level)
+			}
 		}
 	}
 
@@ -332,46 +338,58 @@ impl Strategy {
 		choices.first().map(|choice| choice.table_id)
 	}
 
-	/// Selects files based on compensated size
-	pub(crate) fn select_by_compensated_size(&self, source_level: &Level) -> Option<u64> {
-		if source_level.tables.is_empty() {
-			return None;
-		}
-
-		#[derive(Debug)]
-		struct Choice {
-			table_id: u64,
-			compensated_size: f64,
-		}
-
-		let mut choices = Vec::new();
-
-		for source_table in &source_level.tables {
-			let file_size = source_table.file_size;
-			let num_entries = source_table.meta.properties.num_entries;
-			let num_deletions = source_table.meta.properties.num_deletions;
-
-			// Calculate compensated size:
-			// Base file size, adjusted upward by delete ratio
-			let compensated_size = if num_entries > 0 && num_deletions > 0 {
-				let delete_ratio = num_deletions as f64 / num_entries as f64;
-				file_size as f64 * (1.0 + delete_ratio * 0.5)
-			} else {
-				file_size as f64
+	// A single table's range prices the full merge only for disjoint point tables.
+	// Keep the old priority when a shared boundary could expand the selection.
+	fn disjoint_points(level: &Level) -> bool {
+		let mut previous = None;
+		for table in &level.tables {
+			let (Some(lo), Some(hi)) = (&table.meta.smallest_point, &table.meta.largest_point)
+			else {
+				return false;
 			};
-
-			choices.push(Choice {
-				table_id: source_table.id,
-				compensated_size,
-			});
+			let cmp = &table.opts.comparator;
+			if cmp.compare(&lo.user_key, &hi.user_key).is_gt()
+				|| previous.is_some_and(|key| !cmp.compare(key, &lo.user_key).is_lt())
+			{
+				return false;
+			}
+			previous = Some(hi.user_key.as_slice());
 		}
+		true
+	}
 
-		// Sort by compensated size (descending)
-		choices.sort_by(|a, b| {
-			b.compensated_size.partial_cmp(&a.compensated_size).unwrap_or(std::cmp::Ordering::Equal)
-		});
-
-		choices.first().map(|choice| choice.table_id)
+	pub(crate) fn select_by_compensated_size(&self, source: &Level, target: &Level) -> Option<u64> {
+		let price_overlap = !std::ptr::eq(source, target)
+			&& Self::disjoint_points(source)
+			&& Self::disjoint_points(target);
+		let mut best = None;
+		for table in &source.tables {
+			let props = &table.meta.properties;
+			let mut gain = table.file_size as f64;
+			if props.num_entries > 0 {
+				gain *= 1.0 + 0.5 * props.num_deletions as f64 / props.num_entries as f64;
+			}
+			let mut score = gain;
+			if price_overlap {
+				// A sparse range can force a rewrite of almost the entire next level.
+				// Discount only the bytes beyond a normal level fanout. The subsequent
+				// clean cut and the full set of overlapping inputs are unchanged.
+				let bounds = Self::combined_key_range(std::iter::once(table)).unwrap();
+				let first = target.find_first_overlapping_table(&bounds);
+				let end = target.find_last_overlapping_table(&bounds);
+				let bytes: f64 = target[first..end].iter().map(|t| t.file_size as f64).sum();
+				let budget =
+					table.opts.target_file_size.max(1) as f64 * self.level_multiplier.max(1.0);
+				if bytes > budget {
+					score *= budget / bytes;
+				}
+			}
+			let rank = (score, gain);
+			if best.is_none_or(|(_, prev)| rank > prev) {
+				best = Some((table.id, rank));
+			}
+		}
+		best.map(|(id, _)| id)
 	}
 
 	/// Compute compaction scores for all levels

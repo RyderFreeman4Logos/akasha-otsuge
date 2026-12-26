@@ -91,6 +91,36 @@ impl fmt::Debug for TaskManager {
 	}
 }
 
+// Level merges can take minutes. Neither the WAL flusher on a single-thread
+// runtime nor a caller closing the tree from Tokio's blocking pool can wait
+// for a worker in that pool. Each tree awaits one native merge at a time.
+#[cfg(not(target_arch = "wasm32"))]
+async fn merge_level(
+	core: Arc<dyn CompactionOperations>,
+	strategy: Arc<dyn CompactionStrategy>,
+) -> Option<crate::Result<bool>> {
+	// Also finish the merge if the runtime drops this future during shutdown.
+	struct Worker(Option<std::thread::JoinHandle<()>>);
+	impl Drop for Worker {
+		fn drop(&mut self) {
+			if let Some(worker) = self.0.take() {
+				let _ = worker.join();
+			}
+		}
+	}
+
+	let (done, result) = tokio::sync::oneshot::channel();
+	let worker = std::thread::Builder::new().name("surrealkv-merge".into()).spawn(move || {
+		let _ = done.send(core.compact(strategy));
+	});
+	let _worker = match worker {
+		Ok(handle) => Worker(Some(handle)),
+		// No work began. Use the same retry and shutdown logic as other I/O failures.
+		Err(error) => return Some(Err(error.into())),
+	};
+	result.await.ok()
+}
+
 impl TaskManager {
 	pub(crate) fn new(
 		core: Arc<dyn CompactionOperations>,
@@ -237,7 +267,24 @@ impl TaskManager {
 						let error_handler = core.error_handler();
 						let mut retry_wait = COMPACTION_RETRY_MIN;
 						loop {
-							match core.compact(Arc::clone(&strategy)) {
+							#[cfg(not(target_arch = "wasm32"))]
+							let Some(result) = merge_level(core.clone(), strategy.clone()).await
+							else {
+								// A panic can interrupt manifest publication. Do not retry an
+								// unknown outcome, even if another wakeup is pending.
+								error_handler.set_error(
+									Error::ManifestWriteUncertain(
+										"level compaction worker failed".into(),
+									),
+									BackgroundErrorReason::Compaction,
+								);
+								write_stall.signal_shutdown();
+								signal.end();
+								break 'task;
+							};
+							#[cfg(target_arch = "wasm32")]
+							let result = core.compact(Arc::clone(&strategy));
+							match result {
 								Ok(merged) => {
 									tracing::debug!("Level compaction completed successfully");
 									// A compaction that works ends the wait of the one before it
@@ -454,6 +501,7 @@ mod tests {
 		/// The merges the strategy would still pick: a call of `compact` that succeeds runs one
 		/// of them, and reports that it merged tables while there was one when it picked
 		level_backlog: AtomicUsize,
+		on_level: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
 		wake_during_compaction: std::sync::Mutex<Option<Arc<super::TaskSignal>>>,
 		error_handler: Arc<BackgroundErrorHandler>,
 	}
@@ -483,6 +531,7 @@ mod tests {
 				level_failures: AtomicUsize::new(0),
 				level_failure_is_fatal: AtomicBool::new(false),
 				level_backlog: AtomicUsize::new(0),
+				on_level: Default::default(),
 				wake_during_compaction: Default::default(),
 				error_handler: Arc::new(BackgroundErrorHandler::new()),
 			}
@@ -558,6 +607,10 @@ mod tests {
 			}
 
 			self.level_attempts.fetch_add(1, Ordering::SeqCst);
+			let hook = self.on_level.lock().unwrap().take();
+			if let Some(hook) = hook {
+				hook();
+			}
 			if let Some(signal) = self.wake_during_compaction.lock().unwrap().take() {
 				signal.wake();
 			}
@@ -1081,6 +1134,100 @@ mod tests {
 		time::timeout(Duration::from_secs(10), task_manager.stop())
 			.await
 			.expect("stop returns while a flush is waiting to be retried");
+	}
+
+	#[test]
+	fn shutdown_does_not_wait_for_tokios_busy_blocking_pool() {
+		let runtime = tokio::runtime::Builder::new_current_thread()
+			.enable_time()
+			.max_blocking_threads(1)
+			.build()
+			.unwrap();
+		runtime.block_on(async {
+			let (entered, busy) = tokio::sync::oneshot::channel();
+			let (release, closing) = std::sync::mpsc::channel();
+			let worker = tokio::task::spawn_blocking(move || {
+				entered.send(()).unwrap();
+				closing.recv_timeout(Duration::from_secs(15)).unwrap();
+			});
+			busy.await.unwrap();
+			let core = Arc::new(MockCoreInner::with_delays(0, 0));
+			let manager = TaskManager::new(
+				Arc::clone(&core) as Arc<dyn CompactionOperations>,
+				Arc::new(Options::default()),
+				test_write_stall(),
+			);
+			manager.wake_up_level();
+			wait_for(|| {
+				manager.level.is_running() || core.level_attempts.load(Ordering::SeqCst) > 0
+			})
+			.await;
+			let closed = time::timeout(Duration::from_secs(2), manager.stop()).await;
+			release.send(()).unwrap();
+			worker.await.unwrap();
+			closed.expect("closing must not need a free Tokio blocking worker");
+		});
+	}
+
+	#[test(tokio::test(flavor = "current_thread"))]
+	async fn level_merge_leaves_the_owner_free_and_stop_joins_it() {
+		let core = Arc::new(MockCoreInner::with_delays(0, 0));
+		let (entered, started) = tokio::sync::oneshot::channel();
+		let (release, gate) = std::sync::mpsc::channel();
+		*core.on_level.lock().unwrap() = Some(Box::new(move || {
+			entered.send(()).unwrap();
+			gate.recv_timeout(Duration::from_secs(10)).expect("owner released the merge");
+		}));
+		let manager = Arc::new(TaskManager::new(
+			Arc::clone(&core) as Arc<dyn CompactionOperations>,
+			Arc::new(Options::default()),
+			test_write_stall(),
+		));
+		manager.wake_up_level();
+		time::timeout(Duration::from_secs(10), started).await.unwrap().unwrap();
+
+		// The only runtime thread must still run the flush, which also wakes the
+		// level task again while the first merge is parked.
+		manager.wake_up_memtable();
+		wait_for(|| core.memtable_compactions.load(Ordering::SeqCst) == 1).await;
+		let closing = Arc::clone(&manager);
+		let stopped = tokio::spawn(async move { closing.stop().await });
+		wait_for(|| manager.stop_flag.load(Ordering::SeqCst)).await;
+		assert!(!stopped.is_finished());
+		assert!(manager.level.is_running());
+		assert_eq!(core.level_compactions.load(Ordering::SeqCst), 0);
+
+		release.send(()).unwrap();
+		time::timeout(Duration::from_secs(10), stopped).await.unwrap().unwrap();
+		assert!(!manager.level.is_running());
+		assert_eq!(core.level_attempts.load(Ordering::SeqCst), 1);
+		assert_eq!(core.level_compactions.load(Ordering::SeqCst), 1);
+	}
+
+	#[test(tokio::test(flavor = "current_thread"))]
+	async fn level_worker_panic_stops_writes_and_allows_shutdown() {
+		let core = Arc::new(MockCoreInner::with_delays(0, 0));
+		let stall = test_write_stall();
+		let manager = TaskManager::new(
+			Arc::clone(&core) as Arc<dyn CompactionOperations>,
+			Arc::new(Options::default()),
+			Arc::clone(&stall),
+		);
+		let signal = Arc::clone(&manager.level);
+		*core.on_level.lock().unwrap() = Some(Box::new(move || {
+			signal.wake();
+			panic!("injected level worker panic");
+		}));
+		manager.wake_up_level();
+		wait_for(|| core.error_handler.is_db_stopped()).await;
+		let failure = core.error_handler.get_error().unwrap();
+		assert_eq!(failure.reason, BackgroundErrorReason::Compaction);
+		assert_eq!(failure.severity, ErrorSeverity::FatalError);
+		assert!(matches!(failure.error, Error::ManifestWriteUncertain(_)));
+		assert!(stall.check().await.is_err());
+		assert!(!manager.level.is_running());
+		stop_within_a_bound(manager).await;
+		assert_eq!(core.level_attempts.load(Ordering::SeqCst), 1);
 	}
 
 	#[test(tokio::test(flavor = "multi_thread"))]
