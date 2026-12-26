@@ -44,7 +44,12 @@ def status(path, task, arm, product, phase, inputs, key_pin=None, catalog_sha=No
     )
     if actual != expected:
         raise ValueError(f"receipt identity mismatch: {path}")
-    if row["status"] == "IN_PROGRESS":
+    if (
+        row["status"] == "IN_PROGRESS"
+        or "cleanup_failure" in row
+        or row.get("submission_pending")
+        or row.get("private_scratch_removed") is not True
+    ):
         raise ValueError(f"unresolved attempt: {path}")
     if phase == "model" and receipt_key(row) != key_pin:
         raise ValueError(f"campaign credential mismatch: {path}")
@@ -64,8 +69,6 @@ def status(path, task, arm, product, phase, inputs, key_pin=None, catalog_sha=No
         if row.get("config_sha256") != digest(host_config()):
             raise ValueError(f"model config mismatch: {path}")
         verify_drivers(row, product)
-    if key_pin and (row.get("cleanup_failure") or row.get("submission_pending")):
-        raise ValueError(f"unresolved model attempt: {path}")
     for field, expected_hash in (
         ("authority_build", inputs["observers"][OBSERVERS[arm][0]]),
         ("codex_sha256", inputs["codex"]),
@@ -76,17 +79,31 @@ def status(path, task, arm, product, phase, inputs, key_pin=None, catalog_sha=No
     needs_import = bool(
         task["sources"] or task["memories"] or task.get("missing_event_ids")
     )
-    if native is not None or (started and needs_import):
-        if (
-            not native
-            or native.get("binary_sha256") != inputs["observers"]["reference-import"]
-            or native.get("compiled_library_commit") != product
-        ):
-            raise ValueError(f"receipt importer mismatch: {path}")
-    if phase == "preflight" and (
-        row["model_turn_accepted"] or row["model_turn_submitted"]
+    if (native is not None or (started and needs_import)) and (
+        not native
+        or native.get("binary_sha256") != inputs["observers"]["reference-import"]
+        or native.get("compiled_library_commit") != product
     ):
-        raise ValueError(f"non-offline preflight: {path}")
+        raise ValueError(f"receipt importer mismatch: {path}")
+    if phase == "preflight":
+        if (
+            row["model_turn_accepted"] is not False
+            or row["model_turn_submitted"] is not False
+        ):
+            raise ValueError(f"non-offline preflight: {path}")
+        if row["status"] == PREFLIGHT[arm]:
+            verify_drivers(row, product)
+            if (
+                "failure" in row
+                or row.get("episode_input_sha256") != row["registered_input_sha256"]
+            ):
+                raise ValueError(f"preflight input mismatch: {path}")
+            if native is not None and (
+                type(native.get("exit_code")) is not int
+                or native["exit_code"] != 0
+                or native.get("refused_revisions") != []
+            ):
+                raise ValueError(f"unsuccessful preflight import: {path}")
     return row["status"]
 
 
@@ -209,6 +226,7 @@ def main():
                     if args.phase == "preflight"
                     else args.receipts / f"mvp027-real-{task_id}-{arm}-v1.json"
                 )
+                child_failed = False
                 if not dest.exists():
                     cmd = [
                         sys.executable,
@@ -252,8 +270,8 @@ def main():
                             cmd.extend(
                                 ["--api-key-auth", "--expected-key-sha256", key_pin]
                             )
-                    child = subprocess.run(cmd, check=False)
-                    if key_pin and child.returncode:
+                    child_failed = subprocess.run(cmd, check=False).returncode != 0
+                    if key_pin and child_failed:
                         return 1
                 current = status(
                     dest,
@@ -271,7 +289,7 @@ def main():
                     if args.phase == "preflight"
                     else f"NATIVE_{arm.upper()}_TERMINAL_COMPLETED"
                 )
-                blocked += int(current != expected)
+                blocked += int(child_failed or current != expected)
                 if key_pin and current != expected:
                     return 1
     return int(blocked > 0)
