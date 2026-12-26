@@ -1,4 +1,4 @@
-"""Aggregate one anonymized arm of human reference adjudications against the entire frozen suite."""
+"""Prepare blind reviews and score returned adjudications against the entire frozen suite."""
 
 import argparse
 import hashlib
@@ -7,17 +7,39 @@ import os
 import secrets
 from pathlib import Path
 
+from reference_results import (
+    compare_source_spans,
+    matches_direct_sources,
+    matches_metadata,
+)
+from reference_results import historical as historical_h01
 from reference_suite import (
+    BASE,
     ERRATA_MANIFEST_SHA256,
     FROZEN_MANIFEST_SHA256,
-    file_hash,
+    canonical,
     plan,
     read_reference,
+    sha,
 )
 
 
 def required_key(item):
     return item["memory_id"], item["revision"]
+
+
+def status_failures(expected, record):
+    reasons = []
+    if record["typed_status"] != expected["status"] or set(record["gaps"]) != set(
+        expected["gaps"]
+    ):
+        reasons.append("status_or_gap_mismatch")
+    if expected["status"] == "error" and (
+        record.get("error_code") != expected["error_code"]
+        or record.get("successful_receipt") is not False
+    ):
+        reasons.append("denial_or_receipt_mismatch")
+    return reasons
 
 
 def task_score(task, record):
@@ -92,16 +114,7 @@ def task_score(task, record):
         if not isinstance(record[field], list):
             raise TypeError(f"expected a list for {field}")
     expected = task["oracle"]
-    reasons = list(record["invariant_violations"])
-    if record["typed_status"] != expected["status"] or set(record["gaps"]) != set(
-        expected["gaps"]
-    ):
-        reasons.append("status_or_gap_mismatch")
-    if expected["status"] == "error" and (
-        record.get("error_code") != expected["error_code"]
-        or record.get("successful_receipt") is not False
-    ):
-        reasons.append("denial_or_receipt_mismatch")
+    reasons = record["invariant_violations"] + status_failures(expected, record)
     forbidden = set(expected["forbidden_memory_ids"])
     revisions = {required_key(x) for x in expected.get("forbidden_revisions", [])}
     memories = {(m["id"], m["revision"]): m for m in task["memories"]}
@@ -188,7 +201,7 @@ def task_score(task, record):
     return result
 
 
-def score(tasks, records):
+def score(tasks, records, *, receipt_failures=None):
     expected = {t["id"] for t in tasks}
     if set(records) - expected:
         raise ValueError("unknown task")
@@ -201,9 +214,12 @@ def score(tasks, records):
         raise ValueError("duplicate blind answer ID")
     rows = [task_score(task, records.get(task["id"])) for task in tasks]
     missing = [r["task"] for r in rows if r["state"] != "adjudicated"]
-    violations = [
-        r["task"] for r in rows if r["reasons"] and r["state"] == "adjudicated"
-    ]
+    violations = []
+    for row in rows:
+        failures = (receipt_failures or {}).get(row["task"], [])
+        if failures or (row["state"] == "adjudicated" and row["reasons"]):
+            violations.append(row["task"])
+        row["reasons"].extend(failures)
     crit = [
         r["task"]
         for r in rows
@@ -262,6 +278,21 @@ def score(tasks, records):
     }
 
 
+def blank_judgment():
+    return {
+        "typed_status": None,
+        "gaps": [],
+        "error_code": None,
+        "successful_receipt": None,
+        "all_returned_items_checked": False,
+        "invariant_violations": [],
+        "factual_memory_uses": [],
+        "credited_items": [],
+        "propositions": [],
+        "reason": None,
+    }
+
+
 def worksheet(tasks):
     """Private coordinator pairs actual terminal artifacts to opaque slots before blind review."""
     return {
@@ -270,25 +301,16 @@ def worksheet(tasks):
             "subject_sha256": plan(t)["subject_sha256"],
             "public_answer": None,
             "public_answer_sha256": None,
-            "typed_status": None,
-            "gaps": [],
-            "error_code": None,
-            "successful_receipt": None,
             "terminal_received": False,
             "episode_import_verified": False,
-            "all_returned_items_checked": False,
-            "invariant_violations": [],
-            "factual_memory_uses": [],
-            "credited_items": [],
-            "propositions": [],
-            "reason": None,
+            **blank_judgment(),
         }
         for t in tasks
     }
 
 
-def blind_packet(tasks, report, receipts, output):
-    """Keep the scoring packet and its coordinator-only strategy mapping in separate files."""
+def packet_data(tasks, report, receipts, slots=None):
+    """Regenerate the same packet from its receipts when supplied coordinator IDs."""
     rows = {r["id"]: r for r in report["pairs"]}
     if (
         set(rows) != {t["id"] for t in tasks}
@@ -297,7 +319,7 @@ def blind_packet(tasks, report, receipts, output):
         or report["errata_manifest_sha256"] != ERRATA_MANIFEST_SHA256
     ):
         raise ValueError("blind packet requires a full frozen-cohort report")
-    answers, mapping, references = [], [], {}
+    answers, mapping, references, evidence = [], [], {}, {}
     for task in tasks:
         task_id = task["id"]
         pair = rows[task_id]
@@ -308,16 +330,20 @@ def blind_packet(tasks, report, receipts, output):
         ):
             continue
         for arm in ("direct", "consult"):
-            if task_id == "H01" and pair.get("source") == "h01-subscription-r1.json":
+            historical = (
+                task_id == "H01" and pair.get("source") == "h01-subscription-r1.json"
+            )
+            if historical:
                 path = (
                     receipts / f"mvp027-profile-subscription-h01-{arm}-r1-result.json"
                 )
             else:
                 path = receipts / f"mvp027-real-{task_id}-{arm}-v1.json"
-            digest = file_hash(path)
+            raw = path.read_bytes()
+            digest = sha(raw)
             if digest != pair[arm]["private_receipt_sha256"]:
                 raise ValueError(f"paired private receipt changed for {task_id}")
-            receipt = json.loads(path.read_bytes())
+            receipt = json.loads(raw)
             answer = receipt.get("final_answer")
             if (
                 "final_answer" not in receipt
@@ -326,7 +352,15 @@ def blind_packet(tasks, report, receipts, output):
                 answer = receipt["response_messages"][0]
             if not isinstance(answer, str) or not answer.strip():
                 raise ValueError(f"ambiguous final answer for {task_id}")
-            opaque = secrets.token_hex(16)
+            if slots is None:
+                opaque = secrets.token_hex(16)
+            else:
+                opaque = slots.get((task_id, arm))
+                if not isinstance(opaque, str) or not opaque or opaque in evidence:
+                    raise ValueError("missing or duplicate coordinator slot")
+                evidence[opaque] = receipt_evidence(
+                    task, arm, report, receipt, historical, digest
+                )
             answer_hash = hashlib.sha256(answer.encode()).hexdigest()
             mapping.append(
                 {
@@ -359,15 +393,210 @@ def blind_packet(tasks, report, receipts, output):
             )
             if k in task
         }
-    secrets.SystemRandom().shuffle(answers)
+    return {"frozen_tasks": references, "answers": answers}, mapping, evidence
+
+
+def blind_packet(tasks, report, receipts, output):
+    """Keep the scoring packet and its coordinator-only strategy mapping in separate files."""
+    packet, mapping, _ = packet_data(tasks, report, receipts)
+    secrets.SystemRandom().shuffle(packet["answers"])
     output.mkdir(mode=0o700)
     for name, data in (
         ("coordinator-private-key.json", mapping),
-        ("semantic-review.json", {"frozen_tasks": references, "answers": answers}),
+        ("semantic-review.json", packet),
     ):
         with (output / name).open("x") as f:
             json.dump(data, f, ensure_ascii=False, indent=2)
             f.write("\n")
+
+
+def returned_item_failures(task, arm, receipt):
+    """Check tool metadata even for additional items that the main answer omits."""
+    direct = arm == "direct"
+    if direct:
+        items = (
+            item for read in receipt["reads"] for item in read["response"]["items"]
+        )
+    else:
+        items = receipt["consult_terminal"]["publication"].get("memories", [])
+
+    # Direct reports frozen revision ordinals. Consult uses native commit numbers,
+    # so match the registered revision's fields by ID, never by native sequence.
+    oracle = task["oracle"]
+    excluded = {required_key(r) for r in oracle.get("forbidden_revisions", [])}
+    sources = {s["id"]: s["sha256"] for s in task["sources"]}
+    allowed_sources = set(task["caller"]["allowed_event_ids"])
+    registered = {}
+    for memory in task["memories"]:
+        key = memory["id"], memory["revision"]
+        if key not in excluded:
+            registered[key if direct else key[0]] = memory
+    failures = set()
+    returned_sources = set()
+    for item in items:
+        mid = item["id"] if direct else item["reference"]["key"]["id"]
+        # These are actual hits or selected memories. A withdrawal notice in
+        # the answer alone does not put a memory in either result list.
+        if mid in oracle["forbidden_memory_ids"]:
+            failures.add(f"{arm}_forbidden_memory_returned")
+            continue
+        key = (mid, item["revision"]) if direct else mid
+        ref = registered.get(key)
+        if (
+            ref is None
+            or ref["scope"] != task["caller"]["scope"]
+            or not matches_metadata(item, ref, ref["scope"])
+            or item.get("claim", ref["claim"]) != ref["claim"]
+            or not set(ref["source_ids"]) <= allowed_sources
+        ):
+            failures.add(f"{arm}_returned_item_metadata_mismatch")
+        if ref is None:
+            continue
+        if direct:
+            if not matches_direct_sources(item, ref, sources) or any(
+                "text" in s and sha(s["text"].encode()) != s["sha256"]
+                for s in item["sources"]
+            ):
+                failures.add("direct_returned_item_provenance_mismatch")
+        else:
+            returned_sources.update(ref["source_ids"])
+            # Proposals additionally carry their own per-item source spans.
+            if (
+                "sources" in item
+                and compare_source_spans(task, ref["source_ids"], item["sources"])[0]
+            ):
+                failures.add("consult_returned_item_provenance_mismatch")
+    if returned_sources:
+        # The full receipt includes adopted originals even when evidence is
+        # empty. Unretrieved memories impose no requirement on this receipt.
+        terminal = receipt["consult_terminal"]
+        record = (terminal["receipt"] or {}).get("data", {}).get("record", {})
+        full = record.get("sources", [])
+        missing, _ = compare_source_spans(task, returned_sources, full)
+        if missing or any(
+            s not in full for s in terminal["publication"].get("evidence", [])
+        ):
+            failures.add("consult_returned_item_provenance_mismatch")
+    return sorted(failures)
+
+
+def receipt_evidence(task, arm, report, receipt, historical, digest):
+    """Recheck the subject and import before attributing a human judgment to this turn."""
+    subject = plan(task)["subject_sha256"]
+    product = report["product_source"]
+    if historical:
+        # The first H01 predates per-turn task IDs. Its archived receipt is pinned.
+        bound = (
+            historical_h01(task, report["profile_sha256"])[arm][
+                "private_receipt_sha256"
+            ]
+            == digest
+        )
+    else:
+        bound = (
+            receipt["task_id"] == task["id"]
+            and receipt["registered_input_sha256"]
+            == receipt["episode_input_sha256"]
+            == subject
+        )
+    if not (
+        bound
+        and receipt["strategy"] == arm
+        and receipt["git_source"] == product
+        and receipt["model_turn_accepted"] is True
+        and receipt["terminal"]["status"] == "completed"
+    ):
+        raise ValueError("receipt does not match completed model arm")
+    native = receipt.get("native_import")
+    needs_import = task["sources"] or task["memories"] or task.get("missing_event_ids")
+    if (native is not None or needs_import) and not (
+        native
+        and native["exit_code"] == 0
+        and native["refused_revisions"] == []
+        and native.get("compiled_library_commit", BASE) == product
+    ):
+        raise ValueError("missing or refused episode import")
+    if historical and arm == "direct":
+        # historical_h01 already verified zero returned items in the pinned archive.
+        return subject, []
+    failures = returned_item_failures(task, arm, receipt)
+    if arm == "consult":
+        terminal = receipt["consult_terminal"]
+        publication = terminal["publication"]
+        publication_failures = status_failures(
+            task["oracle"],
+            {
+                "typed_status": publication["status"],
+                "gaps": publication.get("gaps", []),
+                "error_code": (publication.get("error") or {}).get("code"),
+                "successful_receipt": terminal["receipt"] is not None,
+            },
+        )
+        failures.extend(
+            "consult_publication_" + reason for reason in publication_failures
+        )
+    return subject, failures
+
+
+def score_packet(tasks, report, receipts, mapping, packet):
+    """Join by opaque ID, allowing only human judgment fields to differ."""
+    slots = {(m["subject"], m["strategy"]): m["opaque_id"] for m in mapping}
+    expected, key, evidence = packet_data(tasks, report, receipts, slots)
+    if sorted(map(canonical, key)) != sorted(map(canonical, mapping)):
+        raise ValueError("coordinator key does not match the original pairs")
+    if set(packet) != set(expected) or canonical(packet["frozen_tasks"]) != canonical(
+        expected["frozen_tasks"]
+    ):
+        raise ValueError("changed frozen review tasks")
+    pending = {a["opaque_id"]: a for a in expected["answers"]}
+    arms = {m["opaque_id"]: m["strategy"] for m in key}
+    records = {"direct": {}, "consult": {}}
+    receipt_failures = {"direct": {}, "consult": {}}
+    for row in packet["answers"]:
+        opaque = row["opaque_id"]
+        original = pending.pop(opaque, None)
+        if (
+            original is None
+            or "judgment" not in row
+            or {**row, "judgment": None} != original
+        ):
+            raise ValueError("missing, repeated or altered blind answer")
+        subject, failures = evidence[opaque]
+        record = {
+            "anonymous_answer_id": opaque,
+            "public_answer": row["answer"],
+            "public_answer_sha256": row["answer_sha256"],
+            "subject_sha256": subject,
+            "terminal_received": True,
+            "episode_import_verified": True,
+        }
+        judgment = row["judgment"]
+        if judgment is not None:
+            if (
+                not isinstance(judgment, dict)
+                or judgment.keys() - blank_judgment().keys()
+            ):
+                raise ValueError("unexpected blind judgment fields")
+            record.update(judgment)
+        arm = arms[opaque]
+        records[arm][row["task_id"]] = record
+        receipt_failures[arm][row["task_id"]] = failures
+    if pending:
+        raise ValueError("missing blind answers")
+    results = {
+        arm: score(tasks, rows, receipt_failures=receipt_failures[arm])
+        for arm, rows in records.items()
+    }
+    statuses = {r["acceptance"] for r in results.values()}
+    return {
+        "product_source": report["product_source"],
+        "acceptance": "incomplete"
+        if "incomplete" in statuses
+        else "failed"
+        if "failed" in statuses
+        else "passed",
+        **results,
+    }
 
 
 def main():
@@ -376,7 +605,7 @@ def main():
         "judgments",
         nargs="?",
         type=Path,
-        help="trusted blind mappings keyed by frozen task ID for one anonymous cohort",
+        help="trusted worksheet for one cohort or returned semantic-review.json with --coordinator-key",
     )
     parser.add_argument(
         "--worksheet",
@@ -387,36 +616,46 @@ def main():
     parser.add_argument(
         "--blind-report",
         type=Path,
-        help="full structural report for a new private scoring packet",
+        help="full structural report for creating or scoring a private packet",
     )
     parser.add_argument(
         "--receipts", type=Path, help="private model-arm receipts used for the report"
     )
+    parser.add_argument(
+        "--coordinator-key",
+        type=Path,
+        help="original private mapping for a returned packet",
+    )
     args = parser.parse_args()
     _, tasks = read_reference()
-    if args.blind_report or args.receipts:
+    if args.blind_report or args.receipts or args.coordinator_key:
         if (
             not args.blind_report
             or not args.receipts
             or args.worksheet
-            or args.judgments
+            or bool(args.judgments) != bool(args.coordinator_key)
         ):
-            parser.error("use --blind-report and --receipts together")
+            parser.error(
+                "use --blind-report and --receipts, plus a returned packet and --coordinator-key to score"
+            )
         os.umask(0o077)
-        blind_packet(
+        report = json.loads(args.blind_report.read_bytes())
+        if not args.coordinator_key:
+            blind_packet(tasks, report, args.receipts, args.output)
+            return 0
+        combined = score_packet(
             tasks,
-            json.loads(args.blind_report.read_bytes()),
+            report,
             args.receipts,
-            args.output,
+            json.loads(args.coordinator_key.read_bytes()),
+            json.loads(args.judgments.read_bytes()),
         )
-        return 0
-    if args.worksheet == bool(args.judgments):
+    elif args.worksheet == bool(args.judgments):
         parser.error("choose a judgments file or --worksheet")
-    combined = (
-        worksheet(tasks)
-        if args.worksheet
-        else score(tasks, json.loads(args.judgments.read_bytes()))
-    )
+    elif args.worksheet:
+        combined = worksheet(tasks)
+    else:
+        combined = score(tasks, json.loads(args.judgments.read_bytes()))
     with args.output.open("x") as stream:
         json.dump(combined, stream, ensure_ascii=False, indent=2)
         stream.write("\n")

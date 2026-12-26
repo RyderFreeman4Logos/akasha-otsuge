@@ -169,6 +169,27 @@ python3 -B scripts/evaluation/reference_results.py "$PRIVATE_RECEIPTS" \
 
 The full denominator includes 31 critical tasks, with 20 required items and 11 critical cases whose denial or no-hit outcome must pass. The remaining tasks contain 36 required items. At least 33 of those items must earn full credit. There are ten paired intents. Irrelevance uses the number of distinct substantive propositions in the actual published answers.
 
+For the paired packet above, give the reviewer only `semantic-review.json`. In a copy, leave every unreviewed `judgment` as `null`. For reviewed answers replace only `judgment` with an object containing `typed_status`, `gaps`, `all_returned_items_checked`, `invariant_violations`, `factual_memory_uses`, `credited_items`, `propositions` and `reason`. Include `error_code` and `successful_receipt` for a denial. Use the [frozen rubric](../../docs/evaluation/reference-v1/README.md) and item fields below.
+
+After collecting the copy, the coordinator runs this command privately with the original mapping, report and receipts.
+
+```sh
+python3 -B scripts/evaluation/reference_judgment.py "$PRIVATE_SCRATCH/reviewed.json" \
+    --coordinator-key "$PRIVATE_SCRATCH/blind/coordinator-private-key.json" \
+    --blind-report "$PRIVATE_SCRATCH/candidate-60.json" --receipts "$PRIVATE_RECEIPTS" \
+    --output "$PRIVATE_SCRATCH/paired-scores.json"
+```
+
+The scorer matches opaque IDs in any order and checks the original answers and references. Missing or edited answer rows are rejected. Each strategy retains all 60 tasks. Unreviewed answers are incomplete and blocked pairs stay missing.
+
+The scorer checks every returned tool item against the registered authority, conditions, scope and allowed sources, including items the main answer omits. A forbidden Memory among the tool results fails that strategy. An answer may identify a withdrawal without disclosing protected content.
+
+Direct receipts carry frozen revisions, source IDs and hashes. Consult uses native commit numbers, so the scorer matches the registered Memory by ID. Each returned Memory needs its original hash and full byte range in the Consult receipt, even when the publication lists no evidence. Unretrieved items do not create a source requirement. Other legitimate spans may coexist in the receipt. The scorer also checks publication status, gaps and denial requirements.
+
+A receipt violation appears in the task reasons and the strategy's invariant failures even while a review is pending. A correct main answer cannot override it. The command exits nonzero for incomplete or failed scores. Keep the output private because it includes text associated with each strategy.
+
+These commands support a manual worksheet covering one anonymous cohort.
+
 ```sh
 python3 -B scripts/evaluation/reference_judgment.py --worksheet --output "$PRIVATE_SCRATCH/judge.json"
 python3 -B scripts/evaluation/reference_judgment.py "$PRIVATE_SCRATCH/judge.json" \

@@ -142,14 +142,8 @@ def token_counts(raw):
     return values
 
 
-def structural(task, publication, has_receipt):
-    oracle = task["oracle"]
-    expected_gaps = set(oracle["gaps"])
-    gaps = set(publication.get("gaps", []))
-    memories = publication.get("memories", [])
-    ids = [m["reference"]["key"]["id"] for m in memories]
-    required = {m["memory_id"]: m for m in oracle["required_items"]}
-    source_ids = {s for m in required.values() for s in m["source_ids"]}
+def compare_source_spans(task, source_ids, evidence):
+    """Count missing and additional spans for the requested originals."""
     # Native event IDs/revisions and frozen fixture IDs use distinct namespaces.
     # Only compare full registered bytes, never equate IDs on their content alone.
     required_spans = Counter(
@@ -158,18 +152,43 @@ def structural(task, publication, has_receipt):
         if s["id"] in source_ids
     )
     actual_spans = Counter(
-        (s["content_sha256"], s["start"], s["end"])
-        for s in publication.get("evidence", [])
+        (s["content_sha256"], s["start"], s["end"]) for s in evidence
+    )
+    return (required_spans - actual_spans).total(), (
+        actual_spans - required_spans
+    ).total()
+
+
+def matches_metadata(item, ref, scope):
+    return (
+        item["authority"] == ref["authority"]
+        and set(item["conditions"]) == set(ref["conditions"])
+        and item["scope"] == scope
+    )
+
+
+def matches_direct_sources(item, ref, sources):
+    return {(s["id"], s["sha256"]) for s in item["sources"]} == {
+        (i, sources[i]) for i in ref["source_ids"]
+    }
+
+
+def structural(task, publication, has_receipt):
+    oracle = task["oracle"]
+    expected_gaps = set(oracle["gaps"])
+    gaps = set(publication.get("gaps", []))
+    memories = publication.get("memories", [])
+    ids = [m["reference"]["key"]["id"] for m in memories]
+    required = {m["memory_id"]: m for m in oracle["required_items"]}
+    source_ids = {s for m in required.values() for s in m["source_ids"]}
+    missing, other = compare_source_spans(
+        task, source_ids, publication.get("evidence", [])
     )
     fields_differ = []
     for m in memories:
         mid = m["reference"]["key"]["id"]
         ref = required.get(mid)
-        if ref and (
-            m["authority"] != ref["authority"]
-            or set(m["conditions"]) != set(ref["conditions"])
-            or m["scope"] != task["caller"]["scope"]
-        ):
+        if ref and not matches_metadata(m, ref, task["caller"]["scope"]):
             fields_differ.append(mid)
     status = publication["status"]
     require(status in STATUSES, "unrecognized publication status")
@@ -197,8 +216,8 @@ def structural(task, publication, has_receipt):
         ),
         "duplicate_ids": len(ids) - len(set(ids)),
         "authority_conditions_or_scope_differ": sorted(set(fields_differ)),
-        "missing_full_source_spans": (required_spans - actual_spans).total(),
-        "other_source_spans": (actual_spans - required_spans).total(),
+        "missing_full_source_spans": missing,
+        "other_source_spans": other,
     }
 
 
@@ -214,11 +233,8 @@ def direct_reads(task, reads):
             found.add(key)
             ref = required.get(key)
             if ref and (
-                item["authority"] != ref["authority"]
-                or set(item["conditions"]) != set(ref["conditions"])
-                or item["scope"] != task["caller"]["scope"]
-                or {(s["id"], s["sha256"]) for s in item["sources"]}
-                != {(i, sources[i]) for i in ref["source_ids"]}
+                not matches_metadata(item, ref, task["caller"]["scope"])
+                or not matches_direct_sources(item, ref, sources)
             ):
                 mismatches.add(key)
     return {
