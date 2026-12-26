@@ -429,6 +429,59 @@ async fn native_batches_keep_last_operations_and_flush_bounded_buffers() {
 }
 
 #[tokio::test]
+async fn native_row_count_includes_deletions_and_checks_incomplete_manifests() {
+    let fixture = Fixture::new();
+    let config = fixture.config();
+    let store = Storage::open(&config).await.unwrap();
+    let index = Index::open(&config, &store).await.unwrap();
+    let table = &index.table;
+    assert_eq!(native_row_count(table).await.unwrap(), 0);
+    append_lexical_range(&index, 1..4, &scope()).await;
+    append_lexical_range(&index, 4..6, &scope()).await;
+    assert_eq!(native_row_count(table).await.unwrap(), 5);
+    table.delete("revision = 2").await.unwrap();
+    let wrapper = table.dataset().unwrap();
+    let current = wrapper.get().await.unwrap();
+    let expected = current.count_rows(None).await.unwrap();
+    assert_eq!(expected, 4);
+    assert_eq!(manifest_row_count(&current).unwrap(), Some(expected));
+    assert_eq!(native_row_count(table).await.unwrap(), expected);
+
+    // Change only the private snapshot's metadata, keeping the real data and deletion files.
+    let edit = |change: fn(&mut lance::table::format::Manifest)| {
+        let mut copy = (*current).clone();
+        change(Arc::make_mut(&mut copy.manifest));
+        wrapper.update(copy);
+    };
+    edit(|m| {
+        m.writer_version = None;
+        Arc::make_mut(&mut m.fragments)[0].physical_rows = Some(99);
+    });
+    assert_eq!(native_row_count(table).await.unwrap(), expected);
+    edit(|m| Arc::make_mut(&mut m.fragments)[0].physical_rows = None);
+    assert_eq!(native_row_count(table).await.unwrap(), expected);
+    edit(|m| {
+        let fragment = &mut Arc::make_mut(&mut m.fragments)[0];
+        fragment.deletion_file.as_mut().unwrap().num_deleted_rows = None;
+    });
+    assert_eq!(native_row_count(table).await.unwrap(), expected);
+    edit(|m| Arc::make_mut(&mut m.fragments)[0].files.clear());
+    assert_eq!(native_row_count(table).await.unwrap_err().code, "INDEX_IO");
+    edit(|m| Arc::make_mut(&mut m.fragments)[0].physical_rows = Some(0));
+    assert_eq!(
+        native_row_count(table).await.unwrap_err().code,
+        "INDEX_CORRUPT"
+    );
+    edit(|m| Arc::make_mut(&mut m.fragments)[1].physical_rows = Some(usize::MAX));
+    assert_eq!(
+        native_row_count(table).await.unwrap_err().code,
+        "INDEX_CORRUPT"
+    );
+    drop(index);
+    store.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn contiguous_prefix_records_superseded_and_not_required_completions() {
     let fixture = Fixture::new();
     let config = fixture.config();
