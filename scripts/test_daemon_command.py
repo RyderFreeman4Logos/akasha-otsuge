@@ -10,7 +10,124 @@ import time
 import unittest
 from unittest.mock import patch
 
+import check_daemon_command as daemon
 from check_daemon_command import command, identity, kill_owned, owned_daemons, run_suite
+
+
+class InstalledFixture(unittest.TestCase):
+    def setUp(self):
+        self.base = pathlib.Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.parent = self.base / 'private'
+        self.parent.mkdir(mode=0o700)
+        self.enterContext(patch.object(tempfile, 'gettempdir', return_value=str(self.parent)))
+
+    def test_accessible_cwd_and_cleanup_after_success_or_command_failure(self):
+        with daemon.installed_fixture() as (root, _):
+            self.assertEqual(root.stat().st_mode & 0o777, 0o755)
+            self.assertEqual(root.parent.stat().st_mode & 0o777, 0o700)
+            (root / 'data').mkdir()
+            (root / 'data/config').write_text('temporary')
+            (root / 'link').symlink_to(self.parent)
+        self.assertFalse(root.exists())
+        with self.assertRaisesRegex(ValueError, 'original'), daemon.installed_fixture() as (root, _):
+            raise ValueError('original')
+        self.assertFalse(root.exists())
+
+    def test_nonempty_replacement_before_first_open_is_never_adopted(self):
+        replacement = self.base / 'existing'
+        replacement.mkdir(mode=0o700)
+        (replacement / 'keep').touch()
+        mkdir = os.mkdir
+
+        def replace(name, *args, **kwargs):
+            mkdir(name, *args, **kwargs)
+            path = self.parent / name
+            path.rename(self.base / 'original')
+            replacement.rename(path)
+
+        with patch.object(os, 'mkdir', side_effect=replace), self.assertRaisesRegex(ValueError, 'empty'):
+            with daemon.installed_fixture():
+                pass
+        [path] = self.parent.iterdir()
+        self.assertTrue((path / 'keep').exists())
+        self.assertEqual(path.stat().st_mode & 0o777, 0o700)
+
+    def test_replaced_fixture_or_parent_keeps_both_trees_and_original_error(self):
+        for swap_parent in (False, True):
+            with self.subTest(parent=swap_parent), self.assertRaisesRegex(ValueError, 'original') as raised:
+                with daemon.installed_fixture() as (root, _):
+                    (root / 'data').write_text('keep')
+                    target = self.parent if swap_parent else root
+                    moved = target.rename(self.base / ('moved-' + target.name))
+                    root.mkdir(parents=True)
+                    (root / 'data').write_text('replacement')
+                    raise ValueError('original')
+            self.assertIn('identity changed', raised.exception.__notes__[0])
+            self.assertIn(str(root), raised.exception.__notes__[0])
+            self.assertEqual((root / 'data').read_text(), 'replacement')
+            original = moved / root.name if swap_parent else moved
+            self.assertEqual((original / 'data').read_text(), 'keep')
+
+    def test_open_file_blocks_even_partial_cleanup(self):
+        with self.assertRaisesRegex(RuntimeError, 'open, mapped or locked'):
+            with daemon.installed_fixture() as (root, _):
+                (root / 'first').write_text('keep')
+                self.enterContext((root / 'busy').open('w'))
+        self.assertEqual((root / 'first').read_text(), 'keep')
+        self.assertTrue((root / 'busy').exists())
+
+    def test_uncertain_daemon_exit_keeps_fixture_and_original_timeout(self):
+        for owned in ([], [(123, 456)]):
+            with self.subTest(owned=owned), patch.object(daemon, 'owned_daemons', return_value=owned), \
+                    patch.object(daemon, 'identity', return_value=(456, 'S')), \
+                    patch.object(daemon, 'kill_owned', side_effect=PermissionError('signal denied')) as kill, \
+                    self.assertRaises(subprocess.TimeoutExpired) as raised:
+                with daemon.installed_fixture() as (root, daemons):
+                    daemons.append((['binary'], 123, (456, 'R')))
+                    raise subprocess.TimeoutExpired('start', 1)
+            self.assertTrue(root.exists())
+            self.assertIn('signal denied' if owned else 'still running', raised.exception.__notes__[0])
+            self.assertEqual(kill.call_count, len(owned))
+
+    def test_uncertain_command_group_exit_retains_installation(self):
+        with patch.object(subprocess, 'Popen') as popen, patch.object(os, 'killpg', side_effect=PermissionError()), \
+                self.assertRaises(subprocess.TimeoutExpired) as raised:
+            popen.return_value.pid = 123
+            popen.return_value.communicate.side_effect = subprocess.TimeoutExpired('install', 1)
+            with daemon.installed_fixture() as (root, _):
+                command(['install'])
+        self.assertTrue(root.exists())
+        self.assertIn(str(root), raised.exception.__notes__[-1])
+
+    def test_timed_out_start_checks_for_detached_daemon_before_removal(self):
+        for remaining in ([], [(124, 457)]):
+            with self.subTest(remaining=remaining), patch.object(sys, 'argv', ['check', sys.executable]), \
+                    patch.object(sys, 'stdout', new_callable=io.StringIO) as output, \
+                    patch.object(daemon, 'command', side_effect=subprocess.TimeoutExpired('start', 1)) as launch, \
+                    patch.object(daemon, 'owned_daemons', side_effect=[[(123, 456)], remaining]), \
+                    patch.object(daemon, 'kill_owned') as kill, self.assertRaises(subprocess.TimeoutExpired) as raised:
+                daemon.main()
+            kill.assert_called_once_with(123, 456, timeout=10)
+            root = pathlib.Path(launch.call_args.args[0][2]).parent
+            self.assertEqual(root.exists(), bool(remaining))
+            self.assertEqual(output.getvalue(), '')
+            if remaining:
+                self.assertIn(str(root), raised.exception.__notes__[0])
+
+    def test_parent_sync_failure_after_removal_preserves_original_failure(self):
+        def fail(fd):
+            self.assertTrue(os.path.samestat(os.fstat(fd), self.parent.stat()))
+            self.assertFalse(root.exists())
+            raise OSError('parent sync failed')
+
+        for original in (False, True):
+            expected = (ValueError, 'original') if original else (RuntimeError, 'persistence unconfirmed')
+            with self.subTest(original=original), patch.object(os, 'fsync', side_effect=fail), \
+                    self.assertRaisesRegex(*expected) as raised, daemon.installed_fixture() as (root, _):
+                if original:
+                    raise ValueError('original')
+            if original:
+                self.assertIn('persistence unconfirmed', raised.exception.__notes__[0])
 
 
 class CommandOwnership(unittest.TestCase):
@@ -56,6 +173,9 @@ class CommandOwnership(unittest.TestCase):
             expected = (proc / 'cmdline').read_bytes()
             with patch('check_daemon_command.pathlib.Path.iterdir', return_value=[proc]), \
                     patch('check_daemon_command.identity', return_value=(112, 'S')):
+                with patch('pathlib.Path.read_bytes', side_effect=[expected, PermissionError()]):
+                    with self.assertRaises(PermissionError):
+                        owned_daemons(base)
                 with patch('pathlib.Path.read_bytes', side_effect=[expected, b'unrelated\0']):
                     self.assertEqual(owned_daemons(base), [])
                 (proc / 'exe').unlink()

@@ -90,10 +90,32 @@ class GenerationCleanup(unittest.TestCase):
                                 identity=dict(database='other' if scenario == 'mismatch' else str(db)))))
                 self.assertEqual(path.exists(), scenario != 'inactive')
                 self.assertEqual(self.receipt()['removed'], scenario == 'inactive')
+                self.assertEqual(self.receipt()['removal_persistence_confirmed'], scenario == 'inactive')
                 if scenario in {'active', 'inactive'}:
                     self.assertIn(unit, run.call_args.args[0])
                 if scenario in {'live', 'inactive'}:
                     self.members.assert_called_with(group)
+
+    def test_parent_sync_failure_reports_removal_and_preserves_original_failure(self):
+        fsync = os.fsync
+
+        def sync(fd):
+            if os.path.samestat(os.fstat(fd), self.root.stat()):
+                self.assertFalse(path.exists())
+                raise OSError('parent sync failed')
+            fsync(fd)
+
+        for original in (False, True):
+            expected = (ValueError, 'original') if original else (RuntimeError, 'persistence unconfirmed')
+            with self.subTest(original=original), patch.object(os, 'fsync', side_effect=sync):
+                with self.assertRaisesRegex(*expected) as raised, workload.diagnostic_database(self.output, []) as path:
+                    if original:
+                        raise ValueError('original')
+                self.assertFalse(path.exists())
+                self.assertEqual(self.receipt(), dict(path=str(path), removed=True,
+                                                      removal_persistence_confirmed=False, reason='parent sync failed'))
+                if original:
+                    self.assertIn('persistence unconfirmed', raised.exception.__notes__[0])
 
     def test_interrupted_launcher_retains_database_without_trying_owner_cleanup(self):
         units = []
@@ -127,8 +149,12 @@ class GenerationCleanup(unittest.TestCase):
                         self.guard.side_effect = PermissionError(reason)
                     else:
                         self.guard.side_effect = None
-                        self.guard.return_value = {payload.stat().st_ino}
+                        (path / 'sibling').write_text('keep')
+                        busy = list(path.iterdir())[-1]
+                        self.guard.return_value = {busy.stat().st_ino}
                     raise ValueError('original')
             self.assertIn(reason, self.receipt()['reason'])
             self.assertTrue(payload.exists())
+            if reason == 'open, mapped or locked':
+                self.assertTrue((path / 'sibling').exists())
         self.assertFalse(self.guard.call_args.kwargs['deferred'])

@@ -36,6 +36,9 @@ GitHub Actions runs the same gate in a clean Ubuntu 24.04 checkout. Daemon accep
 installs that release into a temporary prefix, checks its hash, and exercises the
 installed executable's IPC, configuration, jobs, history and receipts. A separate
 kernel UID must pass an accessible control and be denied private paths/IPC.
+The installation check reports success after the test daemon has stopped and
+its temporary installation has been removed. If it cannot confirm process exit
+or directory ownership, inspect the reported path before reclaiming it.
 Installing into the user's PATH remains a separate action.
 
 The capture component smoke reuses the debug example already compiled by

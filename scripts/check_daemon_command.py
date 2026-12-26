@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 import pathlib
+import secrets
 import selectors
 import shutil
 import signal
@@ -13,17 +14,79 @@ import subprocess
 import sys
 import tempfile
 import time
+from contextlib import ExitStack, contextmanager
+
+if __package__:
+    from . import cleanup_scratch as scratch
+else:
+    import cleanup_scratch as scratch
 
 
-def kill_group(child):
+def retire(root, parent_fd, fd, daemons, failure):
+    def verify():
+        if (scratch.identity(root.parent) != scratch.identity(parent_fd)
+                or scratch.identity(root.name, dir_fd=parent_fd) != scratch.identity(fd)):
+            raise ValueError('installation directory identity changed')
+
+    verify()
+    for base, pid, original in daemons:
+        finish_daemons(base, pid, original)
+    if getattr(failure, 'unconfirmed_group', None) is not None:
+        raise RuntimeError(f'cannot confirm exit of process group {failure.unconfirmed_group}')
+    mount = scratch.active_mount(parent_fd)
+    refs = scratch.guard_consumers(root, mount, deferred=False, owner_fd=fd)
+    for remove in (False, True):
+        verify()
+        scratch.tree(fd, mount, os.fstat(parent_fd).st_dev, refs, remove)
+    verify()
+    os.rmdir(root.name, dir_fd=parent_fd)
+
+
+@contextmanager
+def installed_fixture():
+    parent = pathlib.Path(tempfile.gettempdir()).resolve(strict=True)
+    root = parent / ('akasha-installed-' + secrets.token_urlsafe(6))
+    with ExitStack() as files:
+        parent_fd = os.open(parent, scratch.DIRECTORY)
+        files.callback(os.close, parent_fd)
+        os.mkdir(root.name, 0o700, dir_fd=parent_fd)
+        fd = failure = None
+        daemons = []
+        try:
+            fd = scratch.pin_empty(root, parent_fd, files)
+            os.fchmod(fd, 0o755)  # The alternate UID inherits this cwd.
+            yield root, daemons
+        except BaseException as error:
+            failure = error
+            raise
+        finally:
+            outcome = 'retained'
+            try:
+                if fd is None:
+                    raise ValueError('installation directory identity not pinned')
+                retire(root, parent_fd, fd, daemons, failure)
+                outcome = 'removed, persistence unconfirmed'
+                os.fsync(parent_fd)
+            except Exception as error:
+                message = f'installation {outcome}: {root}: {error}'
+                if failure is None:
+                    raise RuntimeError(message) from error
+                failure.add_note(message)
+
+
+def kill_group(child, failure):
     try:
-        os.killpg(child.pid, signal.SIGKILL)
-    except ProcessLookupError:
-        pass
-    child.stdout.close()
-    if child.stderr is not None:
-        child.stderr.close()
-    child.wait()
+        try:
+            os.killpg(child.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        child.stdout.close()
+        if child.stderr is not None:
+            child.stderr.close()
+        child.wait()
+    except BaseException as error:
+        failure.unconfirmed_group = child.pid
+        failure.add_note(f'cannot collect command group {child.pid}: {error}')
 
 
 def command(argv, **kwargs):
@@ -33,8 +96,8 @@ def command(argv, **kwargs):
     try:
         stdout, stderr = child.communicate(timeout=timeout)
         return subprocess.CompletedProcess(argv, child.returncode, stdout, stderr)
-    except BaseException:
-        kill_group(child)
+    except BaseException as failure:
+        kill_group(child, failure)
         raise
 
 
@@ -60,8 +123,8 @@ def run_suite(argv, env, output, idle_timeout=300, timeout=1800):
         child.wait(timeout=max(0, min(deadline, idle_deadline) - time.monotonic()))
         if child.returncode:
             raise subprocess.CalledProcessError(child.returncode, argv)
-    except BaseException:
-        kill_group(child)
+    except BaseException as failure:
+        kill_group(child, failure)
         raise
     finally:
         child.stdout.close()
@@ -75,20 +138,25 @@ def owned_daemons(base):
         if not proc.name.isdigit():
             continue
         try:
-            if (proc / 'cmdline').read_bytes().rstrip(b'\0').split(b'\0') == expected:
-                pid = int(proc.name)
-                before = identity(pid)
-                if not before or before[1] == 'Z':
-                    continue
-                # Recheck ownership between two reads of the candidate's start time.
-                if (proc / 'cmdline').read_bytes().rstrip(b'\0').split(b'\0') != expected:
-                    continue
-                if (proc / 'exe').resolve(strict=True) != expected_exe:
-                    continue
-                after = identity(pid)
-                if after and after[0] == before[0] and after[1] != 'Z':
-                    found.append((pid, before[0]))
+            if (proc / 'cmdline').read_bytes().rstrip(b'\0').split(b'\0') != expected:
+                continue
         except (FileNotFoundError, ProcessLookupError, PermissionError):
+            continue
+        # Once the fixture-specific argv matches, an access failure is not proof of exit.
+        try:
+            pid = int(proc.name)
+            before = identity(pid)
+            if not before or before[1] == 'Z':
+                continue
+            # Recheck ownership between two reads of the candidate's start time.
+            if (proc / 'cmdline').read_bytes().rstrip(b'\0').split(b'\0') != expected:
+                continue
+            if (proc / 'exe').resolve(strict=True) != expected_exe:
+                continue
+            after = identity(pid)
+            if after and after[0] == before[0] and after[1] != 'Z':
+                found.append((pid, before[0]))
+        except (FileNotFoundError, ProcessLookupError):
             continue
     return found
 
@@ -116,9 +184,23 @@ def kill_owned(pid, started_ticks, timeout):
             return
         with selectors.DefaultSelector() as watcher:
             watcher.register(fd, selectors.EVENT_READ)
-            assert watcher.select(timeout), 'owned process did not exit after cleanup'
+            if not watcher.select(timeout):
+                raise RuntimeError('owned process did not exit after cleanup')
     finally:
         os.close(fd)
+
+
+def finish_daemons(base, pid, original):
+    # A timed out start may have detached before returning its PID. Only signal
+    # exact matches, but also require the originally witnessed process to be gone.
+    for owned_pid, started_ticks in owned_daemons(base):
+        kill_owned(owned_pid, started_ticks, timeout=10)
+    if pid is not None:
+        current = identity(pid)
+        if current and current[1] != 'Z' and (not original or current[0] == original[0]):
+            raise RuntimeError(f'daemon {pid} still running')
+    if owned_daemons(base):
+        raise RuntimeError('detached daemon still running')
 
 
 def another_uid():
@@ -140,9 +222,7 @@ def another_uid():
 def main():
     candidate = pathlib.Path(sys.argv[1]).resolve()
     install = '--install' in sys.argv[2:]
-    with tempfile.TemporaryDirectory(prefix='akasha-installed-') as temporary:
-        root = pathlib.Path(temporary)
-        root.chmod(0o755)
+    with installed_fixture() as (root, daemons):
         binary = candidate
         if install:
             result = command(['cargo', 'install', '--path', '.', '--locked', '--offline',
@@ -249,13 +329,12 @@ print('peer_denied')
             unavailable = command([*base, 'daemon', 'status'])
             assert unavailable.returncode == 3
             assert json.loads(unavailable.stderr)['error']['code'] == 'DAEMON_UNAVAILABLE'
-            print(json.dumps({'installed': install, 'binary_sha256': hashlib.sha256(binary.read_bytes()).hexdigest(),
-                              'lifecycle': 'passed', 'private_uid_denial': 'passed', 'peer_uid_denial': 'passed',
-                              'tcp_sockets': 0, 'kernel_control_uid': peer_uid}))
+            report = {'installed': install, 'binary_sha256': hashlib.sha256(binary.read_bytes()).hexdigest(),
+                      'lifecycle': 'passed', 'private_uid_denial': 'passed', 'peer_uid_denial': 'passed',
+                      'tcp_sockets': 0, 'kernel_control_uid': peer_uid}
         finally:
-            # A timed out start can detach successfully before returning its PID.
-            for owned_pid, started_ticks in owned_daemons(base):
-                kill_owned(owned_pid, started_ticks, timeout=10)
+            daemons.append((base, pid, original))
+    print(json.dumps(report))
 
 
 if __name__ == '__main__':

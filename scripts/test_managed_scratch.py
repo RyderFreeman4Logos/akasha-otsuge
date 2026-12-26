@@ -169,6 +169,40 @@ with allocate(Path(sys.argv[1]), Path(sys.argv[2])) as (payload, release):
             with patch.object(scratch.os, "fstat", return_value=changed):
                 self.assertEqual(scratch.identity(file.fileno()), before)
 
+    def test_failed_registration_leaves_substituted_directory_and_lease_alone(self):
+        def replace(*args):
+            [payload] = self.root.glob("native-scratch-*")
+            lease = self.root / "leases" / (payload.name + ".json")
+            if swap_directory:
+                payload.rename(self.base / "original")
+                payload.mkdir(mode=0o700)
+            lease.rename(self.base / f"original-{swap_directory}.json")
+            lease.write_text("keep")
+            raise OSError(errno.ENOSPC, "registration failed")
+
+        for swap_directory in (False, True):
+            with self.subTest(directory=swap_directory), patch.object(os, "setxattr", side_effect=replace):
+                with self.assertRaisesRegex(OSError, "registration failed") as raised:
+                    with scratch.allocate(self.receipt, self.group):
+                        self.fail("registration must fail before work starts")
+                self.assertEqual(raised.exception.errno, errno.ENOSPC)
+                self.assertIn("rollback incomplete", raised.exception.__notes__[0])
+                self.assertEqual(len(list(self.root.glob("native-scratch-*"))), int(swap_directory))
+                leases = list((self.root / "leases").iterdir())
+                self.assertEqual([p.read_text() for p in leases], ["keep"] * (1 + int(swap_directory)))
+
+    def test_preflight_sees_files_created_after_the_directory_was_pinned(self):
+        self.root.mkdir()
+        fd = os.open(self.root, scratch.DIRECTORY)
+        self.addCleanup(os.close, fd)
+        sibling = self.root / "first"
+        sibling.touch()
+        busy = self.root / "busy"
+        busy.touch()
+        with self.assertRaisesRegex(ValueError, "open, mapped or locked"):
+            scratch.tree(fd, scratch.active_mount(fd), os.fstat(fd).st_dev, {busy.stat().st_ino}, False)
+        self.assertTrue(sibling.exists())
+
     def test_ordinary_inode_256_on_another_filesystem_is_allowed(self):
         fd = os.open(self.base, scratch.DIRECTORY)
         try:

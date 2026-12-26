@@ -267,6 +267,12 @@ directory itself. Filesystems without user extended attributes permit cleanup
 by the live observer only. Unregistered directories and historical campaigns
 require their own custody checks.
 
+The generation diagnostic writes a separate `cleanup.json` in its output
+directory. For new runs, require both `removed` and
+`removal_persistence_confirmed`. If only the first is true, the directory
+was removed but syncing its parent failed. The diagnostic fails and keeps
+the reason alongside the original error. Older receipts lack this confirmation.
+
 ### Full native index coverage
 
 [The single-worker receipt](results/fallback-full-index/summary.json) completes
