@@ -421,6 +421,18 @@ acknowledged revisions and returned candidates, and refuses changed-source reuse
 records/eight real vectors for160seconds. This does not cover vectorized candidate
 corrections or replace the full concurrent build measurement.
 
+The generation diagnostic puts its disposable database under a private
+`AKASHA_SCRATCH_ROOT` when configured, otherwise in the system temporary
+directory. The creating controller pins the directory, waits for its launchers
+and checks that each transient unit has stopped with no remaining cgroup
+members. This includes the nested workload service. The controller then
+checks mounts and visible consumers under the observer's live-owner rules.
+Logs and `cleanup.json` stay in the output directory. An interrupted case,
+an unknown consumer or a changed mount keeps the database for reconciliation
+and prevents a passing result. Only the individual measurement services use
+the observer's expiring leases. The controller database spans multiple units
+and needs a separate custody check if the controller dies.
+
 The 103-command native fixture covers six process-crash boundaries, out-of-order
 completion/gaps, source validation, retraction/supersession/text-only behavior,
 failed build/old reads, activation/model isolation and revocation. Five release

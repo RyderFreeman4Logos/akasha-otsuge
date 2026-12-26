@@ -128,7 +128,7 @@ def check_mounts(mounts, path, mount, proc, *, deferred):
     return refs
 
 
-def referenced_inodes(proc, device, owner_fd):
+def descriptor_inodes(proc, device, owner_fd):
     # Compare actual kernel objects so aliases and hard links cannot hide a holder.
     for link in [proc / "cwd", proc / "exe", proc / "root", *(proc / "fd").iterdir()]:
         if proc.name == str(os.getpid()) and link == proc / "fd" / str(owner_fd):
@@ -139,21 +139,28 @@ def referenced_inodes(proc, device, owner_fd):
             continue
         if info.st_dev == device:
             yield info.st_ino
+
+
+def mapped_inodes(proc, devices):
     for line in (proc / "maps").read_bytes().splitlines():
         fields = line.split(maxsplit=5)
-        if len(fields) == 6 and fields[4] != b"0":
+        if len(fields) >= 5 and fields[4] != b"0":
             major, minor = fields[3].split(b":")
-            if os.makedev(int(major, 16), int(minor, 16)) == device:
+            if os.makedev(int(major, 16), int(minor, 16)) in devices:
                 yield int(fields[4])
 
 
 def guard_consumers(path, mount, *, deferred, owner_fd=None):
     info = path.stat()
     refs = set()
+    proc_devices = {info.st_dev}
+    if mount.fstype == "btrfs":
+        # Locks and maps can report the filesystem device while stat reports the subvolume.
+        proc_devices.add(os.makedev(*map(int, mount.device.split(":"))))
     for line in Path("/proc/locks").read_text().splitlines():
         fields = line.replace(" -> ", " ").split()
         major, minor, inode = fields[5].split(":")
-        if os.makedev(int(major, 16), int(minor, 16)) == info.st_dev:
+        if os.makedev(int(major, 16), int(minor, 16)) in proc_devices:
             refs.add(int(inode))
     seen = set()
     for process in Path("/proc").glob("[0-9]*"):
@@ -168,8 +175,17 @@ def guard_consumers(path, mount, *, deferred, owner_fd=None):
                 fields = proc_stat(proc.name)
                 if not fields or fields[0] in {"Z", "X", "x"}:
                     continue
+                # A mapping can outlive its descriptor. Either table may be inaccessible.
                 try:
-                    refs.update(referenced_inodes(proc, info.st_dev, owner_fd))
+                    refs.update(mapped_inodes(proc, proc_devices))
+                except (FileNotFoundError, PermissionError) as error:
+                    if deferred:
+                        fields = proc_stat(proc.name)
+                        if not fields or fields[0] in {"Z", "X", "x"}:
+                            continue
+                        raise ValueError(f"cannot inspect process mappings: {error}") from error
+                try:
+                    refs.update(descriptor_inodes(proc, info.st_dev, owner_fd))
                     namespace = (proc / "ns/mnt").stat().st_ino
                     proc_root = (proc / "root").stat()
                     key = (namespace, proc_root.st_dev, proc_root.st_ino)
