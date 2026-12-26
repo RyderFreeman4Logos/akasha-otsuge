@@ -5,6 +5,11 @@ import os
 import subprocess
 from pathlib import Path
 
+if __package__:
+    from .check_daemon_command import installed_fixture
+else:
+    from check_daemon_command import installed_fixture
+
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
@@ -106,11 +111,13 @@ def main():
         "--mempal-schema",
         "/mempal.sql",
         "--scratch",
-        "/case",
+        "/case/work",
         "--output",
         "/case/result.json",
     ]
-    subprocess.run(cmd, check=True, timeout=600)
+    # The sandbox may time out before its own temporary directory exits.
+    with installed_fixture(output / "work"):
+        subprocess.run(cmd, check=True, timeout=600)
 
 
 if __name__ == "__main__":

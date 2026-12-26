@@ -8,6 +8,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 import check_daemon_command as daemon
+import check_linux_rehearsal as rehearsal
 from check_linux_upgrade import running
 
 spec = importlib.util.spec_from_file_location("linux_upgrade", Path(__file__).with_name("linux-upgrade.py"))
@@ -20,6 +21,33 @@ class UpgradeFixtureTests(unittest.TestCase):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve() / "u26-test"
         self.base = [str(self.root / "app"), "--config", str(self.root / "config")]
         self.socket = self.root / "service.sock"
+
+    def test_rehearsal_timeout_removes_unpacked_files_and_keeps_receipts(self):
+        base = self.root.parent
+        archive = base / "release.tar.gz"
+        archive.touch()
+        (base / "release.tar.gz.sha256").write_text(f"digest  {archive.name}\n")
+        pi = base / "node_modules/.bin/pi"
+        pi.parent.mkdir(parents=True)
+        pi.touch()
+        argv = ["rehearsal", "--archive", str(archive), "--pi-install", str(base),
+                "--node", str(pi), "--output-directory", str(self.root),
+                "--commit", "rev", "--sha256", "digest"]
+
+        def timeout(cmd, **kwargs):
+            scratch = self.root / Path(cmd[cmd.index("--scratch") + 1]).relative_to("/case")
+            unpacked = scratch / "rc-interrupted"
+            unpacked.mkdir()
+            (unpacked / "binary").touch()
+            (self.root / "result.json").write_text("{}")
+            (self.root / "result.bundle").touch()
+            raise subprocess.TimeoutExpired(cmd, kwargs["timeout"])
+
+        self.addCleanup(os.umask, os.umask(0o077))
+        with patch("sys.argv", argv), patch.object(subprocess, "run", timeout):
+            with self.assertRaises(subprocess.TimeoutExpired):
+                rehearsal.main()
+        self.assertEqual(sorted(p.name for p in self.root.iterdir()), ["result.bundle", "result.json"])
 
     def test_start_timeout_still_collects_detached_daemon(self):
         start = Mock(side_effect=subprocess.TimeoutExpired("start", 1))

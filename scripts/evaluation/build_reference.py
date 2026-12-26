@@ -7,6 +7,7 @@ import os
 import re
 import shutil
 import subprocess
+import tempfile
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -87,6 +88,14 @@ def sha(path):
         return hashlib.file_digest(data, "sha256").hexdigest()
 
 
+def rollback_link(path, staged):
+    try:
+        if os.path.samestat(path.lstat(), staged.lstat()):
+            path.unlink()
+    except FileNotFoundError:
+        pass
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument(
@@ -117,9 +126,35 @@ def main():
     os.umask(0o077)
     output = args.output.resolve()
     output.mkdir(mode=0o700)
-    tree = output / "source"
+    with tempfile.TemporaryDirectory(dir=output, prefix=".build-") as tmp:
+        stage = Path(tmp)
+        build(args, inputs, stage)
+        if args.prepare_only:
+            (stage / "source").rename(output / "source")
+            return
+        # Publish receipts before binaries without overwriting an existing path.
+        published = []
+        try:
+            for name in inputs:
+                receipt = name + ".json"
+                (output / receipt).hardlink_to(stage / receipt)
+                published.append(name)
+                (output / name).hardlink_to(stage / name)
+        except BaseException as error:
+            for name in reversed(published):
+                try:
+                    rollback_link(output / name, stage / name)
+                    receipt = name + ".json"
+                    rollback_link(output / receipt, stage / receipt)
+                except OSError as cleanup:
+                    error.add_note(f"Could not roll back {name}: {cleanup}")
+            raise
+
+
+def build(args, inputs, stage):
+    tree = stage / "source"
     tree.mkdir()
-    archive = output / "source.tar"
+    archive = stage / "source.tar"
     subprocess.run(
         [
             "git",
@@ -187,7 +222,7 @@ def main():
         command.extend(["--bin", name])
     subprocess.run(command, cwd=tree, check=True)
     for name, source in inputs.items():
-        dest = output / name
+        dest = stage / name
         shutil.copy2(target / ("release" if args.release else "debug") / name, dest)
         receipt = {
             "base": args.product_commit,
@@ -204,8 +239,7 @@ def main():
             "build": "Cargo --locked --offline"
             + (" --release" if args.release else ""),
         }
-        (output / (name + ".json")).write_text(json.dumps(receipt, indent=2) + "\n")
-    shutil.rmtree(tree)
+        (stage / (name + ".json")).write_text(json.dumps(receipt, indent=2) + "\n")
 
 
 if __name__ == "__main__":
