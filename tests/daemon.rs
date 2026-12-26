@@ -250,9 +250,11 @@ impl Daemon {
             .arg(self.socket());
         command
     }
+    #[track_caller]
     fn start(&mut self) {
         self.start_with(&[]);
     }
+    #[track_caller]
     fn start_with(&mut self, options: &[&str]) {
         let mut command = if self.delegated {
             resource_tests::delegated_command(self)
@@ -262,6 +264,7 @@ impl Daemon {
         command.args(options);
         self.start_command(command);
     }
+    #[track_caller]
     fn start_command(&mut self, mut command: Command) {
         self.child = Some(
             command
@@ -274,24 +277,42 @@ impl Daemon {
         );
         let end = Instant::now() + Duration::from_secs(20);
         loop {
-            if let Some(exit) = self.child.as_mut().unwrap().try_wait().unwrap() {
-                let mut stderr = String::new();
-                self.child
-                    .as_mut()
-                    .unwrap()
-                    .stderr
-                    .take()
-                    .unwrap()
-                    .read_to_string(&mut stderr)
-                    .unwrap();
-                panic!("daemon exited before readiness: {exit}: {stderr}");
+            let child = self.child.as_mut().unwrap();
+            if let Some(exit) = child.try_wait().unwrap() {
+                panic!(
+                    "daemon exited before readiness: {exit}: {}",
+                    startup_stderr(child)
+                );
             }
             if let Ok(mut stream) = UnixStream::connect(self.socket()) {
                 // Connect can succeed before the daemon secures its socket and initializes.
                 stream
                     .set_read_timeout(Some(end.saturating_duration_since(Instant::now())))
                     .unwrap();
-                assert_eq!(receive(&mut stream)["protocol_version"], 1);
+                let hello = match try_receive(&mut stream) {
+                    Ok(hello) => hello,
+                    Err(error) => {
+                        drop(stream);
+                        // A reset can precede the exit status. Never retry the handshake.
+                        let child = self.child.as_mut().unwrap();
+                        let until = Instant::now() + Duration::from_millis(250);
+                        let status = loop {
+                            match child.try_wait() {
+                                Ok(Some(exit)) => break exit.to_string(),
+                                Ok(None) if Instant::now() < until => {
+                                    std::thread::sleep(Duration::from_millis(10));
+                                }
+                                Ok(None) => break "still running".into(),
+                                Err(wait) => break format!("try_wait failed: {wait}"),
+                            }
+                        };
+                        panic!(
+                            "daemon readiness handshake failed: {error:?}; child: {status}; stderr: {}",
+                            startup_stderr(child)
+                        );
+                    }
+                };
+                assert_eq!(hello["protocol_version"], 1);
                 break;
             }
             assert!(Instant::now() < end, "daemon never became ready");
@@ -488,14 +509,30 @@ impl Drop for Daemon {
         std::fs::remove_dir_all(&self.root).unwrap();
     }
 }
+fn startup_stderr(child: &Child) -> String {
+    // Descendants may hold the pipe open. Read only one bounded, nonblocking sample.
+    let Some(stderr) = child.stderr.as_ref() else {
+        return "<not piped>".into();
+    };
+    let mut bytes = [0_u8; 8192];
+    match rustix::io::ioctl_fionbio(stderr, true)
+        .and_then(|()| rustix::io::read(stderr, &mut bytes))
+    {
+        Ok(n) => String::from_utf8_lossy(&bytes[..n]).into_owned(),
+        Err(error) => format!("<unavailable: {error}>"),
+    }
+}
 fn receive(stream: &mut UnixStream) -> Value {
+    try_receive(stream).unwrap()
+}
+fn try_receive(stream: &mut UnixStream) -> std::io::Result<Value> {
     let mut prefix = [0; 4];
-    stream.read_exact(&mut prefix).unwrap();
+    stream.read_exact(&mut prefix)?;
     let n = u32::from_be_bytes(prefix) as usize;
     assert!(n <= 2 * 1024 * 1024);
     let mut bytes = vec![0; n];
-    stream.read_exact(&mut bytes).unwrap();
-    serde_json::from_slice(&bytes).unwrap()
+    stream.read_exact(&mut bytes)?;
+    Ok(serde_json::from_slice(&bytes)?)
 }
 fn send(stream: &mut UnixStream, value: &Value) {
     let bytes = serde_json::to_vec(value).unwrap();

@@ -72,6 +72,22 @@ A returned receipt means authority committed, not indexed or externally
 delivered. Outbox entries describe a committed batch; later workers own durable
 processing state in the job/state namespaces.
 
+The writer marks the current WAL segment and offset in a private
+`authority/.pending-wal` file while a commit is in flight. It reuses one
+file per open writer and empties it before acknowledging the commit or
+returning a snapshot that includes it. A cleanup failure returns
+`COMMIT_RESULT_UNKNOWN`. A receipt lookup or identical retry reconciles
+the marker before confirming the outcome.
+After a process exits, strict replay can report a short final record. Only
+on the same boot, with a matching segment inode and offset, can the opener
+save an incomplete single-block `Full` fragment in a private
+`authority/interrupted-*` file, sync it, truncate that suffix under the
+native lock and retry strict replay. These files may contain private record
+data. Complete records, including checksum failures, are never discarded.
+Both compatible engine versions switch to a fresh segment on successful
+open. A marker from an earlier segment cannot authorize a repair. Without
+a matching marker, including after reboot, strict replay errors remain errors.
+
 Identifiers are 1–256 UTF-8 bytes. A batch contains at most 64 unique keys, each
 content is at most 128 KiB, and total content is at most 1 MiB. Validation precedes
 cloning, normalization or transaction creation. The bounds are fixed format/API

@@ -1,9 +1,9 @@
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
-use surrealkv::{Options, Tree, TreeBuilder};
+use surrealkv::{Options, Transaction, Tree, TreeBuilder};
 use tokio::sync::{mpsc, oneshot};
 
-use super::{Result, StorageError, import_publish::Root};
+use super::{Result, SEQUENCE, StorageError, import_publish::Root, interrupted, sequence};
 
 type CloseResult = std::result::Result<(), surrealkv::Error>;
 
@@ -13,6 +13,7 @@ pub(super) struct PinnedTree {
     pub(super) runtime: tokio::runtime::Handle,
     pub(super) root: Root,
     close: mpsc::Sender<oneshot::Sender<CloseResult>>,
+    pending_wal: Mutex<interrupted::Intent>,
 }
 
 impl std::ops::Deref for PinnedTree {
@@ -77,7 +78,43 @@ impl PinnedTree {
             runtime,
             root: root.clone(),
             close,
+            pending_wal: Mutex::default(),
         }))
+    }
+
+    pub(super) fn begin(&self) -> Result<Transaction> {
+        let tx = self.tree.begin()?;
+        let mut pending = self.pending_wal.lock().unwrap();
+        // The native snapshot can publish before the commit future returns.
+        if let Some(seq) = pending.sequence
+            && sequence(tx.get(SEQUENCE)?)? >= seq
+        {
+            pending.clear()?;
+        }
+        Ok(tx)
+    }
+
+    pub(super) fn arm_commit(&self, seq: u64) -> Result<()> {
+        self.pending_wal
+            .lock()
+            .unwrap()
+            .arm(&self.root.path(), seq)?;
+        Ok(())
+    }
+
+    pub(super) fn ready_for_commit(&self) -> Result<()> {
+        // The writer lease excludes a new commit until reconciliation finishes.
+        if self.pending_wal.lock().unwrap().sequence.is_some() {
+            let _ = self.begin()?;
+            if self.pending_wal.lock().unwrap().sequence.is_some() {
+                return Err(StorageError::new("COMMIT_RESULT_UNKNOWN"));
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn finish_commit(&self) -> Result<()> {
+        self.pending_wal.lock().unwrap().clear()
     }
 
     pub(super) async fn close(&self) -> Result<()> {

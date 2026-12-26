@@ -324,6 +324,151 @@ fn killed_transactions_recover_whole_batches_and_retry_exactly_once() {
     }
 }
 
+#[test]
+fn published_sequence_clears_intent_before_reads_and_receipt_reuse() {
+    let root = std::env::temp_dir().join(format!("akasha-published-wal-{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    let _fixture = OwnedFixture(root.clone());
+    let marker = root.join("data/authority/.pending-wal");
+    runtime().block_on(async {
+        let store = Storage::open(&config(&root)).await.unwrap();
+        let first = store.commit(&request("first")).await.unwrap();
+        for seq in 2u64..=3 {
+            // The native transaction publishes, but the original caller has
+            // not disarmed its intent. Both observation paths must do so.
+            let mut tx = store.tree.begin().unwrap();
+            tx.set_durability(Durability::Immediate);
+            tx.replace(SEQUENCE, &seq.to_be_bytes()).unwrap();
+            store.tree.arm_commit(seq).unwrap();
+            assert_eq!(store.sequence().unwrap(), seq - 1);
+            assert_eq!(marker.metadata().unwrap().len(), 64);
+            tx.commit().await.unwrap();
+            if seq == 2 {
+                assert_eq!(store.sequence().unwrap(), seq);
+            } else {
+                let reused = store
+                    .commit_or_reuse(|| Ok(CommitPlan::Reuse(first.clone())))
+                    .await;
+                assert_eq!(reused.unwrap(), first);
+            }
+            assert_eq!(marker.metadata().unwrap().len(), 0);
+            store.tree.finish_commit().unwrap();
+        }
+        assert_eq!(store.commit(&request("next")).await.unwrap().commit_seq, 4);
+        store.close().await.unwrap();
+    });
+}
+
+#[test]
+fn legacy_opener_invalidates_an_interrupted_writer_before_acknowledging_data() {
+    let root = std::env::temp_dir().join(format!("akasha-legacy-wal-{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    let _fixture = OwnedFixture(root.clone());
+    let config = config(&root);
+    let authority = root.join("data/authority");
+    runtime().block_on(async {
+        let store = Storage::open(&config).await.unwrap();
+        store.commit(&request("baseline")).await.unwrap();
+        store.close().await.unwrap();
+    });
+    kill_at(&root, "before-commit", "storage::crash_tests::crash_child");
+    let (old_segment, _) = interrupted::latest(&authority).unwrap();
+    runtime().block_on(async {
+        // Both format-2 engines rotate before serving any reads or writes.
+        // Open the native tree directly, leaving the prior intent in place.
+        let admission = layout::Admission::acquire(&root.join("data"), false).unwrap();
+        let (dir, _) = layout::open_root(&admission).unwrap();
+        let tree = Storage::open_tree(&config, &dir).unwrap();
+        let (segment, wal) = interrupted::latest(&authority).unwrap();
+        assert!(segment > old_segment);
+        let before = wal.metadata().unwrap().len();
+        let mut tx = tree.begin().unwrap();
+        tx.set_durability(Durability::Immediate);
+        tx.set(b"legacy-data", &[0x33; 1024]).unwrap();
+        tx.commit().await.unwrap();
+        tree.close().await.unwrap();
+        drop(admission);
+        let committed = wal.metadata().unwrap().len();
+        assert!(committed > before + 8);
+        let damaged = committed - 1;
+        wal.set_len(damaged).unwrap();
+        assert!(Storage::open(&config).await.is_err());
+        assert_eq!(wal.metadata().unwrap().len(), damaged);
+    });
+}
+
+#[test]
+fn killed_writer_recovers_only_its_unfinished_wal_append() {
+    use std::os::unix::fs::FileExt;
+
+    let root = std::env::temp_dir().join(format!("akasha-short-wal-{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    let _fixture = OwnedFixture(root.clone());
+    let config = config(&root);
+    let authority = root.join("data/authority");
+    let baseline = runtime().block_on(async {
+        let store = Storage::open(&config).await.unwrap();
+        let receipt = store.commit(&request("baseline")).await.unwrap();
+        store.close().await.unwrap();
+        receipt
+    });
+    kill_at(&root, "before-commit", "storage::crash_tests::crash_child");
+    // Reproduce the observed 3,876-byte Full record missing 1,409 bytes.
+    let (_, wal) = interrupted::latest(&authority).unwrap();
+    let before = wal.metadata().unwrap().len();
+    let mut short = vec![0x52; 7 + 3876 - 1409];
+    short[4..6].copy_from_slice(&3876_u16.to_be_bytes());
+    short[6] = 1;
+    // The length field itself is outside the native checksum. An intact
+    // payload with a damaged length must fail even with a matching intent.
+    let crc = crc32fast::hash(&short[6..]);
+    short[..4].copy_from_slice(&crc.to_be_bytes());
+    wal.write_all_at(&short, before).unwrap();
+    runtime().block_on(async {
+        assert!(Storage::open(&config).await.is_err());
+    });
+    assert_eq!(wal.metadata().unwrap().len(), before + short.len() as u64);
+    let mut complete = short[6..].to_vec();
+    complete.resize(1 + 3876, 0x52);
+    short[..4].copy_from_slice(&crc32fast::hash(&complete).to_be_bytes());
+    wal.write_all_at(&short, before).unwrap();
+    wal.sync_all().unwrap();
+    drop(wal);
+    runtime().block_on(async {
+        let store = Storage::open(&config).await.unwrap();
+        assert_eq!(store.sequence().unwrap(), 1);
+        assert_eq!(store.receipt("baseline").unwrap().unwrap(), baseline);
+        assert!(store.recorded_at_ms(1).unwrap() > 0);
+        assert!(store.outbox(1).unwrap().is_some());
+        assert!(store.receipt("crash").unwrap().is_none());
+        assert!(store.outbox(2).unwrap().is_none());
+        for change in request("baseline").changes {
+            assert_eq!(
+                store.current(&change.key).unwrap().unwrap().content,
+                change.content
+            );
+        }
+        let saved = std::fs::read_dir(&authority)
+            .unwrap()
+            .flatten()
+            .find(|e| {
+                e.file_name()
+                    .as_encoded_bytes()
+                    .starts_with(b"interrupted-")
+            })
+            .unwrap();
+        assert_eq!(std::fs::read(saved.path()).unwrap(), short);
+        let retry = store.commit(&request("crash")).await.unwrap();
+        assert_eq!(retry.commit_seq, 2);
+        store.close().await.unwrap();
+        drop(store);
+        let reopened = Storage::open(&config).await.unwrap();
+        assert_eq!(reopened.commit(&request("crash")).await.unwrap(), retry);
+        assert_eq!(reopened.sequence().unwrap(), 2);
+        reopened.close().await.unwrap();
+    });
+}
+
 pub(crate) fn kill_at(root: &Path, phase: &str, test: &str) {
     kill_at_with(root, phase, test, || ());
 }
