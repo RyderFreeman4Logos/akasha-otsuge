@@ -1124,8 +1124,16 @@ impl Index {
                 if outcome == "superseded" {
                     continue;
                 }
-                mode.prepare_batch(&mut pending, &self.table, before, authorize)
+                if !changed {
+                    mode.prepare_batch(
+                        &mut pending,
+                        &self.table,
+                        before,
+                        memory.as_ref().is_some_and(|m| m.previous.is_none()),
+                        authorize,
+                    )
                     .await?;
+                }
                 if let Some(memory) = memory {
                     pending.append_only &= memory.previous.is_none();
                     let body = format!(

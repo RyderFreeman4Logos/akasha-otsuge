@@ -642,13 +642,13 @@ async fn bulk_rechecks_the_lease_at_publication_and_recovers_in_the_same_writer(
     // A short published range (also possible at the Memory-outcome limit) must
     // permit subsequent disjoint appends at its true watermark.
     let mut batch = NativeBatch::new(index.budget_mib);
-    mode.prepare_batch(&mut batch, &index.table, target, &|| Ok(()))
+    mode.prepare_batch(&mut batch, &index.table, target, true, &|| Ok(()))
         .await
         .unwrap();
     assert!(batch.append_only);
 
     let old = memory(&store, "partial", "old update", Some(target)).await;
-    memory(&store, "partial", "new update", Some(old)).await;
+    let updated = memory(&store, "partial", "new update", Some(old)).await;
     let mut mode = SyncMode::for_backlog(2048, false, &|| Ok(()));
     let skipped = index
         .sync_window(&store, old, 1, &mut mode, &|| Ok(()))
@@ -662,6 +662,31 @@ async fn bulk_rechecks_the_lease_at_publication_and_recovers_in_the_same_writer(
             ..
         }
     ));
+    // A replacement forces a keyed merge, including first revisions that follow in this batch.
+    let extra = memory(&store, "extra", "fresh addition", None).await;
+    let merged = index
+        .sync_window(&store, extra, 1, &mut mode, &|| Ok(()))
+        .await
+        .unwrap();
+    assert_eq!((merged.lexical_watermark, merged.indexed_rows), (extra, 2));
+    assert!(matches!(
+        mode,
+        SyncMode::Bulk {
+            native_ceiling: None,
+            ..
+        }
+    ));
+    assert_eq!(
+        index.keyword("update", &scope(), 10).await.unwrap(),
+        vec![("partial".into(), updated)]
+    );
+    let last = memory(&store, "last", "another addition", None).await;
+    let appended = index
+        .sync_window(&store, last, 1, &mut mode, &|| Ok(()))
+        .await
+        .unwrap();
+    assert_eq!(appended.indexed_rows, 3);
+    assert!(matches!(mode, SyncMode::Bulk { native_ceiling: Some(high), .. } if high == last));
     drop(index);
     store.close().await.unwrap();
 }

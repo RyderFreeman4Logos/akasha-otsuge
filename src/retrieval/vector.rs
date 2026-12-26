@@ -284,14 +284,18 @@ impl VectorIndex {
                     revision: reference.commit_seq,
                     outcome,
                 });
-                if outcome != "superseded" {
-                    mode.prepare_batch(&mut pending, &self.table, before, authorize)
-                        .await?;
+                let first_revision = memory.as_ref().is_some_and(|m| m.previous.is_none());
+                if !changed && outcome != "superseded" {
+                    mode.prepare_batch(
+                        &mut pending,
+                        &self.table,
+                        before,
+                        first_revision,
+                        authorize,
+                    )
+                    .await?;
                 }
-                if outcome == "scope_excluded"
-                    && pending.append_only
-                    && memory.as_ref().is_some_and(|m| m.previous.is_none())
-                {
+                if outcome == "scope_excluded" && pending.append_only && first_revision {
                     continue;
                 }
                 if let Some(memory) = memory.filter(|_| outcome == "indexed") {
@@ -323,7 +327,7 @@ impl VectorIndex {
                         key: row_key,
                         id: reference.key.id.clone(),
                         revision: memory.revision.commit_seq,
-                        first_revision: memory.previous.is_none(),
+                        first_revision,
                         scope,
                         text: memory.record.draft.claim.clone(),
                     });

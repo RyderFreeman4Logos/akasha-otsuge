@@ -45,6 +45,7 @@ impl<'a> SyncMode<'a> {
         batch: &mut NativeBatch,
         table: &Table,
         before: u64,
+        first_revision: bool,
         authorize: &(impl Fn() -> Result<()> + Sync),
     ) -> Result<()> {
         if let Self::Bulk {
@@ -57,6 +58,9 @@ impl<'a> SyncMode<'a> {
             // attempt rescans the table unless we publish the whole completed prefix.
             let high = match native_ceiling.take() {
                 Some(high) => high,
+                // A window starting with a replacement can use keyed merges throughout.
+                // Leave an unknown ceiling unknown so the next append still checks for replay.
+                None if !first_revision => return Ok(()),
                 None => {
                     // A killed writer can leave rows beyond the durable watermark.
                     let mut stream = table
