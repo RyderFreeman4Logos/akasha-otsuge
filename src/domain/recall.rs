@@ -156,7 +156,7 @@ impl RecallDraft {
 impl Domain<'_> {
     fn recall_selection(
         &self,
-        context: &ReadContext,
+        permission: &history::ReadPermission,
         draft: &RecallDraft,
         validated: u64,
     ) -> Result<Vec<SourceSpan>> {
@@ -173,7 +173,7 @@ impl Domain<'_> {
             if !draft.scope.contains(&memory.record.draft.scope) && !applicable_rule {
                 return Err(error("SCOPE_DENIED"));
             }
-            self.permission(context, Some(&memory.record.draft.scope))?;
+            permission.check(Some(&memory.record.draft.scope))?;
             if draft.retrieval_mode == RetrievalMode::CurrentState
                 && !memory.record.draft.valid_at(now)
             {
@@ -202,7 +202,7 @@ impl Domain<'_> {
                 .chain(memory.record.approval.iter().map(|a| &a.source))
             {
                 let source = self.span(span)?;
-                self.permission(context, Some(&source.payload.scope))?;
+                permission.check(Some(&source.payload.scope))?;
                 if !sources.contains(span) {
                     sources.push(span.clone());
                 }
@@ -216,7 +216,7 @@ impl Domain<'_> {
             if !draft.scope.contains(&source.payload.scope) {
                 return Err(error("SCOPE_DENIED"));
             }
-            self.permission(context, Some(&source.payload.scope))?;
+            permission.check(Some(&source.payload.scope))?;
             if span.revision > draft.read_seq && draft.retrieval_mode != RetrievalMode::CurrentState
             {
                 return Err(error("STALE_RECALL"));
@@ -346,11 +346,12 @@ impl Domain<'_> {
         };
         self.storage
             .commit_checked(|| {
-                let permission_revision = self.permission(context, Some(&draft.scope))?;
+                let permission = self.read_permission(context)?;
+                let permission_revision = permission.check(Some(&draft.scope))?;
                 let validated = self.storage.sequence()?;
-                let sources = self.recall_selection(context, draft, validated)?;
+                let sources = self.recall_selection(&permission, draft, validated)?;
                 for evidence in proposals {
-                    let view = self.checked_candidate(context, &draft.scope, evidence)?;
+                    let view = self.checked_candidate(&permission, &draft.scope, evidence)?;
                     if !view
                         .record
                         .draft
@@ -443,14 +444,14 @@ impl Domain<'_> {
     ) -> Result<ReadResult<RecallReceipt>> {
         self.storage
             .serialized_read(|| {
-                self.permission(context, None)?;
+                let permission = self.read_permission(context)?;
                 let data = self.read_recall(context, receipt)?;
-                self.permission(context, Some(&data.record.scope))?;
+                permission.check(Some(&data.record.scope))?;
                 for reference in &data.record.selected {
                     let memory = self
                         .revision(&reference.key.id, reference.commit_seq)?
                         .ok_or_else(|| error("REVISION_NOT_FOUND"))?;
-                    self.permission(context, Some(&memory.record.draft.scope))?;
+                    permission.check(Some(&memory.record.draft.scope))?;
                 }
                 for evidence in &data.record.proposals {
                     let proposal = self
@@ -461,16 +462,19 @@ impl Domain<'_> {
                     {
                         return Err(error("RECALL_CORRUPT"));
                     }
-                    self.permission(context, Some(&proposal.record.draft.scope))?;
+                    permission.check(Some(&proposal.record.draft.scope))?;
                 }
                 for span in &data.record.sources {
-                    self.permission(context, Some(&self.span(span)?.payload.scope))?;
+                    permission.check(Some(&self.span(span)?.payload.scope))?;
                 }
                 let validated_at_seq = self.storage.sequence()?;
                 if check_selected {
                     let now = now_ms()?;
                     for reference in &data.record.selected {
-                        let loaded = self.authorize_memory(context, &reference.key.id)?;
+                        if !id(&reference.key.id) {
+                            return Err(error("INVALID_MEMORY"));
+                        }
+                        let loaded = self.granted_memory(&permission, &reference.key.id)?;
                         let current =
                             self.adopted_at(&reference.key.id, validated_at_seq, loaded)?;
                         if !current.is_some_and(|memory| {

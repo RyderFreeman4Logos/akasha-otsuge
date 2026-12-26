@@ -216,17 +216,19 @@ impl Domain<'_> {
         evidence: &CandidateEvidence,
     ) -> Result<MemoryView> {
         self.storage
-            .serialized_read(|| self.checked_candidate(context, scope, evidence))
+            .serialized_read(|| {
+                self.checked_candidate(&self.read_permission(context)?, scope, evidence)
+            })
             .await
     }
 
     pub(super) fn checked_candidate(
         &self,
-        context: &ReadContext,
+        permission: &history::ReadPermission,
         scope: &Scope,
         evidence: &CandidateEvidence,
     ) -> Result<MemoryView> {
-        self.permission(context, Some(scope))?;
+        permission.check(Some(scope))?;
         let review = self
             .storage
             .current(&key(&evidence.review_id)?)?
@@ -236,7 +238,7 @@ impl Domain<'_> {
         if !scope.contains(&detail.item.scope) {
             return Err(error("SCOPE_DENIED"));
         }
-        self.permission(context, Some(&detail.item.scope))?;
+        permission.check(Some(&detail.item.scope))?;
         if !matches!(
             detail.item.state,
             ReviewState::Open | ReviewState::Investigating
@@ -256,7 +258,7 @@ impl Domain<'_> {
             if !scope.contains(&source.payload.scope) {
                 return Err(error("SCOPE_DENIED"));
             }
-            self.permission(context, Some(&source.payload.scope))?;
+            permission.check(Some(&source.payload.scope))?;
         }
         Ok(proposal)
     }

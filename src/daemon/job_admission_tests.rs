@@ -25,6 +25,86 @@ async fn submit_search(service: &Arc<Service>, scope: &Scope, id: &str) {
 }
 
 #[tokio::test]
+async fn serial_search_yields_only_to_its_waiting_captures() {
+    let (root, mut service, binding) =
+        fixture("serial-captures", "[runtime]\nmax_concurrent_jobs=1").await;
+    submit_search(&service, &binding.scope, "search").await;
+    for id in ["first", "second"] {
+        service
+            .submit(id.into(), binding.clone(), root.0.join(id))
+            .await
+            .unwrap();
+    }
+    for expected in ["first", "second", "search", "late"] {
+        let mut scan = service.active().unwrap().1;
+        let mut wait = ScanWait::Clear;
+        let started = next(&service, &mut scan, 0, &BTreeSet::new(), &mut wait).await;
+        assert_eq!(started.as_deref(), Some(expected));
+        if expected == "first" {
+            service
+                .submit("late".into(), binding.clone(), root.0.join("late"))
+                .await
+                .unwrap();
+        }
+        let occupied = BTreeSet::from([expected.to_string()]);
+        for i in 1..scan.len() {
+            assert!(
+                next(&service, &mut scan, i, &occupied, &mut wait)
+                    .await
+                    .is_none()
+            );
+        }
+        let (revision, job) = service.job(expected).unwrap();
+        service
+            .finish_job(job, revision, "succeeded", None)
+            .await
+            .unwrap();
+        if expected == "first" {
+            service.close(Ok(())).await.unwrap();
+            service = reopen_service(service).await.unwrap();
+        }
+    }
+    service.storage.close().await.unwrap();
+}
+
+#[test]
+fn a_free_serial_slot_protects_each_search_that_individually_declines() {
+    let mut turns = CaptureTurns::new();
+    let empty = Arc::new(MixedQueue::default());
+    let mut scan = ["older".into(), "waiting".into()];
+    // Both running records exceed the remaining disk reserve, leaving the slot free.
+    for i in 0..scan.len() {
+        empty
+            .choose(
+                &mut scan,
+                i,
+                &BTreeSet::new(),
+                1,
+                &mut turns,
+                || unreachable!(),
+            )
+            .unwrap();
+    }
+    turns.remove("older");
+    let arrivals = Arc::new(MixedQueue {
+        searches: BTreeSet::from(["waiting".into()]),
+        captures: BTreeSet::from(["late".into()]),
+    });
+    let mut scan = ["waiting".into(), "late".into()];
+    arrivals
+        .choose(
+            &mut scan,
+            0,
+            &BTreeSet::new(),
+            1,
+            &mut turns,
+            || unreachable!(),
+        )
+        .unwrap();
+    assert_eq!(scan[0], "waiting");
+}
+
+#[tokio::test]
 async fn mixed_scan_reconsiders_the_oldest_search_after_a_cap_raise() {
     check_cap_change(1, "mixed-cap-raise").await;
 }
@@ -267,8 +347,11 @@ async fn mixed_scan_retires_a_search_expiring_during_admission() {
         .await
         .unwrap();
     let (revision, mut oldest) = service.local_job("oldest").unwrap();
-    let deadline = ipc::now_ms().unwrap();
-    oldest.queue_deadline_ms = deadline;
+    // The save and submission can share a millisecond. Make the job ready at inspection.
+    let inspected_at_ms = ipc::now_ms().unwrap() - 1;
+    oldest.accepted_at_ms = inspected_at_ms;
+    oldest.retry_at_ms = inspected_at_ms;
+    oldest.queue_deadline_ms = inspected_at_ms + 1;
     service
         .save_job(&oldest, Some(revision), vec![])
         .await
@@ -282,7 +365,7 @@ async fn mixed_scan_retires_a_search_expiring_during_admission() {
                 &mut admission,
                 &service.config.pin(),
                 &mut ScanWait::Clear,
-                deadline - 1
+                inspected_at_ms
             )
             .await
             .unwrap()

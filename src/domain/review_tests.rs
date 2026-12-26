@@ -107,6 +107,120 @@ async fn seed(store: &Storage) -> ReviewDecision {
     }
 }
 
+#[tokio::test]
+async fn recall_loads_one_live_grant_per_serialized_operation() {
+    use history::GRANT_READS;
+    let root = std::env::temp_dir().join(format!("akasha-grant-{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    let _fixture = Fixture(root.clone());
+    let store = Storage::open(&config(&root)).await.unwrap();
+    let domain = Domain::new(&store);
+    let decision = seed(&store).await;
+    let reader = context();
+    let grant = store.receipt("grant").unwrap().unwrap().commit_seq;
+    let evidence = CandidateEvidence {
+        review_id: decision.id.clone(),
+        revision: domain.memory("memory").unwrap().unwrap().revision,
+    };
+    let once = || GRANT_READS.with(|reads| assert_eq!(reads.replace(0), 1));
+    GRANT_READS
+        .scope(std::cell::Cell::new(0), async {
+            domain
+                .current_candidate(&reader, &scope(), &evidence)
+                .await
+                .unwrap();
+            once();
+        })
+        .await;
+    let preview = domain
+        .preview_decision(&reader, "approve", &decision, &policy())
+        .await
+        .unwrap();
+    domain
+        .apply_decision(
+            &reader,
+            "approve",
+            &decision,
+            &preview.preview_sha256,
+            "fixture-operator",
+            &policy(),
+        )
+        .await
+        .unwrap();
+    GRANT_READS
+        .scope(std::cell::Cell::new(0), async {
+            let read = domain.get(&reader, "memory", None).await.unwrap();
+            once();
+            let MemoryState::Active(item) = read.data else {
+                panic!("approved memory missing")
+            };
+            let draft = RecallDraft {
+                request_id: "selection".into(),
+                output: item.memory.record.draft.claim,
+                scope: scope(),
+                read_seq: read.read_seq,
+                retrieval_mode: RetrievalMode::CurrentState,
+                selected: vec![item.memory.revision],
+                sources: vec![],
+                status: RecallStatus::Found,
+                coverage: Coverage {
+                    complete: true,
+                    gaps: vec![],
+                },
+                truncation: None,
+                config_generation: 1,
+                index_generation: None,
+            };
+            domain.prepare_recall(&reader, &draft).await.unwrap();
+            once();
+            let receipt = domain
+                .read_recall_receipt(&reader, "selection", true)
+                .await
+                .unwrap();
+            once();
+            assert_eq!(receipt.data.record.permission_revision, grant);
+            assert_eq!(receipt.data.record.sources.len(), 2);
+            let narrow = Scope {
+                project: Some("other".into()),
+                ..scope()
+            };
+            domain
+                .set_read_grant("shrink", "operator", Some(&narrow), Some(grant), 1)
+                .await
+                .unwrap();
+            assert_eq!(
+                domain.get(&reader, "memory", None).await.unwrap_err().code,
+                "READ_DENIED"
+            );
+            once();
+            assert_eq!(
+                domain
+                    .prepare_recall(&reader, &draft)
+                    .await
+                    .unwrap_err()
+                    .code,
+                "READ_DENIED"
+            );
+            once();
+            assert_eq!(
+                domain
+                    .recall_receipt(&reader, "selection")
+                    .await
+                    .unwrap_err()
+                    .code,
+                "READ_DENIED"
+            );
+            once();
+            assert_eq!(
+                domain.get(&reader, " ", None).await.unwrap_err().code,
+                "INVALID_MEMORY"
+            );
+            assert_eq!(GRANT_READS.with(std::cell::Cell::get), 0);
+        })
+        .await;
+    store.close().await.unwrap();
+}
+
 #[test]
 #[ignore = "launched only by the review crash supervisor"]
 fn review_crash_child() {

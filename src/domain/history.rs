@@ -154,6 +154,26 @@ struct ReadGrant {
     scope: Option<Scope>,
 }
 
+#[cfg(test)]
+tokio::task_local! {
+    pub(super) static GRANT_READS: std::cell::Cell<usize>;
+}
+
+/// Reuse only inside one synchronous serialized_read or commit_checked callback.
+pub(super) struct ReadPermission {
+    allowed: Scope,
+    revision: u64,
+}
+
+impl ReadPermission {
+    pub(super) fn check(&self, scope: Option<&Scope>) -> Result<u64> {
+        if scope.is_some_and(|scope| !self.allowed.contains(scope)) {
+            return Err(error("READ_DENIED"));
+        }
+        Ok(self.revision)
+    }
+}
+
 impl Domain<'_> {
     /// Administrative server operation; the caller must authenticate the grant change.
     pub async fn set_read_grant(
@@ -189,6 +209,12 @@ impl Domain<'_> {
     }
 
     pub(crate) fn permission(&self, context: &ReadContext, scope: Option<&Scope>) -> Result<u64> {
+        self.read_permission(context)?.check(scope)
+    }
+
+    pub(super) fn read_permission(&self, context: &ReadContext) -> Result<ReadPermission> {
+        #[cfg(test)]
+        let _ = GRANT_READS.try_with(|n| n.set(n.get() + 1));
         let revision = self
             .storage
             .current(&grant_key(&context.principal))?
@@ -203,11 +229,10 @@ impl Domain<'_> {
         {
             return Err(error("DOMAIN_CORRUPT"));
         }
-        let allowed = grant.scope.ok_or_else(|| error("READ_DENIED"))?;
-        if scope.is_some_and(|scope| !allowed.contains(scope)) {
-            return Err(error("READ_DENIED"));
-        }
-        Ok(revision.commit_seq)
+        Ok(ReadPermission {
+            allowed: grant.scope.ok_or_else(|| error("READ_DENIED"))?,
+            revision: revision.commit_seq,
+        })
     }
 
     pub(crate) async fn ensure_local_reader(
@@ -306,17 +331,20 @@ impl Domain<'_> {
             .transpose()
     }
 
-    pub(super) fn authorize_memory(
-        &self,
-        context: &ReadContext,
-        memory: &str,
-    ) -> Result<Option<MemoryView>> {
+    fn authorize_memory(&self, context: &ReadContext, memory: &str) -> Result<Option<MemoryView>> {
         if !id(memory) {
             return Err(error("INVALID_MEMORY"));
         }
-        self.permission(context, None)?;
+        self.granted_memory(&self.read_permission(context)?, memory)
+    }
+
+    pub(super) fn granted_memory(
+        &self,
+        permission: &ReadPermission,
+        memory: &str,
+    ) -> Result<Option<MemoryView>> {
         let current = self.memory(memory)?;
-        self.permission(context, current.as_ref().map(|v| &v.record.draft.scope))?;
+        permission.check(current.as_ref().map(|v| &v.record.draft.scope))?;
         Ok(current)
     }
 

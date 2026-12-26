@@ -2009,7 +2009,7 @@ impl MixedQueue {
         }
     }
 
-    // Return true on the first opportunity to share the last slot with a capture.
+    // Return true on the first opportunity to yield the last slot to a capture.
     fn choose(
         self: &Arc<Self>,
         scan: &mut [String],
@@ -2020,24 +2020,24 @@ impl MixedQueue {
         active_ids: impl FnOnce() -> Result<Vec<String>>,
     ) -> Result<bool> {
         let (inspected, ids) = scan.split_at_mut(index);
-        if cap < 2 || owned.len() + 1 < cap || owned.contains(&ids[0]) {
+        let serial = cap == 1 && owned.is_empty();
+        if (!serial && cap < 2) || owned.len() + 1 < cap || owned.contains(&ids[0]) {
             return Ok(false);
         }
-        // A cap change can leave a younger turn from a previous scan. Only a
-        // protected search ahead of this cursor can defer freezing its cohort.
+        // A serial slot is free for each individual attempt, even when a
+        // previous running record would not fit above the disk reserve.
         let first_turn = !turns.contains_key(&ids[0]);
-        if first_turn && !inspected.iter().any(|id| turns.contains_key(id)) {
+        if first_turn && (serial || !inspected.iter().any(|id| turns.contains_key(id))) {
             turns.insert(ids[0].clone(), Arc::clone(self));
         }
         if self.captures.is_empty()
             || owned.len() >= cap
-            || owned.is_disjoint(&self.searches)
+            || (!serial && owned.is_disjoint(&self.searches))
             || !owned.is_disjoint(&self.captures)
         {
             return Ok(false);
         }
-        // An ordinary search is already running. Let one waiting capture use the
-        // last slot, without passing an older model, maintenance, or other job.
+        // Never promote a capture past an older model, maintenance or other job.
         let Some(next) =
             (1..ids.len()).find(|&i| !owned.contains(&ids[i]) && self.captures.contains(&ids[i]))
         else {
@@ -2922,7 +2922,8 @@ impl Service {
             }
             kinds.observe(&job);
         }
-        admission.turns.clear();
+        // Same-process storage reopen carries turns across a budget change.
+        admission.turns.retain(|id, _| kinds.searches.contains(id));
         admission.capture_since_scan = false;
         admission.kinds = if kinds.captures.is_empty() {
             Arc::default()

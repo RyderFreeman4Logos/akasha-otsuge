@@ -117,7 +117,6 @@ pub(super) async fn segmented(
         return Ok(None);
     };
     let dataset = wrapper.get().await.map_err(index_error)?;
-    let indices = dataset.load_indices().await.map_err(index_error)?;
     let search_cache = index
         .owner
         .search_cache
@@ -131,6 +130,7 @@ pub(super) async fn segmented(
     {
         return project(&dataset, &hit.ids, limit).await.map(Some);
     }
+    let indices = dataset.load_indices().await.map_err(index_error)?;
     let by_name = |name: &str| {
         indices
             .iter()
