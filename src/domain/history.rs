@@ -260,11 +260,25 @@ impl Domain<'_> {
         })
     }
 
-    pub(super) fn resolve_adoption(&self, state: Revision, memory_id: &str) -> Result<MemoryView> {
+    pub(super) fn resolve_adoption(
+        &self,
+        state: Revision,
+        memory_id: &str,
+        loaded: Option<MemoryView>,
+    ) -> Result<MemoryView> {
         let head: AdoptionHead = serde_json::from_str(&state.content)?;
-        let memory = self
-            .revision(memory_id, state.commit_seq)?
-            .ok_or_else(|| error("DOMAIN_CORRUPT"))?;
+        // A newer proposal may be pending. Only reuse the exact revision read in this operation.
+        let memory = match loaded {
+            Some(view)
+                if view.revision.commit_seq == state.commit_seq
+                    && view.revision.key == memory_key(memory_id) =>
+            {
+                view
+            }
+            _ => self
+                .revision(memory_id, state.commit_seq)?
+                .ok_or_else(|| error("DOMAIN_CORRUPT"))?,
+        };
         if head.schema_version != 1
             || head.memory_id != memory_id
             || head.scope != memory.record.draft.scope
@@ -280,21 +294,30 @@ impl Domain<'_> {
         Ok(memory)
     }
 
-    pub(super) fn adopted_at(&self, memory: &str, at: u64) -> Result<Option<MemoryView>> {
+    pub(super) fn adopted_at(
+        &self,
+        memory: &str,
+        at: u64,
+        loaded: Option<MemoryView>,
+    ) -> Result<Option<MemoryView>> {
         self.storage
             .at(&adoption_key(memory), at)?
-            .map(|state| self.resolve_adoption(state, memory))
+            .map(|state| self.resolve_adoption(state, memory, loaded))
             .transpose()
     }
 
-    pub(super) fn authorize_memory(&self, context: &ReadContext, memory: &str) -> Result<()> {
+    pub(super) fn authorize_memory(
+        &self,
+        context: &ReadContext,
+        memory: &str,
+    ) -> Result<Option<MemoryView>> {
         if !id(memory) {
             return Err(error("INVALID_MEMORY"));
         }
         self.permission(context, None)?;
         let current = self.memory(memory)?;
         self.permission(context, current.as_ref().map(|v| &v.record.draft.scope))?;
-        Ok(())
+        Ok(current)
     }
 
     pub async fn get(
@@ -305,10 +328,10 @@ impl Domain<'_> {
     ) -> Result<ReadResult<MemoryState>> {
         self.storage
             .serialized_read(|| {
-                self.authorize_memory(context, memory)?;
+                let current = self.authorize_memory(context, memory)?;
                 let validated = self.storage.sequence()?;
                 let read_seq = at.unwrap_or(validated);
-                let data = match self.adopted_at(memory, read_seq)? {
+                let data = match self.adopted_at(memory, read_seq, current)? {
                     None => MemoryState::Absent,
                     Some(memory) if memory.record.lifecycle == Lifecycle::Active => {
                         MemoryState::Active(self.timed(memory)?)
@@ -343,7 +366,7 @@ impl Domain<'_> {
             return Err(error("DOMAIN_CORRUPT"));
         }
         let seq = state.commit_seq;
-        let memory = self.resolve_adoption(state, &head.memory_id)?;
+        let memory = self.resolve_adoption(state, &head.memory_id, None)?;
         if self
             .storage
             .at(&adoption_key(&head.memory_id), at)?
@@ -591,7 +614,7 @@ impl Domain<'_> {
         }
         self.storage
             .serialized_read(|| {
-                self.authorize_memory(context, memory)?;
+                let current = self.authorize_memory(context, memory)?;
                 let seqs = self.storage.revision_seqs(
                     &memory_key(memory),
                     from,
@@ -599,7 +622,7 @@ impl Domain<'_> {
                     cursor.map(|c| c.after),
                     budget.limit,
                 )?;
-                let adopted = self.adopted_at(memory, to)?;
+                let adopted = self.adopted_at(memory, to, current)?;
                 let mut items = Vec::new();
                 let mut bytes = 0;
                 for seq in seqs.iter().take(budget.limit) {

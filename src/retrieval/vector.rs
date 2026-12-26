@@ -84,6 +84,7 @@ pub(crate) struct VectorIndex {
     lexical_generation: String,
     pub generation: String,
     pub(super) table: Table,
+    rankings: LanceCache,
     group_search: bool,
     checkpoint_rows: usize,
     schema: Arc<Schema>,
@@ -113,11 +114,11 @@ impl EmbeddingRow {
 
 impl VectorIndex {
     pub async fn open(
-        connection: &Connection,
+        owner: &IndexOwner,
         progress: &VectorStatus,
         lexical_generation: &str,
-        budget_mib: u32,
     ) -> Result<Self> {
+        let connection = &owner.connection;
         let dimension =
             i32::try_from(progress.dimension).map_err(|_| error("INVALID_DIMENSION"))?;
         let schema = Arc::new(Schema::new(vec![
@@ -175,9 +176,10 @@ impl VectorIndex {
             lexical_generation: lexical_generation.into(),
             table,
             schema,
+            rankings: owner.search_cache.with_key_prefix("akasha-ann-cosine-16"),
             // Only the constrained (512 MiB) profile demonstrated a benefit from serial groups.
-            group_search: budget_mib <= 512,
-            checkpoint_rows: ((budget_mib as usize * 1024 * 1024 / 16)
+            group_search: owner.budget_mib <= 512,
+            checkpoint_rows: ((owner.budget_mib as usize * 1024 * 1024 / 16)
                 / (progress.dimension as usize * std::mem::size_of::<f32>()))
             .max(1),
             maintained_version: std::sync::atomic::AtomicU64::new(0),
@@ -679,17 +681,7 @@ impl VectorIndex {
         let dataset = native.get().await;
         authorize()?;
         let dataset = dataset.map_err(index_error)?;
-        if self.group_search
-            && let Some(rows) =
-                segments::search(&dataset, vector, &filter, limit, &authorize).await?
-        {
-            return Ok(rows);
-        }
-        let cache = dataset
-            .session()
-            .file_metadata_cache()
-            .with_key_prefix("akasha-ann-cosine-16")
-            .with_key_prefix(dataset.uri());
+        let cache = self.rankings.with_key_prefix(dataset.uri());
         let mut digest = Sha256::new();
         for component in vector {
             digest.update(component.to_le_bytes());
@@ -712,6 +704,12 @@ impl VectorIndex {
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             authorize()?;
             return result;
+        }
+        if self.group_search
+            && let Some(rows) =
+                segments::search(&dataset, vector, &filter, limit, &authorize).await?
+        {
+            return Ok(rows);
         }
         #[cfg(test)]
         self.ordinary_scans

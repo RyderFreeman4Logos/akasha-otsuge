@@ -118,6 +118,19 @@ pub(super) async fn segmented(
     };
     let dataset = wrapper.get().await.map_err(index_error)?;
     let indices = dataset.load_indices().await.map_err(index_error)?;
+    let search_cache = index
+        .owner
+        .search_cache
+        .with_key_prefix("akasha-segmented-fts")
+        .with_key_prefix(dataset.uri());
+    let key = RankingKey(format!("{scope}:{limit}:{}", hash(query.as_bytes())));
+    // A replacement can reuse the table URI and version. Only reuse this exact snapshot.
+    let snapshot = Arc::downgrade(&dataset);
+    if let Some(hit) = search_cache.get_with_key(&key).await
+        && hit.snapshot.ptr_eq(&snapshot)
+    {
+        return project(&dataset, &hit.ids, limit).await.map(Some);
+    }
     let by_name = |name: &str| {
         indices
             .iter()
@@ -139,15 +152,6 @@ pub(super) async fn segmented(
     let Some(mut missing_scope) = uncovered(&dataset, "scope", &scope_indices) else {
         return Ok(None);
     };
-    let witnesses = index.owner.fts_witnesses.with_key_prefix(dataset.uri());
-    let key = RankingKey(format!("{scope}:{limit}:{}", hash(query.as_bytes())));
-    // A replacement can reuse the table URI and version. Only reuse this exact snapshot.
-    let snapshot = Arc::downgrade(&dataset);
-    if let Some(hit) = witnesses.get_with_key(&key).await
-        && hit.snapshot.ptr_eq(&snapshot)
-    {
-        return project(&dataset, &hit.ids, limit).await.map(Some);
-    }
     let equals = SargableQuery::Equals(scope.to_owned().into());
     let mut allowed = RowAddrTreeMap::new();
     for segment in scope_indices {
@@ -208,7 +212,7 @@ pub(super) async fn segmented(
     let mut matching = Vec::new();
     // Divide one metadata-cache-sized allowance among the daemon's 16 possible readers.
     let mut remaining =
-        (cache.capacity_bytes().unwrap_or(0) + witnesses.capacity_bytes().unwrap_or(0)) / 16;
+        (cache.capacity_bytes().unwrap_or(0) + search_cache.capacity_bytes().unwrap_or(0)) / 16;
     // BM25 document frequencies and average length come from the whole indexed corpus.
     for segment in &body {
         let (store, segment_cache) = body_store(&dataset, segment, &cache).await?;
@@ -221,7 +225,7 @@ pub(super) async fn segmented(
         let stats = InvertedIndex::exact_segment_statistics_with_witness_cache(
             store,
             &segment_cache,
-            &witnesses.with_key_prefix(&segment.uuid.to_string()),
+            &search_cache.with_key_prefix(&segment.uuid.to_string()),
             tokens.clone(),
             &params,
             if in_scope { remaining } else { 0 },
@@ -309,7 +313,7 @@ pub(super) async fn segmented(
     }
     let ids = best.into_iter().map(|d| d.row_id).collect::<Box<[_]>>();
     let result = project(&dataset, &ids, limit).await?;
-    witnesses
+    search_cache
         .insert_with_key(&key, Arc::new(Ranking { snapshot, ids }))
         .await;
     Ok(Some(result))

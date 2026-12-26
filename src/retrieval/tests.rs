@@ -1878,6 +1878,8 @@ async fn constrained_wide_ann_routes_only_fully_indexed_sparse_scopes() {
             index.search(&query, &scope(), 8, || Ok(())).await.unwrap(),
             oracle(ROWS + 1, true)
         );
+        // Cycling file metadata must not evict the ordinary scan's snapshot ranking.
+        current.session().file_metadata_cache().clear().await;
         for _ in 0..2 {
             assert_eq!(scans(), before_append_read + usize::from(budget == 2048));
             assert_eq!(
@@ -2481,16 +2483,28 @@ async fn segmented_lexical_tail_does_not_read_unrelated_postings() {
     .unwrap();
     let store = Storage::open(&config).await.unwrap();
     let index = Index::open(&config, &store).await.unwrap();
+    // Adjacent 256-row fragments can compact, but remapping their entire index exceeds 1024 rows.
     for i in 0..6 {
-        append_lexical_range(&index, i * 512..(i + 1) * 512, &scope()).await;
+        append_lexical_range(&index, i * 256..(i + 1) * 256, &scope()).await;
     }
-    // Six disjoint 512-row segments per column; each fragment is already compact.
+    lexical::ensure_indexes(&index.table, 4, true, true, &|| Ok(()))
+        .await
+        .unwrap();
+    // Five more segments, each with a single fragment.
+    for start in (1536..3072).step_by(320) {
+        append_lexical_range(&index, start..(start + 320).min(3072), &scope()).await;
+    }
     lexical::ensure_indexes(&index.table, 1, true, true, &|| Ok(()))
         .await
         .unwrap();
     let dataset = index.table.dataset().unwrap().get().await.unwrap();
     let segments = dataset.load_indices().await.unwrap();
     assert_eq!(segments.len(), 18);
+    assert!(
+        segments
+            .iter()
+            .any(|s| s.name == "body_idx" && s.fragment_bitmap.as_ref().unwrap().len() == 6)
+    );
     let root = fixture
         .0
         .join("data/search")
