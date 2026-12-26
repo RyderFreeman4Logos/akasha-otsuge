@@ -91,6 +91,7 @@ dependencies = [
  "arrow-schema",
  "async-trait",
  "chrono",
+ "crc32fast",
  "futures",
  "lance",
  "lance-index",

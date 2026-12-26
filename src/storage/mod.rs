@@ -8,6 +8,7 @@ mod disk;
 mod history;
 mod import;
 mod import_publish;
+mod interrupted;
 mod layout;
 mod mempal;
 mod native;
@@ -316,7 +317,12 @@ impl Storage {
     async fn open_admitted(config: &ResolvedConfig, admission: &layout::Admission) -> Result<Self> {
         let (root, created) = layout::open_root(admission)?;
         let store = Self {
-            tree: Self::open_tree(config, &root)?,
+            tree: match Self::open_tree(config, &root) {
+                Err(error) if !created && interrupted::recover(&root.path(), &error)? => {
+                    Self::open_tree(config, &root)?
+                }
+                result => result?,
+            },
             writer: Default::default(),
             root: root.path(),
             budget_mib: config.config().runtime.memory_budget_mib,
@@ -334,6 +340,7 @@ impl Storage {
                 return Err(StorageError::new("UNSUPPORTED_STORAGE_FORMAT"));
             }
             store.sequence()?;
+            interrupted::clear_stale(&store.root)?;
             Ok(())
         }
         .await;
@@ -407,6 +414,7 @@ impl Storage {
         use_reserved_space: bool,
     ) -> Result<CommitReceipt> {
         let writer = self.writer.clone().lock_owned().await;
+        self.tree.ready_for_commit()?;
         let mut request = match prepare()? {
             CommitPlan::Write(request) => request,
             CommitPlan::Reuse(receipt) => return Ok(receipt),
@@ -501,24 +509,27 @@ impl Storage {
         let tree = self.tree.clone();
         // Once admitted, the transaction and its serialization lease outlive a cancelled caller.
         tokio::spawn(async move {
-            let _tree = tree;
             let _writer = writer;
+            tree.arm_commit(seq)?;
             #[cfg(test)]
-            {
-                crash_tests::checkpoint("before-commit");
+            crash_tests::checkpoint("before-commit");
+            #[cfg(test)]
+            let result =
                 if std::env::var("AKASHA_TEST_CRASH_PHASE").as_deref() == Ok("commit-pending") {
-                    crash_tests::observe_commit(&_tree.runtime, tx, || {
+                    crash_tests::observe_commit(&tree.runtime, tx, || {
                         crash_tests::checkpoint("commit-pending");
                     })
-                    .await?;
+                    .await
                 } else {
-                    tx.commit().await?;
-                }
-                crash_tests::checkpoint("after-commit");
-            }
+                    tx.commit().await
+                };
             #[cfg(not(test))]
-            tx.commit().await?;
-            Ok::<_, surrealkv::Error>(())
+            let result = tx.commit().await;
+            tree.finish_commit()?;
+            result?;
+            #[cfg(test)]
+            crash_tests::checkpoint("after-commit");
+            Ok::<_, StorageError>(())
         })
         .await
         .map_err(|source| StorageError {

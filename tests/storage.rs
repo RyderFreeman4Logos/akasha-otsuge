@@ -356,6 +356,107 @@ fn files(root: &std::path::Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>>
     result
 }
 
+async fn reject_damaged_acknowledged_wal(damage: impl FnOnce(&mut Vec<u8>, usize, usize)) {
+    use std::error::Error;
+
+    let fixture = Fixture::new();
+    let config = fixture.config();
+    let store = Storage::open(&config).await.unwrap();
+    let directory = config.config().paths.data_dir.join("authority/kv/wal");
+    let (wal, schema) = files(&directory)
+        .into_iter()
+        .rfind(|(path, bytes)| {
+            path.extension().is_some_and(|ext| ext == "wal") && !bytes.is_empty()
+        })
+        .unwrap();
+    let middle = schema.len();
+    let first = store.commit(&request()).await.unwrap();
+    let last = std::fs::read(&wal).unwrap().len();
+    let mut next = request();
+    next.request_id = "request-2".into();
+    for change in &mut next.changes {
+        change.key.id.push_str("-second");
+    }
+    let second = store.commit(&next).await.unwrap();
+    store.close().await.unwrap();
+    drop(store);
+
+    // Check that each acknowledged batch occupies one complete Full record.
+    let original = std::fs::read(&wal).unwrap();
+    for (start, end) in [(middle, last), (last, original.len())] {
+        let len = u16::from_be_bytes([original[start + 4], original[start + 5]]);
+        assert_eq!(original[start + 6], 1);
+        assert_eq!(start + 7 + usize::from(len), end);
+    }
+    let mut damaged = original.clone();
+    damage(&mut damaged, middle, last);
+    std::fs::write(&wal, damaged).unwrap();
+    let before = files(&directory);
+    for _ in 0..2 {
+        let error = match Storage::open(&config).await {
+            Err(error) => error,
+            Ok(store) => {
+                store.close().await.unwrap();
+                panic!("accepted damaged WAL");
+            }
+        };
+        if error.code == "STORAGE_ERROR" {
+            // An unrelated failure such as a busy native lock must not pass this test.
+            let cause = error
+                .source()
+                .and_then(|e| e.downcast_ref::<surrealkv::Error>());
+            assert!(
+                matches!(cause, Some(surrealkv::Error::WalCorruption { .. })),
+                "{cause:?}"
+            );
+        } else {
+            assert_eq!(error.code, "STORAGE_CORRUPT");
+        }
+        assert_eq!(files(&directory), before);
+    }
+
+    // Restoring only the fixture WAL must make both receipts readable again.
+    std::fs::write(&wal, original).unwrap();
+    let reopened = Storage::open(&config).await.unwrap();
+    assert_eq!(reopened.receipt("request-1").unwrap(), Some(first));
+    assert_eq!(reopened.receipt("request-2").unwrap(), Some(second));
+    reopened.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn acknowledged_wal_refuses_one_missing_byte() {
+    reject_damaged_acknowledged_wal(|bytes, _, _| bytes.truncate(bytes.len() - 1)).await;
+}
+
+#[tokio::test]
+async fn acknowledged_wal_refuses_a_short_final_payload() {
+    reject_damaged_acknowledged_wal(|bytes, _, last| {
+        let payload = last + 7;
+        bytes.truncate(payload + (bytes.len() - payload) / 2);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn acknowledged_wal_refuses_a_corrupt_complete_tail() {
+    reject_damaged_acknowledged_wal(|bytes, _, _| *bytes.last_mut().unwrap() ^= 1).await;
+}
+
+#[tokio::test]
+async fn acknowledged_wal_refuses_a_length_bit_flip_that_looks_like_a_short_write() {
+    reject_damaged_acknowledged_wal(|bytes, _, last| {
+        // Increase the declared length past EOF but keep the record within its 32 KiB block.
+        assert!(bytes.len() < 16 * 1024);
+        bytes[last + 4] ^= 0x40;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn acknowledged_wal_refuses_corruption_before_an_intact_successor() {
+    reject_damaged_acknowledged_wal(|bytes, middle, _| bytes[middle + 7] ^= 1).await;
+}
+
 #[tokio::test]
 async fn unsupported_or_missing_format_is_refused_without_touching_database_files() {
     let format_one = b"{\"application\":\"akasha-otsuge\",\"schema_version\":1,\"engine\":\"surrealkv-1.0.0\",\"engine_revision\":\"4338a790c8edc56ef5ea1e46157427af4815be3c\"}\n";

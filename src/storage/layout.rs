@@ -20,7 +20,7 @@ pub(super) struct Admission {
     lock: LockedFile,
 }
 
-pub(super) struct LockedFile(File);
+pub(super) struct LockedFile(pub(super) File);
 
 impl std::ops::Deref for LockedFile {
     type Target = File;
