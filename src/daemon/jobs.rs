@@ -652,6 +652,54 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_busy_serial_worker_still_expires_queued_jobs() {
+        let (_fixture, service, _) =
+            fixture("serial-expiry", "[runtime]\nmax_concurrent_jobs=1\n").await;
+        let builder = service.index_builder.lock().await;
+        service
+            .submit_retrieval("busy".into(), crate::retrieval::Request::Sync)
+            .await
+            .unwrap();
+        let scheduler = tokio::spawn(service.clone().jobs());
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while service.job("busy").unwrap().1.state != "running" {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            service
+                .submit_retrieval("waiting".into(), crate::retrieval::Request::Sync)
+                .await
+                .unwrap();
+            {
+                let _guard = service.admission.lock().await;
+                let (revision, mut job) = service.job("waiting").unwrap();
+                job.queue_deadline_ms = ipc::now_ms().unwrap() + 100;
+                service
+                    .save_job(&job, Some(revision), vec![])
+                    .await
+                    .unwrap();
+            }
+            while !service.job("waiting").unwrap().1.terminal() {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("queued job did not expire while the only slot was occupied");
+        let waiting = service.job("waiting").unwrap().1;
+        assert_eq!(waiting.error.as_deref(), Some("QUEUE_TIMEOUT"));
+        assert_eq!(waiting.attempt, 0);
+        assert!(waiting.started_at_ms.is_none());
+        assert_eq!(service.job("busy").unwrap().1.state, "running");
+        service.cancel_job("busy".into()).await.unwrap();
+        drop(builder);
+        service
+            .stopping
+            .store(true, std::sync::atomic::Ordering::Release);
+        service.wake_jobs();
+        scheduler.await.unwrap().unwrap();
+        service.close(Ok(())).await.unwrap();
+    }
+
+    #[tokio::test]
     async fn raising_a_serial_cap_revisits_an_older_mixed_waiter() {
         let (root, service, binding) =
             fixture("raise-serial-cap", "[runtime]\nmax_concurrent_jobs=1\n").await;
@@ -675,6 +723,9 @@ mod tests {
             .unwrap();
         assert!(service.claim("running", 0).await.unwrap());
         let owned = BTreeSet::from(["running".into()]);
+        assert!(!service.should_scan_jobs(owned.len(), false));
+        assert!(service.should_scan_jobs(owned.len(), true));
+        assert!(service.should_scan_jobs(0, false));
         let mut ids = service.active().unwrap().1;
         let mut earlier = ScanWait::Clear;
         assert!(
@@ -691,6 +742,7 @@ mod tests {
         );
         std::fs::write(&service.config_path, candidate).unwrap();
         assert_eq!(service.reload().await.unwrap()["status"], "applied");
+        assert!(service.should_scan_jobs(owned.len(), false));
 
         assert!(
             service
@@ -3307,6 +3359,20 @@ impl Service {
             }
         }
     }
+    fn should_scan_jobs(&self, running: usize, sweep: bool) -> bool {
+        // A busy single slot cannot claim or reserve a turn. Still expire queued jobs on each tick.
+        running == 0
+            || sweep
+            || self
+                .config
+                .pin()
+                .resolved()
+                .config()
+                .runtime
+                .max_concurrent_jobs
+                > 1
+    }
+
     pub(super) async fn jobs(self: Arc<Self>) -> Result<()> {
         let mut running = JoinSet::new();
         let mut owned = BTreeSet::new();
@@ -3318,6 +3384,7 @@ impl Service {
         let mut checked_retirement_epoch = None;
         let mut retirement_retry = tokio::time::Instant::now();
         let mut tick = tokio::time::interval(Duration::from_secs(1));
+        let mut sweep = true;
         let outcome = async {
         loop {
             if !self.stopping.load(std::sync::atomic::Ordering::Acquire) && !self.storage_reopen_required() {
@@ -3352,6 +3419,7 @@ impl Service {
                     retirement.spawn(async move { (epoch, service.resume_index_retirement(&pause).await) });
                 }
                 let mut earlier_waiter = ScanWait::Clear;
+                let check_deadlines = std::mem::take(&mut sweep);
                 for index in 0..ids.len() {
                     while let Some(result) = running.try_join_next() {
                         let (id, result) = result.map_err(|_| Error("JOB_ERROR"))?;
@@ -3360,6 +3428,9 @@ impl Service {
                         // worker's completion wake can precede its JoinSet exit.
                         self.scheduler_wake.notify_one();
                         result?;
+                    }
+                    if !self.should_scan_jobs(owned.len(), check_deadlines) {
+                        break;
                     }
                     if let Some(id) = self.claim_next(&mut ids, index, &owned, &mut earlier_waiter).await? {
                         owned.insert(id.clone());
@@ -3392,7 +3463,7 @@ impl Service {
                 Some(result)=notifications.join_next(),if !notifications.is_empty()=>{result.map_err(|_|Error("JOB_ERROR"))??;},
                 Some(result)=running.join_next(),if !running.is_empty()=>{let (id,result)=result.map_err(|_|Error("JOB_ERROR"))?;owned.remove(&id);result?;},
                 _=self.scheduler_wake.notified()=>{},
-                _=tick.tick()=>{},
+                _=tick.tick()=>sweep=true,
             }
         }
         Ok(())
