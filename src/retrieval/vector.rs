@@ -242,14 +242,7 @@ impl VectorIndex {
         let end = mode.end(before, target);
         let mut changed = false;
         let mut completions = CompletionLedger::new(mode.bulk());
-        let mut pending = mode
-            .batch(
-                &self.table,
-                config.config().runtime.memory_budget_mib,
-                before,
-                authorize,
-            )
-            .await?;
+        let mut pending = NativeBatch::new(config.config().runtime.memory_budget_mib);
         let lookahead = if mode.bulk() {
             let bytes = config.config().runtime.memory_budget_mib as usize * 1024 * 1024 / 64;
             (bytes / (progress.dimension as usize * 4)).clamp(1, 256)
@@ -291,6 +284,10 @@ impl VectorIndex {
                     revision: reference.commit_seq,
                     outcome,
                 });
+                if outcome != "superseded" {
+                    mode.prepare_batch(&mut pending, &self.table, before, authorize)
+                        .await?;
+                }
                 if outcome == "scope_excluded"
                     && pending.append_only
                     && memory.as_ref().is_some_and(|m| m.previous.is_none())

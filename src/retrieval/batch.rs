@@ -40,18 +40,18 @@ impl<'a> SyncMode<'a> {
         target.min(before.saturating_add(if self.bulk() { 2048 } else { 32 }))
     }
 
-    pub(super) async fn batch(
+    pub(super) async fn prepare_batch(
         &mut self,
+        batch: &mut NativeBatch,
         table: &Table,
-        budget: u32,
         before: u64,
         authorize: &(impl Fn() -> Result<()> + Sync),
-    ) -> Result<NativeBatch> {
-        let mut batch = NativeBatch::new(budget);
+    ) -> Result<()> {
         if let Self::Bulk {
             native_ceiling,
             check,
         } = self
+            && batch.observed_ceiling.is_none()
         {
             // A failed window may have made only some of its native writes. Its next
             // attempt rescans the table unless we publish the whole completed prefix.
@@ -81,14 +81,17 @@ impl<'a> SyncMode<'a> {
                 }
             };
             batch.append_only = high <= before;
-            batch.observed_ceiling = high;
+            batch.observed_ceiling = Some(high);
         }
-        Ok(batch)
+        Ok(())
     }
 
     pub(super) fn published(&mut self, batch: &NativeBatch, through: u64) {
-        if let Self::Bulk { native_ceiling, .. } = self {
-            *native_ceiling = Some(batch.observed_ceiling.max(through));
+        // A window with no row changes need not inspect the revision ceiling.
+        if let Self::Bulk { native_ceiling, .. } = self
+            && let Some(high) = batch.observed_ceiling
+        {
+            *native_ceiling = Some(high.max(through));
         }
     }
 }
@@ -99,7 +102,7 @@ pub(super) struct NativeBatch {
     bytes: usize,
     limit: usize,
     pub(super) append_only: bool,
-    observed_ceiling: u64,
+    observed_ceiling: Option<u64>,
 }
 
 impl NativeBatch {
@@ -107,7 +110,7 @@ impl NativeBatch {
         Self {
             rows: BTreeMap::new(),
             append_only: false,
-            observed_ceiling: 0,
+            observed_ceiling: None,
             bytes: 0,
             limit: (budget_mib as usize * 1024 * 1024 / 32).clamp(128 * 1024, 4 * 1024 * 1024),
         }
