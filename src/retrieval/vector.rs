@@ -373,7 +373,7 @@ impl VectorIndex {
         mode.check()?;
         pending.flush(&self.table).await?;
         progress.watermark = through;
-        progress.indexed_rows = self.table.count_rows(None).await.map_err(index_error)?;
+        progress.indexed_rows = native_row_count(&self.table).await?;
         // Training/shuffling all vectors at the end can stall a constrained daemon for minutes.
         // Trigger a coarse native pass after a memory-sized prefix, then bound each unindexed tail.
         let checkpoint_rows = self.checkpoint_rows;

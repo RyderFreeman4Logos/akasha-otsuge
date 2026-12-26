@@ -380,6 +380,13 @@ async fn native_batches_keep_last_operations_and_flush_bounded_buffers() {
     assert_eq!(index.table.count_rows(None).await.unwrap(), 2);
     index.table.delete("true").await.unwrap();
 
+    let observer = index
+        .owner
+        .connection
+        .open_table(table_name(&index.generation))
+        .execute()
+        .await
+        .unwrap();
     let mut pending = NativeBatch::new(512);
     for i in 0..255 {
         let id = format!("tiny-{i}");
@@ -400,6 +407,76 @@ async fn native_batches_keep_last_operations_and_flush_bounded_buffers() {
     assert_eq!(index.table.count_rows(None).await.unwrap(), 256);
     pending.flush(&index.table).await.unwrap();
     assert_eq!(index.table.count_rows(None).await.unwrap(), 256);
+    // A lazy handle must observe the other's append even on an empty deletion.
+    let version = index.table.version().await.unwrap();
+    assert!(observer.version().await.unwrap() < version);
+    pending
+        .push(&observer, hash(b"missing"), None)
+        .await
+        .unwrap();
+    pending.flush(&observer).await.unwrap();
+    assert_eq!(observer.version().await.unwrap(), version);
+    assert_eq!(observer.count_rows(None).await.unwrap(), 256);
+    pending
+        .push(&observer, hash(b"tiny-0"), None)
+        .await
+        .unwrap();
+    pending.flush(&observer).await.unwrap();
+    assert_eq!(observer.count_rows(None).await.unwrap(), 255);
+    drop(observer);
+    drop(index);
+    store.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn native_row_count_includes_deletions_and_checks_incomplete_manifests() {
+    let fixture = Fixture::new();
+    let config = fixture.config();
+    let store = Storage::open(&config).await.unwrap();
+    let index = Index::open(&config, &store).await.unwrap();
+    let table = &index.table;
+    assert_eq!(native_row_count(table).await.unwrap(), 0);
+    append_lexical_range(&index, 1..4, &scope()).await;
+    append_lexical_range(&index, 4..6, &scope()).await;
+    assert_eq!(native_row_count(table).await.unwrap(), 5);
+    table.delete("revision = 2").await.unwrap();
+    let wrapper = table.dataset().unwrap();
+    let current = wrapper.get().await.unwrap();
+    let expected = current.count_rows(None).await.unwrap();
+    assert_eq!(expected, 4);
+    assert_eq!(manifest_row_count(&current).unwrap(), Some(expected));
+    assert_eq!(native_row_count(table).await.unwrap(), expected);
+
+    // Change only the private snapshot's metadata, keeping the real data and deletion files.
+    let edit = |change: fn(&mut lance::table::format::Manifest)| {
+        let mut copy = (*current).clone();
+        change(Arc::make_mut(&mut copy.manifest));
+        wrapper.update(copy);
+    };
+    edit(|m| {
+        m.writer_version = None;
+        Arc::make_mut(&mut m.fragments)[0].physical_rows = Some(99);
+    });
+    assert_eq!(native_row_count(table).await.unwrap(), expected);
+    edit(|m| Arc::make_mut(&mut m.fragments)[0].physical_rows = None);
+    assert_eq!(native_row_count(table).await.unwrap(), expected);
+    edit(|m| {
+        let fragment = &mut Arc::make_mut(&mut m.fragments)[0];
+        fragment.deletion_file.as_mut().unwrap().num_deleted_rows = None;
+    });
+    assert_eq!(native_row_count(table).await.unwrap(), expected);
+    edit(|m| Arc::make_mut(&mut m.fragments)[0].files.clear());
+    assert_eq!(native_row_count(table).await.unwrap_err().code, "INDEX_IO");
+    edit(|m| Arc::make_mut(&mut m.fragments)[0].physical_rows = Some(0));
+    assert_eq!(
+        native_row_count(table).await.unwrap_err().code,
+        "INDEX_CORRUPT"
+    );
+    edit(|m| Arc::make_mut(&mut m.fragments)[1].physical_rows = Some(usize::MAX));
+    assert_eq!(
+        native_row_count(table).await.unwrap_err().code,
+        "INDEX_CORRUPT"
+    );
     drop(index);
     store.close().await.unwrap();
 }
@@ -1772,6 +1849,130 @@ async fn candidate_read_stops_before_decoding_a_revoked_batch_or_polling_again()
         .unwrap_err();
         assert_eq!(blocked.code, "READ_DENIED");
     }
+}
+
+#[tokio::test]
+async fn excluded_vector_revisions_preserve_only_unchanged_rankings() {
+    use crate::config::deadline::{Deadline, Layer};
+    use arrow_array::{FixedSizeListArray, types::Float32Type};
+
+    let fixture = Fixture::new();
+    let paths = Paths {
+        data_dir: fixture.0.join("data"),
+        socket_path: fixture.0.join("socket"),
+    };
+    let config = resolve(
+        "[retrieval]\nembedding='e'\nembedding_scopes=[{user='fixture',project='beta'}]\n\
+         [models.e]\nkind='embedding'\nmodel='fixture'\nendpoint='http://127.0.0.1:1/v1'\ndimension=2\nlocal=true",
+        None, "", &paths,
+    ).unwrap();
+    let snapshot = crate::config::ConfigManager::new(1, config.clone(), |_| Ok(()))
+        .unwrap()
+        .pin();
+    let store = Storage::open(&config).await.unwrap();
+    let owner = Index::open(&config, &store).await.unwrap();
+    let index = owner.vector_index(&store, &config).await.unwrap();
+    let table = &index.table;
+    let beta = Scope {
+        project: Some("beta".into()),
+        ..scope()
+    };
+    let scope_key = hash(&serde_json::to_vec(&beta).unwrap());
+    let schema = table.schema().await.unwrap();
+    let rows = |ids: &[&str]| {
+        let data = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(StringArray::from_iter_values(
+                    ids.iter().map(|id| hash(id.as_bytes())),
+                )),
+                Arc::new(StringArray::from(ids.to_vec())),
+                Arc::new(UInt64Array::from(vec![1u64; ids.len()])),
+                Arc::new(StringArray::from(vec![scope_key.as_str(); ids.len()])),
+                Arc::new(
+                    FixedSizeListArray::from_iter_primitive::<Float32Type, _, _>(
+                        (0..ids.len()).map(|i| Some(vec![Some(1.0), Some(i as f32)])),
+                        2,
+                    ),
+                ),
+            ],
+        )
+        .unwrap();
+        Box::new(RecordBatchIterator::new(vec![Ok(data)], schema.clone()))
+            as Box<dyn arrow_array::RecordBatchReader + Send>
+    };
+    let client = crate::provider::Client::new().unwrap();
+    let clock = Deadline::start(Layer::Workflow, std::time::Duration::from_secs(30), None).unwrap();
+    let advance = async |target| {
+        let status = index
+            .sync_batch(
+                &store,
+                target,
+                &snapshot,
+                &client,
+                &mut SyncMode::Incremental(&|| Ok(())),
+                &clock,
+                std::future::pending,
+                &|| Ok(()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(status.watermark, target);
+        assert!(status.last_call.is_none());
+        owner
+            .maintain_tables(Some(&index), false, &|| Ok(()))
+            .await
+            .unwrap();
+        owner
+            .prune_versions(&mut [None, None], true, &|| Ok(()))
+            .await
+            .unwrap();
+        status.indexed_rows
+    };
+    table.add(rows(&["keep", "stale"])).execute().await.unwrap();
+    let previous = memory(&store, "excluded", "old", None).await;
+    assert_eq!(advance(previous).await, 2);
+    let search = async || {
+        index
+            .search(&[1.0, 0.0], &beta, 8, || Ok(()))
+            .await
+            .unwrap()
+    };
+    let current = async || table.dataset().unwrap().get().await.unwrap();
+    let before = current().await;
+    let hits = search().await;
+    assert_eq!(hits.len(), 2);
+
+    // A correction and a first revision outside beta still need durable completions.
+    let updated = memory(&store, "excluded", "corrected", Some(previous)).await;
+    let first = memory(&store, "fresh", "new", None).await;
+    assert_eq!(advance(first).await, 2);
+    for seq in [updated, first] {
+        let key = completion_change(&index.generation, seq, vec![])
+            .unwrap()
+            .key;
+        let record = store.current(&key).unwrap().unwrap();
+        let value: serde_json::Value = serde_json::from_str(&record.content).unwrap();
+        assert_eq!(value["records"][0]["outcome"], "scope_excluded");
+    }
+    assert!(Arc::ptr_eq(&before, &current().await));
+    assert_eq!(search().await, hits);
+    assert_eq!(
+        index.projections.load(std::sync::atomic::Ordering::Relaxed),
+        1
+    );
+
+    // A stale native write can be in either the indexed prefix or an unindexed tail.
+    table.add(rows(&["tail"])).execute().await.unwrap();
+    let stats = table.index_stats("key_idx").await.unwrap().unwrap();
+    assert_eq!(stats.num_unindexed_rows, 1);
+    let pending = current().await;
+    memory(&store, "stale", "out of scope", None).await;
+    let tail = memory(&store, "tail", "also excluded", None).await;
+    assert_eq!(advance(tail).await, 1);
+    assert!(!Arc::ptr_eq(&pending, &current().await));
+    assert_eq!(search().await, [("keep".into(), 1)]);
+    store.close().await.unwrap();
 }
 
 #[tokio::test]

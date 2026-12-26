@@ -42,6 +42,44 @@ fn error(code: &'static str) -> StorageError {
 fn index_error<E>(_: E) -> StorageError {
     error("INDEX_IO")
 }
+
+// Lance's full count clones every fragment and schedules a future per fragment.
+// Only trust physical counts from writers that recorded their version.
+fn manifest_row_count(dataset: &lance::Dataset) -> Result<Option<usize>> {
+    if dataset.manifest().writer_version.is_none() {
+        return Ok(None);
+    }
+    let mut total = 0usize;
+    let mut complete = true;
+    for fragment in dataset.iter_fragments() {
+        let deleted = match &fragment.deletion_file {
+            None => Some(0),
+            Some(file) => file.num_deleted_rows,
+        };
+        let (Some(physical), Some(deleted)) = (fragment.physical_rows, deleted) else {
+            complete = false;
+            continue;
+        };
+        complete &= !fragment.files.is_empty();
+        total = physical
+            .checked_sub(deleted)
+            .and_then(|rows| total.checked_add(rows))
+            .ok_or_else(|| error("INDEX_CORRUPT"))?;
+    }
+    Ok(complete.then_some(total))
+}
+
+async fn native_row_count(table: &Table) -> Result<usize> {
+    let Some(wrapper) = table.dataset() else {
+        return table.count_rows(None).await.map_err(index_error);
+    };
+    let dataset = wrapper.get().await.map_err(index_error)?;
+    match manifest_row_count(&dataset)? {
+        Some(rows) => Ok(rows),
+        None => dataset.count_rows(None).await.map_err(index_error),
+    }
+}
+
 // LanceDB replaces the Dataset even on a no-op. Keep exact-snapshot rankings
 // only while this native operation leaves the original manifest untouched.
 async fn maintain_dataset<T>(
@@ -915,10 +953,7 @@ impl Index {
             authorize()?;
             let options = if let Some(vector) = vector {
                 vector
-                    .cover_large_tail(
-                        table.count_rows(None).await.map_err(index_error)?,
-                        authorize,
-                    )
+                    .cover_large_tail(native_row_count(table).await?, authorize)
                     .await?;
                 OptimizeOptions::append()
             } else if let Some(count) = self.lexical_merge_count().await {
@@ -1184,7 +1219,7 @@ impl Index {
             )
             .await?;
         }
-        progress.indexed_rows = self.table.count_rows(None).await.map_err(index_error)?;
+        progress.indexed_rows = native_row_count(&self.table).await?;
         #[cfg(test)]
         crate::storage::crash_tests::checkpoint("index-before-progress");
         publish_progress(
