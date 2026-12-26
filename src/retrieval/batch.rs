@@ -148,10 +148,7 @@ impl NativeBatch {
         }
         self.bytes = 0;
         if !removals.is_empty() {
-            table
-                .delete(&format!("key IN ({})", removals.join(",")))
-                .await
-                .map_err(index_error)?;
+            delete_matching(table, format!("key IN ({})", removals.join(","))).await?;
         }
         if let Some(Ok(first)) = upserts.first() {
             let schema = first.schema();
@@ -169,4 +166,42 @@ impl NativeBatch {
         }
         Ok(())
     }
+}
+
+// Lance commits a new version even for zero matches. Stage the same native scan
+// once so excluded revisions cannot invalidate an unchanged snapshot's rankings.
+async fn delete_matching(table: &Table, predicate: String) -> Result<()> {
+    use lance::dataset::{CommitBuilder, DeleteBuilder};
+
+    if let Some(wrapper) = table.dataset() {
+        wrapper.ensure_mutable().map_err(index_error)?;
+        let mut dataset = wrapper.get().await.map_err(index_error)?;
+        // A lazy handle may predate a different writer's append.
+        if dataset.is_stale().await.map_err(index_error)? {
+            wrapper.reload().await.map_err(index_error)?;
+            dataset = wrapper.get().await.map_err(index_error)?;
+        }
+        let delete = DeleteBuilder::new(dataset.clone(), predicate.as_str());
+        let staged = Box::pin(delete.execute_uncommitted())
+            .await
+            .map_err(index_error)?;
+        if staged.num_deleted_rows == 0 {
+            return Ok(());
+        }
+        let mut commit = CommitBuilder::new(dataset);
+        if let Some(rows) = staged.affected_rows {
+            commit = commit.with_affected_rows(rows);
+        }
+        match Box::pin(commit.execute(staged.transaction)).await {
+            Ok(next) => {
+                wrapper.update(next);
+                return Ok(());
+            }
+            // Leave native conflict retries and non-local tables to LanceDB.
+            Err(lance::Error::RetryableCommitConflict { .. }) => {}
+            Err(err) => return Err(index_error(err)),
+        }
+    }
+    table.delete(&predicate).await.map_err(index_error)?;
+    Ok(())
 }
