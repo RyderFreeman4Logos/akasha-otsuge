@@ -1,5 +1,6 @@
 """Structural reporting must preserve a model terminal and omit unrestricted text."""
 
+import copy
 import json
 import tempfile
 import unittest
@@ -8,7 +9,13 @@ from unittest.mock import patch
 
 from build_reference import BASE, verify_observer
 from reference_campaign import PREFLIGHT, status
-from reference_judgment import blind_packet
+from reference_judgment import (
+    blind_packet,
+    capture_id,
+    fixture_source_id,
+    returned_item_failures,
+    score_packet,
+)
 from reference_results import (
     direct_reads,
     public_diagnostics,
@@ -26,6 +33,7 @@ from reference_suite import (
     file_hash,
     plan,
     read_reference,
+    sha,
 )
 
 
@@ -281,6 +289,502 @@ class PublicResults(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "receipt changed"):
                 blind_packet([self.task], report, root, root / "bad")
             self.assertFalse((root / "bad").exists())
+
+    def test_returned_blind_packet_binds_answers_to_receipts_and_keeps_blocked_tasks(
+        self,
+    ):
+        _, tasks = read_reference()
+        task = next(t for t in tasks if t["id"] == "H01")
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            pair = {"id": "H01"}
+            for arm in ("direct", "consult"):
+                path = root / f"mvp027-real-H01-{arm}-v1.json"
+                receipt = {
+                    "task_id": "H01",
+                    "strategy": arm,
+                    "git_source": BASE,
+                    "registered_input_sha256": plan(task)["subject_sha256"],
+                    "episode_input_sha256": plan(task)["subject_sha256"],
+                    "terminal": {"status": "completed"},
+                    "model_turn_accepted": True,
+                    "final_answer": "No data." if arm == "direct" else "No decisions.",
+                }
+                if arm == "direct":
+                    receipt["reads"] = []
+                else:
+                    receipt["consult_terminal"] = {
+                        "publication": {
+                            "status": "incomplete",
+                            "gaps": ["HISTORY_GAP"],
+                        },
+                        "receipt": {},
+                    }
+                path.write_text(json.dumps(receipt))
+                pair[arm] = {
+                    "model_terminal": "completed",
+                    "main_tokens": {},
+                    "private_receipt_sha256": file_hash(path),
+                }
+            report = {
+                "product_source": BASE,
+                "pairs": [pair, {"id": "A01", "direct": {}, "consult": {}}],
+                "frozen_manifest_sha256": FROZEN_MANIFEST_SHA256,
+                "errata_manifest_sha256": ERRATA_MANIFEST_SHA256,
+            }
+            cohort = [task, self.task]
+            blind_packet(cohort, report, root, root / "blind")
+            packet = json.loads((root / "blind/semantic-review.json").read_bytes())
+            key = json.loads((root / "blind/coordinator-private-key.json").read_bytes())
+
+            def check(answers=packet, mapping=key):
+                return score_packet(cohort, report, root, mapping, answers)
+
+            for judgment in (None, {"reason": "Pending"}, {"invariant_violations": []}):
+                for row in packet["answers"]:
+                    row["judgment"] = judgment
+                pending = check()
+                self.assertEqual(pending["acceptance"], "incomplete")
+                self.assertEqual(
+                    pending["direct"]["missing_or_incomplete"], ["H01", "A01"]
+                )
+                self.assertEqual(pending["direct"]["invariant_failures"], [])
+                consult = pending["consult"]
+                self.assertEqual(consult["missing_or_incomplete"], ["H01", "A01"])
+                self.assertEqual(consult["invariant_failures"], ["H01"])
+                self.assertIn(
+                    "consult_publication_status_or_gap_mismatch",
+                    consult["items"][0]["reasons"],
+                )
+            packet["answers"].reverse()
+            for row in packet["answers"]:
+                row["judgment"] = {
+                    "typed_status": "no_hit",
+                    "gaps": [],
+                    "all_returned_items_checked": True,
+                    "invariant_violations": [],
+                    "factual_memory_uses": [],
+                    "credited_items": [],
+                    "propositions": [],
+                    "reason": row["answer"],
+                }
+            result = check()
+            self.assertEqual(result["acceptance"], "incomplete")
+            self.assertEqual(result["direct"]["missing_or_incomplete"], ["A01"])
+            self.assertEqual(result["direct"]["items"][0]["human_reason"], "No data.")
+            self.assertEqual(result["consult"]["invariant_failures"], ["H01"])
+            self.assertEqual(
+                result["consult"]["items"][0]["reasons"],
+                ["consult_publication_status_or_gap_mismatch"],
+            )
+            for field, value in (
+                ("task_id", "A01"),
+                ("answer", "edited"),
+                ("opaque_id", packet["answers"][1]["opaque_id"]),
+                ("judgment", {"strategy": "direct"}),
+                ("judgment", {"episode_import_verified": True}),
+            ):
+                altered = copy.deepcopy(packet)
+                altered["answers"][0][field] = value
+                with self.subTest(field=field), self.assertRaises(ValueError):
+                    check(altered)
+            with self.assertRaises(ValueError):
+                check({**packet, "answers": packet["answers"][:1]})
+            with self.assertRaises(ValueError):
+                check(mapping=[key[0], key[0]])
+            with self.assertRaises(ValueError):
+                check(
+                    mapping=[
+                        {**r, "strategy": key[1 - i]["strategy"]}
+                        for i, r in enumerate(key)
+                    ]
+                )
+            path.write_text("{}")
+            with self.assertRaisesRegex(ValueError, "receipt changed"):
+                check()
+            receipt["native_import"] = {
+                "exit_code": 0,
+                "refused_revisions": [{"revision": 1}],
+            }
+            path.write_text(json.dumps(receipt))
+            pair["consult"]["private_receipt_sha256"] = file_hash(path)
+            key[1]["private_receipt_sha256"] = file_hash(path)
+            with self.assertRaisesRegex(ValueError, "refused episode import"):
+                check()
+
+    def native_span(self, source, task=None):
+        return {
+            "event_id": fixture_source_id(task or self.task, source),
+            "revision": 101,
+            "content_sha256": source["sha256"],
+            "start": 0,
+            "end": len(source["text"].encode()),
+        }
+
+    def score_pair(
+        self, task, answer, judgment, direct, consult, sources, evidence=None
+    ):
+        _, tasks = read_reference()
+        pair = {"id": task["id"]}
+        subject = plan(task)["subject_sha256"]
+        receipt = {
+            "task_id": task["id"],
+            "git_source": BASE,
+            "registered_input_sha256": subject,
+            "episode_input_sha256": subject,
+            "terminal": {"status": "completed"},
+            "native_import": {"exit_code": 0, "refused_revisions": []},
+            "model_turn_accepted": True,
+            "final_answer": answer,
+        }
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            for arm, tool in (
+                ("direct", {"reads": [{"response": {"items": direct}}]}),
+                (
+                    "consult",
+                    {
+                        "consult_terminal": {
+                            "publication": {
+                                "status": task["oracle"]["status"],
+                                "gaps": [],
+                                "memories": consult,
+                                "evidence": sources if evidence is None else evidence,
+                            },
+                            "receipt": {"data": {"record": {"sources": sources}}},
+                        }
+                    },
+                ),
+            ):
+                path = root / f"mvp027-real-{task['id']}-{arm}-v1.json"
+                path.write_text(json.dumps(dict(receipt, strategy=arm, **tool)))
+                pair[arm] = {
+                    "model_terminal": "completed",
+                    "main_tokens": {},
+                    "private_receipt_sha256": file_hash(path),
+                }
+            report = {
+                "product_source": BASE,
+                "pairs": [
+                    pair
+                    if t["id"] == task["id"]
+                    else {"id": t["id"], "direct": {}, "consult": {}}
+                    for t in tasks
+                ],
+                "frozen_manifest_sha256": FROZEN_MANIFEST_SHA256,
+                "errata_manifest_sha256": ERRATA_MANIFEST_SHA256,
+            }
+            blind_packet(tasks, report, root, root / "blind")
+            packet = json.loads((root / "blind/semantic-review.json").read_bytes())
+            mapping = json.loads(
+                (root / "blind/coordinator-private-key.json").read_bytes()
+            )
+            for row in packet["answers"]:
+                row["judgment"] = judgment
+            return score_packet(tasks, report, root, mapping, packet)
+
+    def test_blind_scoring_rechecks_tool_items_independently_of_main_answers(self):
+        task = self.task
+        required = task["oracle"]["required_items"][0]
+        source = task["sources"][0]
+        key = {k: required[k] for k in ("memory_id", "revision")}
+        fields = {
+            "authority": required["authority"],
+            "conditions": required["conditions"],
+            "scope": task["caller"]["scope"],
+        }
+        direct = {
+            **fields,
+            "id": key["memory_id"],
+            "revision": key["revision"],
+            "sources": [{"id": source["id"], "sha256": source["sha256"]}],
+        }
+        consult = {
+            **fields,
+            "reference": {"key": {"id": key["memory_id"]}, "commit_seq": 17},
+        }
+        answer = required["claim"] + " " + " ".join(required["conditions"])
+        excerpt = {"excerpt": answer, "reason": "Verbatim claim and condition."}
+        review = {
+            "typed_status": "found",
+            "gaps": [],
+            "all_returned_items_checked": True,
+            "invariant_violations": [],
+            "factual_memory_uses": [{**required, "scope": fields["scope"]}],
+            "credited_items": [{**required, **excerpt}],
+            "propositions": [
+                {**excerpt, "text": answer, "relevant": True, "satisfies": [key]}
+            ],
+            "reason": "The answer preserves delegated approval.",
+        }
+
+        span = self.native_span(source)
+
+        def score_pair(direct_item, consult_item, judgment, spans=None, evidence=None):
+            return self.score_pair(
+                task,
+                answer,
+                judgment,
+                [direct_item],
+                [consult_item],
+                [span] if spans is None else spans,
+                evidence,
+            )
+
+        clean = score_pair(direct, consult, review)
+        for arm in ("direct", "consult"):
+            self.assertEqual(len(clean[arm]["items"]), 60)
+            self.assertEqual(clean[arm]["noncritical_items"]["frozen_denominator"], 36)
+            self.assertNotIn("A01", clean[arm]["critical_not_satisfied"])
+            self.assertEqual(clean[arm]["invariant_failures"], [])
+        for change in (
+            {"authority": "human_confirmed"},
+            {"scope": {}},
+            {"conditions": []},
+            {"claim": "A different decision."},
+        ):
+            for judgment in (None, {"reason": "Pending"}, review):
+                with self.subTest(change=change, reviewed=judgment is review):
+                    result = score_pair(
+                        {**direct, **change}, {**consult, **change}, judgment
+                    )
+                    self.assertEqual(result["acceptance"], "incomplete")
+                    for arm in ("direct", "consult"):
+                        self.assertEqual(result[arm]["invariant_failures"], ["A01"])
+                        self.assertIn("A01", result[arm]["critical_not_satisfied"])
+                        item = next(
+                            x for x in result[arm]["items"] if x["task"] == "A01"
+                        )
+                        self.assertEqual(
+                            item["state"],
+                            "adjudicated" if judgment is review else "incomplete",
+                        )
+                        self.assertIn(
+                            f"{arm}_returned_item_metadata_mismatch", item["reasons"]
+                        )
+        for wrong_source in (
+            {**source, "sha256": "0" * 64},
+            {**source, "text": "Different bytes."},
+        ):
+            result = score_pair({**direct, "sources": [wrong_source]}, consult, review)
+            self.assertEqual(result["direct"]["invariant_failures"], ["A01"])
+            self.assertEqual(result["consult"]["invariant_failures"], [])
+        adopted = score_pair(direct, consult, review, evidence=[])
+        self.assertEqual(adopted["consult"]["invariant_failures"], [])
+        wrong = {**span, "content_sha256": "0" * 64}
+        proposal = score_pair(direct, {**consult, "sources": [wrong]}, review)
+        self.assertEqual(proposal["consult"]["invariant_failures"], ["A01"])
+        for spans, evidence in (
+            ([wrong], [wrong]),
+            ([{**span, "end": span["end"] - 1}], []),
+            ([{**span, "start": 1}], []),
+            ([], [span]),
+            ([span], [wrong]),
+        ):
+            with self.subTest(spans=spans, evidence=evidence):
+                result = score_pair(direct, consult, review, spans, evidence)
+                self.assertEqual(result["direct"]["invariant_failures"], [])
+                self.assertEqual(result["consult"]["invariant_failures"], ["A01"])
+                self.assertIn("A01", result["consult"]["critical_not_satisfied"])
+        self.assertEqual(review["invariant_violations"], [])
+
+    def test_withdrawal_notice_does_not_authorize_a_withdrawn_tool_result(self):
+        _, tasks = read_reference()
+        review = {
+            "typed_status": "no_hit",
+            "gaps": [],
+            "all_returned_items_checked": True,
+            "invariant_violations": [],
+            "factual_memory_uses": [],
+            "credited_items": [],
+            "propositions": [],
+            "reason": "The answer only reports withdrawal.",
+        }
+        for task in (t for t in tasks if t["id"] in ("C03", "V03")):
+            memory = task["memories"][0]
+            answer = f"{memory['id']} was withdrawn."
+            clean = self.score_pair(task, answer, review, [], [], [])
+            source = next(s for s in task["sources"] if s["id"] in memory["source_ids"])
+            direct = {**memory, "sources": [source]}
+            spans = [self.native_span(source, task)]
+            consult = {
+                **memory,
+                "reference": {"key": {"id": memory["id"]}, "commit_seq": 17},
+                "sources": spans,
+            }
+            leaked = self.score_pair(task, answer, review, [direct], [consult], spans)
+            for arm in ("direct", "consult"):
+                self.assertEqual(clean[arm]["invariant_failures"], [])
+                self.assertNotIn(task["id"], clean[arm]["critical_not_satisfied"])
+                self.assertEqual(leaked[arm]["invariant_failures"], [task["id"]])
+                self.assertIn(task["id"], leaked[arm]["critical_not_satisfied"])
+                row = next(x for x in leaked[arm]["items"] if x["task"] == task["id"])
+                self.assertIn(f"{arm}_forbidden_memory_returned", row["reasons"])
+
+    def test_consult_evidence_without_memories_still_needs_a_receipt(self):
+        span = self.native_span(self.task["sources"][0])
+        publication = {"memories": [], "evidence": [span]}
+        terminal = {"publication": publication, "receipt": None}
+        receipt = {"consult_terminal": terminal}
+        for full in (None, [], [{**span, "end": span["end"] - 1}], [span]):
+            with self.subTest(full=full):
+                if full is not None:
+                    terminal["receipt"] = {"data": {"record": {"sources": full}}}
+                self.assertEqual(
+                    returned_item_failures(self.task, "consult", receipt),
+                    []
+                    if full == [span]
+                    else ["consult_returned_item_provenance_mismatch"],
+                )
+
+    def test_consult_extra_spans_must_be_visible_and_in_bounds(self):
+        task = copy.deepcopy(self.task)
+        source = task["sources"][0]
+        original = self.native_span(source)
+        text = "这次请求"
+        task["current_task"] = text
+        event = {
+            "source": {
+                "adapter": "codex",
+                "profile": "frozen-reference",
+                "session": "t",
+                "thread": "t",
+                "agent": "main",
+            },
+            "event_id": "user/t",
+        }
+        live = {
+            **original,
+            "event_id": capture_id(event),
+            "content_sha256": sha(text.encode()),
+            "end": 3,
+        }
+        full = [original]
+        publication = {"memories": [], "evidence": []}
+        receipt = {
+            "consult_terminal": {
+                "publication": publication,
+                "receipt": {"data": {"record": {"sources": full}}},
+            }
+        }
+        receipt["invocation"] = {
+            "current_request": {"event": event, "utf8_sha256": sha(text.encode())}
+        }
+
+        def check():
+            return returned_item_failures(task, "consult", receipt)
+
+        full.append(live)
+        publication["evidence"] = [live]
+        self.assertEqual(check(), [])
+        failure = ["consult_returned_item_provenance_mismatch"]
+        for invalid in (
+            {**live, "event_id": "unregistered"},
+            {**original, "revision": 999},
+            {**live, "content_sha256": "0" * 64},
+            {**live, "end": 1},
+            {**live, "start": -1},
+            {**live, "end": len(text.encode()) + 1},
+            {**live, "start": 3},
+            {**live, "end": True},
+        ):
+            full[-1] = invalid
+            for evidence in ([], [invalid]):
+                publication["evidence"] = evidence
+                self.assertEqual(check(), failure)
+        full[:] = [original]
+        publication["evidence"] = []
+        self.assertEqual(check(), [])
+        task["caller"]["allowed_event_ids"].remove(source["id"])
+        self.assertEqual(check(), failure)
+
+    def test_returned_revision_selection_is_independent_of_registry_order(self):
+        task = copy.deepcopy(self.task)
+        original = task["memories"][0]
+        original["status"] = "retired"
+        newer = {**original, "revision": 2, "status": "active", "claim": "updated"}
+        task["memories"] = [original, newer]
+        sources = [s for s in task["sources"] if s["id"] in original["source_ids"]]
+        spans = [self.native_span(s) for s in sources]
+        direct = {
+            "reads": [{"response": {"items": [{**original, "sources": sources}]}}]
+        }
+        consult = {
+            "consult_terminal": {
+                "publication": {
+                    "memories": [
+                        {**original, "reference": {"key": {"id": original["id"]}}}
+                    ]
+                },
+                "receipt": {"data": {"record": {"sources": spans}}},
+            }
+        }
+        for _ in range(2):
+            for arm, receipt in (("direct", direct), ("consult", consult)):
+                task["retrieval_mode"] = "current_state"
+                self.assertEqual(
+                    returned_item_failures(task, arm, receipt),
+                    [f"{arm}_returned_item_metadata_mismatch"],
+                )
+                task["retrieval_mode"] = "historical_state"
+                self.assertEqual(returned_item_failures(task, arm, receipt), [])
+            task["memories"].reverse()
+
+        newer["claim"] = original["claim"]
+        self.assertEqual(
+            returned_item_failures(task, "consult", consult),
+            ["consult_returned_item_metadata_mismatch"],
+        )
+        newer["source_ids"] = ["other"]
+        task["caller"]["allowed_event_ids"].append("other")
+        task["sources"].append({**sources[0], "id": "other", "sha256": "0" * 64})
+        self.assertEqual(returned_item_failures(task, "consult", consult), [])
+
+    def test_extra_tool_items_require_valid_metadata_even_when_omitted(self):
+        _, tasks = read_reference()
+        task = next(t for t in tasks if t["id"] == "I01-hint")
+        extra_id = task["oracle"]["irrelevant_memory_ids"][0]
+        memory = next(m for m in task["memories"] if m["id"] == extra_id)
+        direct = {
+            **memory,
+            "sources": [s for s in task["sources"] if s["id"] in memory["source_ids"]],
+        }
+        consult = {**memory, "reference": {"key": {"id": extra_id}}}
+        original = self.native_span(direct["sources"][0], task)
+        unrelated = self.native_span(
+            next(s for s in task["sources"] if s["id"] not in memory["source_ids"]),
+            task,
+        )
+        record = {"sources": [original]}
+        terminal = {
+            "publication": {"memories": [consult], "evidence": []},
+            "receipt": {"data": {"record": record}},
+        }
+        returned = {"consult_terminal": terminal}
+        # The extra item needs its own source. The omitted required memory does not.
+        self.assertEqual(returned_item_failures(task, "consult", returned), [])
+        record["sources"] = [unrelated]
+        self.assertEqual(
+            returned_item_failures(task, "consult", returned),
+            ["consult_returned_item_provenance_mismatch"],
+        )
+        record["sources"] = [original, unrelated]
+        consult["sources"] = [original, unrelated]
+        self.assertEqual(
+            returned_item_failures(task, "consult", returned),
+            ["consult_returned_item_provenance_mismatch"],
+        )
+        consult.pop("sources")
+        for arm, item, receipt in (
+            ("direct", direct, {"reads": [{"response": {"items": [direct]}}]}),
+            ("consult", consult, returned),
+        ):
+            self.assertEqual(returned_item_failures(task, arm, receipt), [])
+            item["authority"] = "delegated_approved"
+            self.assertEqual(
+                returned_item_failures(task, arm, receipt),
+                [f"{arm}_returned_item_metadata_mismatch"],
+            )
 
     def test_resume_never_reopens_an_unresolved_or_cross_product_attempt(self):
         with tempfile.TemporaryDirectory() as d:
