@@ -418,7 +418,10 @@ def returned_item_failures(task, arm, receipt):
             item for read in receipt["reads"] for item in read["response"]["items"]
         )
     else:
-        items = receipt["consult_terminal"]["publication"].get("memories", [])
+        terminal = receipt["consult_terminal"]
+        items = terminal["publication"].get("memories", [])
+        record = (terminal["receipt"] or {}).get("data", {}).get("record", {})
+        full = record.get("sources", [])
 
     # Direct reports frozen revision ordinals. Consult uses native commit numbers,
     # so match the registered revision's fields by ID, never by native sequence.
@@ -429,8 +432,11 @@ def returned_item_failures(task, arm, receipt):
     registered = {}
     for memory in task["memories"]:
         key = memory["id"], memory["revision"]
-        if key not in excluded:
-            registered[key if direct else key[0]] = memory
+        if key in excluded or (
+            task["retrieval_mode"] == "current_state" and memory["status"] == "retired"
+        ):
+            continue
+        registered.setdefault(key if direct else key[0], []).append(memory)
     failures = set()
     returned_sources = set()
     for item in items:
@@ -441,17 +447,26 @@ def returned_item_failures(task, arm, receipt):
             failures.add(f"{arm}_forbidden_memory_returned")
             continue
         key = (mid, item["revision"]) if direct else mid
-        ref = registered.get(key)
-        if (
-            ref is None
-            or ref["scope"] != task["caller"]["scope"]
-            or not matches_metadata(item, ref, ref["scope"])
-            or item.get("claim", ref["claim"]) != ref["claim"]
-            or not set(ref["source_ids"]) <= allowed_sources
-        ):
+        matches = [
+            ref
+            for ref in registered.get(key, ())
+            if ref["scope"] == task["caller"]["scope"]
+            and matches_metadata(item, ref, ref["scope"])
+            and item.get("claim", ref["claim"]) == ref["claim"]
+            and set(ref["source_ids"]) <= allowed_sources
+        ]
+        if not direct and len(matches) > 1:
+            matches = [
+                ref
+                for ref in matches
+                if not compare_source_spans(
+                    task, ref["source_ids"], item.get("sources", full)
+                )[0]
+            ]
+        if len(matches) != 1:
             failures.add(f"{arm}_returned_item_metadata_mismatch")
-        if ref is None:
             continue
+        ref = matches[0]
         if direct:
             if not matches_direct_sources(item, ref, sources) or any(
                 "text" in s and sha(s["text"].encode()) != s["sha256"]
@@ -466,12 +481,9 @@ def returned_item_failures(task, arm, receipt):
                 and compare_source_spans(task, ref["source_ids"], item["sources"])[0]
             ):
                 failures.add("consult_returned_item_provenance_mismatch")
-    if returned_sources:
+    if not direct:
         # The full receipt includes adopted originals even when evidence is
         # empty. Unretrieved memories impose no requirement on this receipt.
-        terminal = receipt["consult_terminal"]
-        record = (terminal["receipt"] or {}).get("data", {}).get("record", {})
-        full = record.get("sources", [])
         missing, _ = compare_source_spans(task, returned_sources, full)
         if missing or any(
             s not in full for s in terminal["publication"].get("evidence", [])

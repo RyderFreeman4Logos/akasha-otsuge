@@ -615,6 +615,64 @@ class PublicResults(unittest.TestCase):
                 row = next(x for x in leaked[arm]["items"] if x["task"] == task["id"])
                 self.assertIn(f"{arm}_forbidden_memory_returned", row["reasons"])
 
+    def test_consult_evidence_without_memories_still_needs_a_receipt(self):
+        span = self.native_span(self.task["sources"][0])
+        publication = {"memories": [], "evidence": [span]}
+        terminal = {"publication": publication, "receipt": None}
+        receipt = {"consult_terminal": terminal}
+        for full in (None, [], [{**span, "end": span["end"] - 1}], [span]):
+            with self.subTest(full=full):
+                if full is not None:
+                    terminal["receipt"] = {"data": {"record": {"sources": full}}}
+                self.assertEqual(
+                    returned_item_failures(self.task, "consult", receipt),
+                    []
+                    if full == [span]
+                    else ["consult_returned_item_provenance_mismatch"],
+                )
+
+    def test_returned_revision_selection_is_independent_of_registry_order(self):
+        task = copy.deepcopy(self.task)
+        original = task["memories"][0]
+        original["status"] = "retired"
+        newer = {**original, "revision": 2, "status": "active", "claim": "updated"}
+        task["memories"] = [original, newer]
+        sources = [s for s in task["sources"] if s["id"] in original["source_ids"]]
+        spans = [self.native_span(s) for s in sources]
+        direct = {
+            "reads": [{"response": {"items": [{**original, "sources": sources}]}}]
+        }
+        consult = {
+            "consult_terminal": {
+                "publication": {
+                    "memories": [
+                        {**original, "reference": {"key": {"id": original["id"]}}}
+                    ]
+                },
+                "receipt": {"data": {"record": {"sources": spans}}},
+            }
+        }
+        for _ in range(2):
+            for arm, receipt in (("direct", direct), ("consult", consult)):
+                task["retrieval_mode"] = "current_state"
+                self.assertEqual(
+                    returned_item_failures(task, arm, receipt),
+                    [f"{arm}_returned_item_metadata_mismatch"],
+                )
+                task["retrieval_mode"] = "historical_state"
+                self.assertEqual(returned_item_failures(task, arm, receipt), [])
+            task["memories"].reverse()
+
+        newer["claim"] = original["claim"]
+        self.assertEqual(
+            returned_item_failures(task, "consult", consult),
+            ["consult_returned_item_metadata_mismatch"],
+        )
+        newer["source_ids"] = ["other"]
+        task["caller"]["allowed_event_ids"].append("other")
+        task["sources"].append({**sources[0], "id": "other", "sha256": "0" * 64})
+        self.assertEqual(returned_item_failures(task, "consult", consult), [])
+
     def test_extra_tool_items_require_valid_metadata_even_when_omitted(self):
         _, tasks = read_reference()
         task = next(t for t in tasks if t["id"] == "I01-hint")
