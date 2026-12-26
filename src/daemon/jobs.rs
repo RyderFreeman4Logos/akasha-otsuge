@@ -1806,8 +1806,22 @@ mod tests {
     async fn final_physical_batch_obeys_the_original_execution_deadline() {
         let (fixture, service, binding) = fixture("final-deadline", "").await;
         let path = fixture.0.join("capture.jsonl");
-        std::fs::write(&path, "").unwrap();
-        for (id, expired) in [("before", false), ("after", true)] {
+        for (id, expired, frame) in [
+            ("before", false, false),
+            ("after", true, false),
+            ("frame-before", false, true),
+            ("frame-after", true, true),
+        ] {
+            let mut input = String::new();
+            if frame {
+                let row = json!({"schema_version":1,"event":{
+                    "event_id":id,"source_version":"1","runtime_instance":"test","branch":"main",
+                    "parent":null,"fork_cutoff":null,"event_time_ms":null,"observed_time_ms":1,
+                    "visibility":"user","kind":{"kind":"resume"},"text":"original"
+                },"raw_hex":"726177"});
+                input = format!("{row}\n");
+            }
+            std::fs::write(&path, input).unwrap();
             let mut binding = binding.clone();
             binding.stream = id.into();
             service
@@ -1815,7 +1829,7 @@ mod tests {
                 .await
                 .unwrap();
             assert!(service.claim(id, 0).await.unwrap());
-            let original = service.job(id).unwrap().1;
+            let (claimed, original) = service.job(id).unwrap();
             let (reached, ready) = tokio::sync::oneshot::channel();
             let (resume, release) = tokio::sync::oneshot::channel();
             *service.batch_gate.lock().await = Some(BatchGate {
@@ -1835,6 +1849,9 @@ mod tests {
             assert!(!worker.is_finished());
             resume.send(()).unwrap();
             worker.await.unwrap().unwrap();
+            // The final batch needs no intermediate running-job write.
+            let row = service.storage.current(&job_key(id)).unwrap().unwrap();
+            assert_eq!(row.previous, Some(claimed));
             let terminal = service.job(id).unwrap().1;
             assert_eq!(terminal.state, if expired { "failed" } else { "succeeded" });
             assert_eq!(terminal.error.as_deref(), expired.then_some("JOB_TIMEOUT"));
@@ -1844,6 +1861,7 @@ mod tests {
             );
             assert_eq!(terminal.started_at_ms, original.started_at_ms);
             let report: ReconcileReport = serde_json::from_value(terminal.result.unwrap()).unwrap();
+            assert_eq!(report.processed, usize::from(frame));
             assert_ne!(
                 report.checkpoint.checkpoint.pending,
                 Some(PendingReason::Backlog)

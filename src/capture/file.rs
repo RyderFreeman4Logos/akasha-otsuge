@@ -1,6 +1,6 @@
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
 use std::path::Path;
 
 use super::*;
@@ -18,6 +18,46 @@ struct FileCursor {
     offset: u64,
     prefix_sha256: String,
     tail_sha256: String,
+}
+
+fn open_source(path: &Path) -> std::io::Result<File> {
+    // Linux O_NONBLOCK prevents a FIFO from hanging before the regular-file check.
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(0o4000)
+        .open(path)
+}
+
+fn resume_loss(
+    file: &mut File,
+    metadata: &std::fs::Metadata,
+    cursor: &FileCursor,
+) -> Result<Option<LossReason>> {
+    if cursor.device != metadata.dev() || cursor.inode != metadata.ino() {
+        return Ok(Some(LossReason::Rotation));
+    }
+    if metadata.len() < cursor.offset {
+        return Ok(Some(LossReason::Truncation));
+    }
+    let (first, last) = anchor(file, cursor.offset)?;
+    Ok(
+        (first != cursor.prefix_sha256 || last != cursor.tail_sha256)
+            .then_some(LossReason::Truncation),
+    )
+}
+
+fn confirmed_eof(path: &Path, checkpoint: &Checkpoint) -> Result<bool> {
+    // A different path must go through the daemon's next authorization check.
+    if path.canonicalize()? != path {
+        return Ok(false);
+    }
+    let cursor: FileCursor = serde_json::from_str(&checkpoint.cursor)?;
+    let mut file = open_source(path)?;
+    let metadata = file.metadata()?;
+    Ok(metadata.is_file()
+        && metadata.len() == cursor.offset
+        && resume_loss(&mut file, &metadata, &cursor)?.is_none()
+        && file.read_at(&mut [0], cursor.offset)? == 0)
 }
 
 fn anchor_bytes(file: &mut File, offset: u64) -> Result<(Vec<u8>, Vec<u8>)> {
@@ -78,19 +118,40 @@ impl Capture<'_> {
         config: u64,
         boundary: impl FnMut(&'static str),
     ) -> Result<ReconcileReport> {
-        self.reconcile_decoded(
-            binding,
-            path,
-            limit,
-            config,
-            |line| {
-                serde_json::from_slice::<CaptureFrame>(line)
-                    .map(Some)
-                    .map_err(|_| error("INVALID_CAPTURE_FRAME"))
-            },
-            boundary,
-        )
-        .await
+        let mut report = self
+            .reconcile_decoded(
+                binding,
+                path,
+                limit,
+                config,
+                |line| {
+                    serde_json::from_slice::<CaptureFrame>(line)
+                        .map(Some)
+                        .map_err(|_| error("INVALID_CAPTURE_FRAME"))
+                },
+                boundary,
+            )
+            .await?;
+        // Single-frame JSONL jobs can confirm EOF in this batch. Publication still
+        // records backlog first. An inconclusive probe leaves normal resume in charge.
+        if limit == 1
+            && report.processed == 1
+            && matches!(confirmed_eof(path, &report.checkpoint.checkpoint), Ok(true))
+        {
+            let mut checkpoint = report.checkpoint.checkpoint;
+            checkpoint.pending = None;
+            report.checkpoint = self
+                .advance_checkpoint(
+                    binding,
+                    &Advance {
+                        expected_revision: Some(report.checkpoint.revision),
+                        checkpoint,
+                    },
+                    config,
+                )
+                .await?;
+        }
+        Ok(report)
     }
 
     pub(crate) async fn reconcile_decoded(
@@ -115,12 +176,7 @@ impl Capture<'_> {
                 loss: Vec::new(),
                 pending: Some(PendingReason::Backlog),
             });
-        // Linux O_NONBLOCK prevents a FIFO from hanging before the regular-file check.
-        let mut file = match OpenOptions::new()
-            .read(true)
-            .custom_flags(0o4000)
-            .open(path)
-        {
+        let mut file = match open_source(path) {
             Ok(file) => file,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 checkpoint.pending = Some(PendingReason::SourceMissing);
@@ -163,18 +219,7 @@ impl Capture<'_> {
         if cursor.schema_version != 1 {
             return Err(error("INVALID_CAPTURE_CHECKPOINT"));
         }
-        let changed = if cursor.device != metadata.dev() || cursor.inode != metadata.ino() {
-            Some(LossReason::Rotation)
-        } else if metadata.len() < cursor.offset {
-            Some(LossReason::Truncation)
-        } else {
-            let (first, last) = anchor(&mut file, cursor.offset)?;
-            if first != cursor.prefix_sha256 || last != cursor.tail_sha256 {
-                Some(LossReason::Truncation)
-            } else {
-                None
-            }
-        };
+        let changed = resume_loss(&mut file, &metadata, &cursor)?;
         boundary("resume-validated");
         if let Some(loss) = changed {
             if !checkpoint.loss.contains(&loss) {
@@ -442,7 +487,14 @@ mod tests {
             bytes.push(b'\n');
             bytes
         }
-        for stage in ["resume-validated", "frame-validated", "append"] {
+        for (stage, limit) in [
+            ("resume-validated", 64),
+            ("frame-validated", 64),
+            ("append", 64),
+            ("frame-validated", 1),
+            ("append", 1),
+            ("rotation", 1),
+        ] {
             let f = Fixture::new();
             let store = Storage::open(
                 &resolve(
@@ -478,7 +530,9 @@ mod tests {
             .unwrap();
             let path = f.0.join("events.jsonl");
             let old = frame("old");
-            let new = frame("new");
+            // A rotated file can have exactly the same bytes.
+            let next_id = if stage == "rotation" { "old" } else { "new" };
+            let new = frame(next_id);
             assert_eq!(old.len(), new.len());
             std::fs::write(&path, &old).unwrap();
             let capture = Capture::new(&store);
@@ -492,10 +546,18 @@ mod tests {
                     1
                 );
             }
+            let boundary = if stage == "resume-validated" {
+                stage
+            } else {
+                "frame-validated"
+            };
             let mut changed = false;
             let report = capture
-                .reconcile_file(&binding, &path, 64, 1, |at| {
-                    if !changed && (at == stage || stage == "append" && at == "frame-validated") {
+                .reconcile_file(&binding, &path, limit, 1, |at| {
+                    if !changed && at == boundary {
+                        if stage == "rotation" {
+                            std::fs::rename(&path, f.0.join("rotated")).unwrap();
+                        }
                         if stage == "append" {
                             OpenOptions::new()
                                 .append(true)
@@ -512,6 +574,14 @@ mod tests {
                 .await
                 .unwrap();
             assert!(changed);
+            if limit == 1 {
+                assert_eq!(report.processed, 1);
+                assert_eq!(
+                    report.checkpoint.checkpoint.pending,
+                    Some(PendingReason::Backlog),
+                    "{stage}"
+                );
+            }
             let original = capture
                 .event(
                     &binding,
@@ -535,9 +605,12 @@ mod tests {
                 .await
                 .unwrap();
             if stage == "append" {
-                assert_eq!(report.processed, 2);
-                assert_eq!(recovered.processed, 0);
+                assert_eq!(report.processed, limit.min(2));
+                assert_eq!(recovered.processed, 2 - report.processed);
                 assert!(recovered.checkpoint.checkpoint.loss.is_empty());
+            } else if stage == "rotation" {
+                assert_eq!((recovered.processed, recovered.deduplicated), (1, 1));
+                assert_eq!(recovered.checkpoint.checkpoint.loss, [LossReason::Rotation]);
             } else {
                 assert_eq!(recovered.processed, 1, "{stage}");
                 assert_eq!(
@@ -547,7 +620,7 @@ mod tests {
             }
             assert!(
                 capture
-                    .message(&binding, "new")
+                    .message(&binding, next_id)
                     .unwrap()
                     .unwrap()
                     .final_event

@@ -323,6 +323,28 @@ async fn out_of_order_backfill_and_concurrent_replay_keep_originals_and_missing_
 }
 
 #[tokio::test]
+async fn single_frame_jsonl_confirms_eof_after_publication_and_replays_without_writes() {
+    let f = Fixture::new();
+    let store = f.open().await;
+    let c = Capture::new(&store);
+    let b = binding("live");
+    let path = f.0.join("events.jsonl");
+    std::fs::write(&path, frame(event("a", &"x".repeat(4096)), &[0; 4096])).unwrap();
+    let report = c.reconcile_jsonl(&b, &path, 1, 1).await.unwrap();
+    assert_eq!((report.processed, report.deduplicated), (1, 0));
+    assert_eq!(report.checkpoint.checkpoint.pending, None);
+    let seq = store.sequence().unwrap();
+    let published = c.event(&b, &reference("a"), seq).unwrap().unwrap();
+    assert!(published.revision < report.checkpoint.revision);
+    assert_eq!(c.checkpoint(&b).unwrap().unwrap(), report.checkpoint);
+    let replay = c.reconcile_jsonl(&b, &path, 1, 1).await.unwrap();
+    assert_eq!((replay.processed, replay.deduplicated), (0, 0));
+    assert_eq!(replay.checkpoint, report.checkpoint);
+    assert_eq!(store.sequence().unwrap(), seq);
+    store.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn invalid_frames_missing_files_and_offline_backfill_never_claim_complete() {
     let f = Fixture::new();
     let store = f.open().await;
