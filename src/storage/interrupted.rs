@@ -160,12 +160,12 @@ pub(super) fn recover(root: &Path, failure: &StorageError) -> super::Result<bool
     let (id, wal) = latest(root)?;
     let meta = wal.metadata()?;
     let start = *offset as u64;
-    // Both supported native versions rotate after successful replay, even
+    // All supported native revisions rotate after successful replay, even
     // if the opener does not know about our marker. Never repair older logs.
     if *segment_id != id || intent != witness(id, &meta, start)?.as_bytes() {
         return Ok(false);
     }
-    // 44b0e6c: one Full fragment with a seven-byte header. Decline
+    // Only consider one Full fragment with a seven-byte header. Decline
     // complete records (including checksum errors) and cross-block batches.
     let room = BLOCK - offset % BLOCK;
     let size = meta.len().saturating_sub(start);
