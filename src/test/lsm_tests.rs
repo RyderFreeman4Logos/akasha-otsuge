@@ -2914,19 +2914,9 @@ async fn test_multiple_flush_cycles_with_sst_and_wal_verification() {
 		opts.max_memtable_size = 4096;
 	});
 
-	let sst_dir = opts.sstable_dir();
-
-	let count_ssts = || {
-		std::fs::read_dir(&sst_dir)
-			.ok()
-			.map(|entries| {
-				entries
-					.filter_map(|e| e.ok())
-					.filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("sst"))
-					.count()
-			})
-			.unwrap_or(0)
-	};
+	// Compaction can remove several SSTs while a flush adds one. Follow the
+	// newest sequence published by an SST instead of counting directory entries.
+	let flushed = |tree: &Tree| tree.core.inner.level_manifest.read().unwrap().get_last_sequence();
 
 	// Cycle 1: Write data, trigger flush, close
 	{
@@ -2938,16 +2928,10 @@ async fn test_multiple_flush_cycles_with_sst_and_wal_verification() {
 			txn.commit().await.unwrap();
 		}
 
-		let sst_before = count_ssts();
-		tree.flush().unwrap(); // Explicit flush
-		let sst_after = count_ssts();
-
-		{
-			let manifest = tree.core.inner.level_manifest.read().unwrap();
-			drop(manifest);
-		}
-
-		assert!(sst_after > sst_before, "Flush should create many SST");
+		let last = tree.core.seq_num();
+		assert!(flushed(&tree) < last);
+		tree.flush().unwrap();
+		assert_eq!(flushed(&tree), last);
 
 		tree.close().await.unwrap();
 	}
@@ -2970,17 +2954,12 @@ async fn test_multiple_flush_cycles_with_sst_and_wal_verification() {
 			txn.commit().await.unwrap();
 		}
 
-		let sst_before = count_ssts();
+		let last = tree.core.seq_num();
+		assert!(flushed(&tree) < last);
 		tree.flush().unwrap();
-		let sst_after = count_ssts();
-
-		{
-			let manifest = tree.core.inner.level_manifest.read().unwrap();
-
-			assert!(sst_after > sst_before, "Second flush should create more SST");
-			assert!(manifest.get_log_number() > log_num_before, "log_number should advance");
-			drop(manifest);
-		}
+		assert_eq!(flushed(&tree), last);
+		let log_num_after = tree.core.inner.level_manifest.read().unwrap().get_log_number();
+		assert!(log_num_after > log_num_before, "log_number should advance");
 
 		tree.close().await.unwrap();
 	}
@@ -3006,18 +2985,11 @@ async fn test_multiple_flush_cycles_with_sst_and_wal_verification() {
 			txn.commit().await.unwrap();
 		}
 
-		let sst_before_close = count_ssts();
-
-		// Close WITHOUT explicit flush (shutdown should flush because
-		// flush_on_close=true)
+		let last = tree.core.seq_num();
+		assert!(flushed(&tree) < last);
 		tree.close().await.unwrap();
-
-		let sst_after_close = count_ssts();
-
-		assert!(
-			sst_after_close > sst_before_close,
-			"Shutdown should flush and create SST when flush_on_close=true"
-		);
+		let manifest = LevelManifest::new(Arc::clone(&opts)).unwrap();
+		assert_eq!(manifest.get_last_sequence(), last);
 	}
 
 	// Final verification: All data accessible from SSTs
