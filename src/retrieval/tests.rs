@@ -3044,6 +3044,21 @@ async fn cold_scoped_keyword_matches_native_global_bm25_across_segments() {
     assert_eq!(repeat(), 0, "same snapshot reopened postings");
     let wrapper = index.table.dataset().unwrap();
     let saved = wrapper.get().await.unwrap();
+    index
+        .maintain_tables(None, false, &|| Ok(()))
+        .await
+        .unwrap();
+    let maintained = wrapper.get().await.unwrap();
+    assert_eq!(saved.version().version, maintained.version().version);
+    assert!(
+        Arc::ptr_eq(&saved, &maintained),
+        "no-op maintenance replaced the snapshot"
+    );
+    #[cfg(target_os = "linux")]
+    let unchanged = watch_body_readers(&index, &fixture.0, b"_invert.lance").await;
+    assert_eq!(index.keyword(query, &own, 20).await.unwrap(), got);
+    #[cfg(target_os = "linux")]
+    assert_eq!(unchanged(), 0, "no-op maintenance reopened postings");
     wrapper.update((*saved).clone());
     #[cfg(target_os = "linux")]
     let replacement = watch_body_readers(&index, &fixture.0, b"_invert.lance").await;

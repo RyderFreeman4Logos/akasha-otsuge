@@ -42,6 +42,23 @@ fn error(code: &'static str) -> StorageError {
 fn index_error<E>(_: E) -> StorageError {
     error("INDEX_IO")
 }
+// LanceDB replaces the Dataset even on a no-op. Keep exact-snapshot rankings
+// only while this native operation leaves the original manifest untouched.
+async fn maintain_dataset<T>(
+    table: &Table,
+    update: impl AsyncFnOnce(&mut lance::Dataset) -> lance::Result<T>,
+) -> Result<()> {
+    let wrapper = table.dataset().ok_or_else(|| error("INDEX_MISSING"))?;
+    wrapper.ensure_mutable().map_err(index_error)?;
+    let current = wrapper.get().await.map_err(index_error)?;
+    let mut next = (*current).clone();
+    update(&mut next).await.map_err(index_error)?;
+    if !Arc::ptr_eq(&current.manifest, &next.manifest) {
+        wrapper.update(next);
+    }
+    Ok(())
+}
+
 fn state_key() -> RecordKey {
     RecordKey {
         kind: RecordKind::State,
@@ -856,6 +873,7 @@ impl Index {
         authorize: &(impl Fn() -> Result<()> + Sync),
     ) -> Result<()> {
         let buffer_mib = (self.budget_mib / 64).clamp(1, 8) as usize;
+        use lance::index::DatasetIndexExt;
         use lancedb::table::OptimizeOptions;
         // A vector partition split can reload every existing delta under the daemon's memory limit.
         let lexical = (&self.table, &self.maintained_version, None);
@@ -874,28 +892,26 @@ impl Index {
             } else {
                 Vec::new()
             };
-            table
-                .optimize(lancedb::table::OptimizeAction::Compact {
-                    options: lancedb::table::CompactionOptions {
-                        target_rows_per_fragment: if bulk { 8192 } else { 512 },
-                        max_rows_per_group: if bulk { 512 } else { 128 },
-                        max_bytes_per_file: Some(
-                            (self.budget_mib as usize / 16).clamp(1, 32) * 1024 * 1024,
-                        ),
-                        num_threads: Some(1),
-                        batch_size: Some(buffer_mib * 2),
-                        io_buffer_size: Some((buffer_mib * 1024 * 1024) as u64),
-                        max_source_fragments: Some(max_fragments),
-                        max_source_rows: Some(max_rows),
-                        excluded_fragment_ids,
-                        // Cover valid wide rows without increasing the scan buffer.
-                        max_source_bytes: Some(256 * 1024 * 1024),
-                        ..Default::default()
-                    },
-                    remap_options: None,
-                })
-                .await
-                .map_err(index_error)?;
+            let options = lancedb::table::CompactionOptions {
+                target_rows_per_fragment: if bulk { 8192 } else { 512 },
+                max_rows_per_group: if bulk { 512 } else { 128 },
+                max_bytes_per_file: Some(
+                    (self.budget_mib as usize / 16).clamp(1, 32) * 1024 * 1024,
+                ),
+                num_threads: Some(1),
+                batch_size: Some(buffer_mib * 2),
+                io_buffer_size: Some((buffer_mib * 1024 * 1024) as u64),
+                max_source_fragments: Some(max_fragments),
+                max_source_rows: Some(max_rows),
+                excluded_fragment_ids,
+                // Cover valid wide rows without increasing the scan buffer.
+                max_source_bytes: Some(256 * 1024 * 1024),
+                ..Default::default()
+            };
+            maintain_dataset(table, async move |dataset| {
+                lance::dataset::optimize::compact_files(dataset, options, None).await
+            })
+            .await?;
             authorize()?;
             let options = if let Some(vector) = vector {
                 vector
@@ -912,10 +928,10 @@ impl Index {
                 authorize()?;
                 OptimizeOptions::default()
             };
-            table
-                .optimize(lancedb::table::OptimizeAction::Index(options))
-                .await
-                .map_err(index_error)?;
+            maintain_dataset(table, async |dataset| {
+                dataset.optimize_indices(&options).await
+            })
+            .await?;
             // The daemon serializes native writers; metadata-only outbox work needs no repeat scan.
             maintained.store(
                 table.version().await.map_err(index_error)?,
