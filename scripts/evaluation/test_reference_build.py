@@ -1,0 +1,156 @@
+"""Exercise observer staging without exporting a commit or invoking Cargo."""
+
+import errno
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+import build_reference as builder
+
+
+class ReferenceBuild(unittest.TestCase):
+    def setUp(self):
+        area = tempfile.TemporaryDirectory()
+        self.addCleanup(area.cleanup)
+        self.addCleanup(os.umask, os.umask(0o077))
+        root = Path(area.name)
+        self.output = root / "observers"
+        self.target = root / "target"
+        self.binary = self.target / "release/reference-import"
+        self.binary.parent.mkdir(parents=True)
+        self.binary.write_bytes(b"cached binary")
+
+    def build(self, *options, fail=None):
+        def run(cmd, *, cwd=None, check):
+            if cmd[:2] == ["git", "archive"]:
+                Path(cmd[3]).write_bytes(b"archive")
+            elif cmd[0] == "tar":
+                src = Path(cmd[-1]) / "src"
+                (src / "daemon").mkdir(parents=True)
+                (src / "daemon.rs").touch()
+                (src / "daemon/jobs.rs").touch()
+            else:
+                self.assertEqual(cmd[:2], ["cargo", "build"])
+                self.assertEqual(cmd[cmd.index("--target-dir") + 1], str(self.target))
+                self.assertNotIn("--prepare-only", options)
+                if fail == "collision":
+                    (self.output / "reference-import").write_bytes(b"unrelated")
+            if cmd[0] == fail:
+                raise subprocess.CalledProcessError(1, cmd)
+
+        argv = [
+            "build_reference",
+            "--output",
+            str(self.output),
+            "--target-dir",
+            str(self.target),
+            "--observer",
+            "reference-import",
+            "--release",
+            *options,
+        ]
+        targets = [{"name": name, "kind": ["bin"]} for name in builder.OBSERVERS]
+        metadata = json.dumps({"packages": [{"targets": targets}]})
+        with (
+            patch.object(sys, "argv", argv),
+            patch.object(builder, "observer_source", return_value=b"fixture"),
+            patch.object(subprocess, "run", run),
+            patch.object(subprocess, "check_output", return_value=metadata),
+        ):
+            builder.main()
+
+    def test_unpack_and_compile_failures_discard_partial_exports(self):
+        for step in ("tar", "cargo"):
+            with self.subTest(step=step):
+                self.output = self.output.parent / step
+                with self.assertRaises(subprocess.CalledProcessError):
+                    self.build(fail=step)
+                self.assertEqual(list(self.output.iterdir()), [])
+                self.assertEqual(self.binary.read_bytes(), b"cached binary")
+
+    def test_receipt_failure_does_not_publish_binary(self):
+        with patch.object(Path, "write_text", side_effect=OSError("disk full")):
+            with self.assertRaisesRegex(OSError, "disk full"):
+                self.build()
+        self.assertEqual(list(self.output.iterdir()), [])
+        self.assertEqual(self.binary.read_bytes(), b"cached binary")
+
+    def test_publish_collision_keeps_existing_file_without_a_false_receipt(self):
+        with self.assertRaises(FileExistsError):
+            self.build(fail="collision")
+        binary = self.output / "reference-import"
+        self.assertEqual(list(self.output.iterdir()), [binary])
+        self.assertEqual(binary.read_bytes(), b"unrelated")
+
+    def test_second_export_failure_rolls_back_only_our_links(self):
+        read = self.binary.with_name("reference-read")
+        read.write_bytes(b"first binary")
+        for mode in ("collision", "full"):
+            with self.subTest(mode=mode):
+                self.output = self.output.parent / mode
+                link = Path.hardlink_to
+
+                def publish(path, source):
+                    if path.name == "reference-import":
+                        first = self.output / read.name
+                        self.assertTrue(first.is_file())
+                        if mode == "full":
+                            raise OSError(errno.ENOSPC, "disk full")
+                        first.unlink()
+                        first.write_bytes(b"replacement")
+                    link(path, source)
+
+                with (
+                    patch.object(Path, "hardlink_to", publish),
+                    self.assertRaises(OSError) as error,
+                ):
+                    self.build("--observer", "reference-read", fail=mode)
+                if mode == "collision":
+                    self.assertEqual(error.exception.errno, errno.EEXIST)
+                    self.assertEqual((self.output / read.name).read_bytes(), b"replacement")
+                    self.assertCountEqual(
+                        self.output.iterdir(),
+                        [self.output / read.name, self.output / "reference-import"],
+                    )
+                else:
+                    self.assertEqual(error.exception.errno, errno.ENOSPC)
+                    self.assertEqual(list(self.output.iterdir()), [])
+                self.assertEqual(read.read_bytes(), b"first binary")
+
+    def test_failed_rollback_keeps_receipt_and_original_exception(self):
+        self.binary.with_name("reference-read").write_bytes(b"first binary")
+        unlink = Path.unlink
+
+        def refuse_binary(path, *args, **kwargs):
+            if path == self.output / "reference-read":
+                raise PermissionError("still in use")
+            return unlink(path, *args, **kwargs)
+
+        with patch.object(Path, "unlink", refuse_binary), self.assertRaises(FileExistsError) as error:
+            self.build("--observer", "reference-read", fail="collision")
+        self.assertIn("still in use", error.exception.__notes__[0])
+        receipt = json.loads((self.output / "reference-read.json").read_bytes())
+        self.assertEqual(receipt["binary_sha256"], builder.sha(self.output / "reference-read"))
+
+    def test_prepare_only_exports_source(self):
+        self.build("--prepare-only")
+        self.assertEqual(list(self.output.iterdir()), [self.output / "source"])
+        source = self.output / "source/src/bin/reference-import.rs"
+        self.assertEqual(source.read_bytes(), b"fixture")
+
+    def test_success_exports_binary_and_receipt_and_refuses_reuse(self):
+        self.build()
+        binary = self.output / "reference-import"
+        receipt = self.output / "reference-import.json"
+        self.assertCountEqual(self.output.iterdir(), [binary, receipt])
+        with self.assertRaises(FileExistsError):
+            self.build()
+        self.assertEqual(binary.read_bytes(), b"cached binary")
+        self.assertEqual(
+            json.loads(receipt.read_bytes())["binary_sha256"], builder.sha(binary)
+        )
