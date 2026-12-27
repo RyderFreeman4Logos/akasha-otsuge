@@ -105,7 +105,6 @@ mod doc_set;
 mod flat_search;
 mod format;
 mod fst_v3;
-mod sparse;
 mod inverted_index;
 mod partition;
 mod posting_batch_builder;
@@ -117,6 +116,7 @@ mod prewarm;
 mod search;
 mod search_candidates;
 mod single_term;
+mod sparse;
 mod token_set;
 
 pub use cache::*;

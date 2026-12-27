@@ -12,8 +12,9 @@ pub(super) struct SingleTermRows {
 }
 
 const MAX_ROWS: usize = 32_768;
+const MIN_ROW_BYTES: usize = 2;
 
-// The three varints need 3..=20 bytes. XOR retains the whole address across
+// Two or three varints need 2..=20 bytes. XOR retains the whole address across
 // fragment changes and nonmonotonic row order.
 fn encode_row(
     rows: &mut Vec<u8>,
@@ -31,11 +32,22 @@ fn encode_row(
     } else {
         u64::from(length) + 256
     };
-    let fields = [previous ^ row, u64::from(freq), encoded_length];
-    if rows.len() + fields.into_iter().map(encoded_len_varint).sum::<usize>() > budget {
+    // The low bit indicates a non-unit frequency. Even a full u32 length still fits in five bytes.
+    let Some(extra) = u64::from(freq).checked_sub(1) else {
+        return false;
+    };
+    let tag = (encoded_length << 1) | u64::from(extra != 0);
+    let fields = [previous ^ row, tag, extra];
+    let fields = &fields[..2 + usize::from(extra != 0)];
+    let bytes = fields
+        .iter()
+        .copied()
+        .map(encoded_len_varint)
+        .sum::<usize>();
+    if rows.len() + bytes > budget {
         return false;
     }
-    for field in fields {
+    for &field in fields {
         encode_varint(field, rows);
     }
     true
@@ -45,8 +57,17 @@ fn decode_row(rows: &mut &[u8], previous: u64) -> Result<(u64, u32, u32)> {
     let invalid = || Error::index("invalid cached single-term FTS row");
     let mut next = || decode_varint(rows).map_err(|_| invalid());
     let row = previous ^ next()?;
-    let freq = u32::try_from(next()?).map_err(|_| invalid())?;
-    let encoded_length = next()?;
+    let tag = next()?;
+    let freq = if tag & 1 == 0 {
+        1
+    } else {
+        u32::try_from(next()?)
+            .ok()
+            .filter(|&extra| extra != 0)
+            .and_then(|extra| extra.checked_add(1))
+            .ok_or_else(invalid)?
+    };
+    let encoded_length = tag >> 1;
     let length = match u8::try_from(encoded_length) {
         Ok(norm) => dequantize_doc_length(norm),
         Err(_) => u32::try_from(encoded_length - 256).map_err(|_| invalid())?,
@@ -78,7 +99,7 @@ impl SingleTermRows {
         metrics: &dyn MetricsCollector,
         max_bytes: usize,
     ) -> Result<Option<Self>> {
-        if max_bytes < 3 + size_of::<u16>()
+        if max_bytes < MIN_ROW_BYTES + size_of::<u16>()
             || !index.supports_wand_exactness_certificate()
             || index.params().get_document_granularity() != DocumentGranularity::Row
             || !index.deleted_fragments().is_empty()
@@ -87,7 +108,7 @@ impl SingleTermRows {
         }
 
         // Bound the whole segment before fetching any postings or document columns.
-        let max_rows = MAX_ROWS.min(max_bytes / 3);
+        let max_rows = MAX_ROWS.min(max_bytes / MIN_ROW_BYTES);
         let mut total = 0;
         let mut parts = Vec::new();
         for part in &index.partitions {
@@ -117,7 +138,7 @@ impl SingleTermRows {
             }
         }
         let budget = max_bytes.saturating_sub(parts.len() * size_of::<u16>());
-        if total == 0 || total * 3 > budget {
+        if total == 0 || total * MIN_ROW_BYTES > budget {
             return Ok(None);
         }
 
@@ -226,10 +247,25 @@ mod tests {
 
     #[test]
     fn packed_norms_preserve_exact_scoring_lengths() -> Result<()> {
-        for length in [0, 17, 127, 128, 129, 16_384, 16_385, 262_144, u32::MAX] {
+        for length in [
+            0,
+            17,
+            127,
+            128,
+            129,
+            1024,
+            1025,
+            16_384,
+            16_385,
+            262_144,
+            u32::MAX,
+        ] {
             let mut bytes = Vec::new();
             assert!(encode_row(&mut bytes, 20, 0, 7, 1, length));
-            if matches!(length, 128 | 16_384) {
+            if length == 128 {
+                assert_eq!(bytes.len(), 2);
+            }
+            if matches!(length, 1024 | 16_384) {
                 assert_eq!(bytes.len(), 3);
                 assert!(bytes.len() < 2 + encoded_len_varint(u64::from(length)));
             }
@@ -237,15 +273,21 @@ mod tests {
             assert_eq!(decode_row(&mut input, 0)?, (7, 1, length));
             assert!(input.is_empty());
         }
-        let mut invalid = vec![7, 1];
-        encode_varint(u64::from(u32::MAX) + 257, &mut invalid);
+        let mut invalid = vec![7];
+        encode_varint((u64::from(u32::MAX) + 257) << 1, &mut invalid);
         assert!(decode_row(&mut invalid.as_slice(), 0).is_err());
+        for extra in [0, u64::from(u32::MAX), u64::MAX] {
+            let mut invalid = vec![7, 1];
+            encode_varint(extra, &mut invalid);
+            assert!(decode_row(&mut invalid.as_slice(), 0).is_err());
+        }
         Ok(())
     }
 
     #[test]
     fn packed_rows_keep_full_width_values() -> Result<()> {
         let mut bytes = Vec::new();
+        assert!(!encode_row(&mut bytes, 20, 0, 7, 0, 17));
         assert!(!encode_row(&mut bytes, 19, 0, u64::MAX, u32::MAX, u32::MAX));
         assert!(bytes.is_empty());
         assert!(encode_row(&mut bytes, 20, 0, u64::MAX, u32::MAX, u32::MAX));
@@ -436,7 +478,7 @@ mod tests {
             .await?
             .unwrap();
         let size = rows.heap_bytes();
-        assert!(size > 8 * 3 + 2);
+        assert!(size > 8 * MIN_ROW_BYTES + 2);
         for (budget, fits) in [(size - 1, false), (size, true)] {
             assert_eq!(
                 SingleTermRows::try_new(&index, "spruce", &NoOpMetricsCollector, budget)
@@ -492,6 +534,22 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn unit_frequencies_fit_the_exact_minimum_budget() -> Result<()> {
+        for (count, bytes) in [(1, 4), (3, 8)] {
+            let index = fixture(1, &[0, 1, 2][..count]).await?;
+            for budget in [bytes - 1, bytes] {
+                let rows = SingleTermRows::try_new(&index, "spruce", &NoOpMetricsCollector, budget)
+                    .await?;
+                assert_eq!(
+                    rows.as_ref().map(SingleTermRows::heap_bytes),
+                    (budget == bytes).then_some(bytes)
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn row_limit_applies_even_to_dense_postings() -> Result<()> {
         let addresses = (0..=MAX_ROWS as u64).collect::<Vec<_>>();
         for count in [MAX_ROWS, MAX_ROWS + 1] {
@@ -511,7 +569,8 @@ mod tests {
     #[tokio::test]
     async fn bounds_all_partitions_and_reapplies_visibility() -> Result<()> {
         let mut index = fixture(2, &[0, 1, 2, 3, 4, 5, 6, 7]).await?;
-        let size = 16 * 3 + 2 * size_of::<u16>();
+        // Each partition has three unit frequencies and five explicit frequencies.
+        let size = 2 * (3 * 2 + 5 * 3 + size_of::<u16>());
         assert!(
             SingleTermRows::try_new(&index, "spruce", &NoOpMetricsCollector, size - 1)
                 .await?
