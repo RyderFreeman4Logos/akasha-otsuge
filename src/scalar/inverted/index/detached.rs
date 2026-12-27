@@ -457,15 +457,18 @@ impl InvertedIndex {
                 "segment search requires row documents and no deleted fragments",
             ));
         }
-        // Allow one partition boundary per row in the worst case.
-        let budget = row_cache.capacity_bytes().unwrap_or(0) / 128;
+        // Include LanceCache's fixed key and Arc counters. The projection charges
+        // its encoded rows and actual partition boundaries.
+        let budget = row_cache.capacity_bytes().unwrap_or(0) / 64;
+        let fixed = size_of::<TermRows>()
+            + size_of::<lance_core::cache::InternalCacheKey>()
+            + 2 * size_of::<usize>();
         if let Some(native) = store.as_any().downcast_ref::<LanceIndexStore>()
             && let Some(rows) = super::single_term::SingleTermRows::try_new(
                 &index,
                 &key.0,
                 metrics.as_ref(),
-                budget.saturating_sub(size_of::<TermRows>() + native.binding_bytes() + key.0.len())
-                    / 18,
+                budget.saturating_sub(fixed + native.binding_bytes() + key.0.len()),
             )
             .await?
         {

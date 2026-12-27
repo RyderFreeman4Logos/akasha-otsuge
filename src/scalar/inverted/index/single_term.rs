@@ -2,11 +2,44 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use super::*;
+use prost::encoding::{decode_varint, encode_varint, encoded_len_varint};
 
 /// Complete, unfiltered postings in partition-local DocId order.
 pub(super) struct SingleTermRows {
-    rows: Box<[(u64, u32, u32)]>,
+    rows: Box<[u8]>,
+    // Cumulative row counts at partition boundaries.
     ends: Box<[u16]>,
+}
+
+const MAX_ROWS: usize = 32_768;
+
+// One u64 and two u32 varints need 3..=20 bytes. XOR retains the whole address
+// across fragment changes and nonmonotonic row order.
+fn encode_row(
+    rows: &mut Vec<u8>,
+    budget: usize,
+    previous: u64,
+    row: u64,
+    freq: u32,
+    length: u32,
+) -> bool {
+    let fields = [previous ^ row, u64::from(freq), u64::from(length)];
+    if rows.len() + fields.into_iter().map(encoded_len_varint).sum::<usize>() > budget {
+        return false;
+    }
+    for field in fields {
+        encode_varint(field, rows);
+    }
+    true
+}
+
+fn decode_row(rows: &mut &[u8], previous: u64) -> Result<(u64, u32, u32)> {
+    let invalid = || Error::index("invalid cached single-term FTS row");
+    let mut next = || decode_varint(rows).map_err(|_| invalid());
+    let row = previous ^ next()?;
+    let freq = u32::try_from(next()?).map_err(|_| invalid())?;
+    let length = u32::try_from(next()?).map_err(|_| invalid())?;
+    Ok((row, freq, length))
 }
 
 // The native iterator assumes complete blocks. Never publish a partial projection.
@@ -31,9 +64,9 @@ impl SingleTermRows {
         index: &InvertedIndex,
         term: &str,
         metrics: &dyn MetricsCollector,
-        max_rows: usize,
+        max_bytes: usize,
     ) -> Result<Option<Self>> {
-        if max_rows == 0
+        if max_bytes < 3 + size_of::<u16>()
             || !index.supports_wand_exactness_certificate()
             || index.params().get_document_granularity() != DocumentGranularity::Row
             || !index.deleted_fragments().is_empty()
@@ -42,7 +75,7 @@ impl SingleTermRows {
         }
 
         // Bound the whole segment before fetching any postings or document columns.
-        let max_rows = max_rows.min(8192);
+        let max_rows = MAX_ROWS.min(max_bytes / 3);
         let mut total = 0;
         let mut parts = Vec::new();
         for part in &index.partitions {
@@ -71,12 +104,14 @@ impl SingleTermRows {
                 parts.push((reader, docs, id, df));
             }
         }
-        if total == 0 {
+        let budget = max_bytes.saturating_sub(parts.len() * size_of::<u16>());
+        if total == 0 || total * 3 > budget {
             return Ok(None);
         }
 
-        let mut rows = Vec::with_capacity(total);
+        let mut rows = Vec::with_capacity(budget.min(total * 20));
         let mut ends = Vec::with_capacity(parts.len());
+        let mut count = 0u16;
         for (reader, docs, id, df) in parts {
             let posting = reader
                 .posting_list_with_policy(id, false, metrics, PostingReadPolicy::CacheAwareExact)
@@ -88,12 +123,17 @@ impl SingleTermRows {
             // Match native search's full token-count validation, even for a sparse term.
             let lengths = docs.lengths().await?;
             let addresses = docs.resolve_addresses(&ids).await?;
+            let mut previous = 0;
             for ((id, row), freq) in ids.into_iter().zip(addresses).zip(freqs) {
-                rows.push((row, freq, lengths.scoring(id)));
+                if !encode_row(&mut rows, budget, previous, row, freq, lengths.scoring(id)) {
+                    return Ok(None);
+                }
+                previous = row;
+                count += 1;
             }
-            ends.push(rows.len() as u16);
+            ends.push(count);
         }
-        if rows.len() != total {
+        if usize::from(count) != total {
             return Err(Error::index(
                 "incomplete single-term FTS document projection",
             ));
@@ -117,12 +157,16 @@ impl SingleTermRows {
         let idf = global.query_weight(term);
         let mut ranked = BinaryHeap::new();
         let mut floor = 0.0;
+        let mut rows = self.rows.as_ref();
         let mut start = 0;
         for &end in &self.ends {
-            let part = &self.rows[start..end as usize];
+            let count = end as usize - start;
             start = end as usize;
-            let mut local = TopKCollector::new(limit, part.len());
-            for (ordinal, &(row, freq, length)) in part.iter().enumerate() {
+            let mut local = TopKCollector::new(limit, count);
+            let mut previous = 0;
+            for ordinal in 0..count {
+                let (row, freq, length) = decode_row(&mut rows, previous)?;
+                previous = row;
                 if row == RowAddress::TOMBSTONE_ROW || !mask.selected(row) {
                     continue;
                 }
@@ -147,6 +191,9 @@ impl SingleTermRows {
                 push_scored_key(&mut ranked, limit, doc.row_id, doc.score.0);
             }
         }
+        if !rows.is_empty() {
+            return Err(Error::index("trailing cached single-term FTS bytes"));
+        }
         Ok(ranked
             .into_sorted_vec()
             .into_iter()
@@ -165,6 +212,20 @@ mod tests {
     use crate::scalar::inverted::document_tokenizer::DocType;
     use crate::scalar::lance_format::LanceIndexStore;
     use lance_io::object_store::ObjectStore;
+
+    #[test]
+    fn packed_rows_keep_full_width_values() -> Result<()> {
+        let mut bytes = Vec::new();
+        assert!(!encode_row(&mut bytes, 19, 0, u64::MAX, u32::MAX, u32::MAX));
+        assert!(bytes.is_empty());
+        assert!(encode_row(&mut bytes, 20, 0, u64::MAX, u32::MAX, u32::MAX));
+        assert_eq!(bytes.len(), 20);
+        assert!(decode_row(&mut &bytes[..19], 0).is_err());
+        let mut input = bytes.as_slice();
+        assert_eq!(decode_row(&mut input, 0)?, (u64::MAX, u32::MAX, u32::MAX));
+        assert!(input.is_empty());
+        Ok(())
+    }
 
     #[test]
     fn projection_requires_complete_blocks() -> Result<()> {
@@ -193,7 +254,7 @@ mod tests {
         Ok(())
     }
 
-    async fn fixture(count: u64) -> Result<Arc<InvertedIndex>> {
+    async fn fixture(count: u64, addresses: &[u64]) -> Result<Arc<InvertedIndex>> {
         let cache = Arc::new(LanceCache::no_cache());
         let store = Arc::new(LanceIndexStore::new(
             Arc::new(ObjectStore::memory()),
@@ -208,11 +269,13 @@ mod tests {
             let mut builder = InnerBuilder::new_with_block_size(part, false, format, 256);
             builder.tokens.get_or_add("spruce");
             let mut posting = PostingListBuilder::new_with_block_size(false, 256);
-            for (doc, freq) in [1, 1, 1, 3, 2, 2, 2, 4].into_iter().enumerate() {
+            let freqs = [1, 1, 1, 3, 2, 2, 2, 4];
+            for (doc, &address) in addresses.iter().enumerate() {
+                let freq = freqs[doc % freqs.len()];
                 posting.add(doc as u32, PositionRecorder::Count(freq));
                 builder
                     .docs
-                    .append(part * 100 + doc as u64, 103 + doc as u32 % 2);
+                    .append(part * 100 + address, 103 + doc as u32 % 2);
             }
             builder.posting_lists.push(posting);
             builder.write(store.as_ref()).await?;
@@ -254,11 +317,21 @@ mod tests {
 
     #[tokio::test]
     async fn rescoring_keeps_native_quantization_and_tie_order() -> Result<()> {
-        let index = fixture(1).await?;
-        let rows = SingleTermRows::try_new(&index, "spruce", &NoOpMetricsCollector, 8)
+        let addresses = [7, 1 << 63, 2, (21 << 32) + 9, 63, 33, 1 << 40, 11];
+        let index = fixture(1, &addresses).await?;
+        let rows = SingleTermRows::try_new(&index, "spruce", &NoOpMetricsCollector, usize::MAX)
             .await?
             .unwrap();
-        assert_eq!(rows.heap_bytes(), 8 * 16 + 2);
+        let size = rows.heap_bytes();
+        assert!(size > 8 * 3 + 2);
+        for (budget, fits) in [(size - 1, false), (size, true)] {
+            assert_eq!(
+                SingleTermRows::try_new(&index, "spruce", &NoOpMetricsCollector, budget)
+                    .await?
+                    .is_some(),
+                fits
+            );
+        }
         let hits = |docs: Vec<ScoredDoc>| {
             docs.into_iter()
                 .map(|d| (d.row_id, d.score.0.to_bits()))
@@ -270,21 +343,76 @@ mod tests {
                 let got = rows.score("spruce", &global, &RowAddrMask::default(), limit)?;
                 assert_eq!(hits(got), hits(native(&index, &global, limit).await?));
             }
+            // Skipped addresses still contribute to decoding their successors.
+            let mask = RowAddrMask::from_block([addresses[1], addresses[6]].into_iter().collect());
+            let mut got = hits(rows.score("spruce", &global, &mask, 8)?);
+            let mut expected = hits(native(&index, &global, 8).await?);
+            expected.retain(|(row, _)| mask.selected(*row));
+            got.sort_unstable();
+            expected.sort_unstable();
+            assert_eq!(got, expected);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn oversized_encoding_returns_native_scores_without_caching_a_prefix() -> Result<()> {
+        let addresses = (0..256u64).map(|i| i << 32).collect::<Vec<_>>();
+        let index = fixture(1, &addresses).await?;
+        let global = MemBM25Scorer::new(30_000, 300, HashMap::from([("spruce".into(), 256)]));
+        let expected = native(&index, &global, addresses.len()).await?;
+        let cache = LanceCache::no_cache();
+        // The minimum footprint fits, but the changing high bits exceed 1 KiB.
+        let rows = LanceCache::with_capacity(64 * 1024);
+        let got = InvertedIndex::search_single_term_segment(
+            index.store.clone(),
+            &cache,
+            &cache,
+            &rows,
+            Arc::new(Tokens::new(vec!["spruce".into()], DocType::Text)),
+            None,
+            addresses.len(),
+            Arc::new(NoFilter),
+            Arc::new(NoOpMetricsCollector),
+            &global,
+        )
+        .await?;
+        assert_eq!(expected.len(), addresses.len());
+        assert_eq!(got, expected);
+        assert_eq!(rows.size_bytes().await, 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn row_limit_applies_even_to_dense_postings() -> Result<()> {
+        let addresses = (0..=MAX_ROWS as u64).collect::<Vec<_>>();
+        for count in [MAX_ROWS, MAX_ROWS + 1] {
+            let index = fixture(1, &addresses[..count]).await?;
+            let budget = (8 << 20) / 64;
+            let result =
+                SingleTermRows::try_new(&index, "spruce", &NoOpMetricsCollector, budget).await?;
+            assert_eq!(result.is_some(), count == MAX_ROWS);
+            if let Some(rows) = result {
+                assert!(rows.heap_bytes() <= budget);
+                assert_eq!(&*rows.ends, &[MAX_ROWS as u16]);
+            }
         }
         Ok(())
     }
 
     #[tokio::test]
     async fn bounds_all_partitions_and_reapplies_visibility() -> Result<()> {
-        let index = fixture(2).await?;
+        let index = fixture(2, &[0, 1, 2, 3, 4, 5, 6, 7]).await?;
+        let size = 16 * 3 + 2 * size_of::<u16>();
         assert!(
-            SingleTermRows::try_new(&index, "spruce", &NoOpMetricsCollector, 15)
+            SingleTermRows::try_new(&index, "spruce", &NoOpMetricsCollector, size - 1)
                 .await?
                 .is_none()
         );
-        let rows = SingleTermRows::try_new(&index, "spruce", &NoOpMetricsCollector, 16)
+        let rows = SingleTermRows::try_new(&index, "spruce", &NoOpMetricsCollector, size)
             .await?
             .unwrap();
+        assert_eq!(rows.heap_bytes(), size);
         let global = MemBM25Scorer::new(2500, 25, HashMap::from([("spruce".into(), 16)]));
         let got = rows.score("spruce", &global, &RowAddrMask::default(), 5)?;
         let scores =
