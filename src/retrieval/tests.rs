@@ -3616,10 +3616,14 @@ async fn cold_scoped_keyword_matches_native_global_bm25_across_segments() {
     #[cfg(target_os = "linux")]
     assert_eq!(
         replacement(),
-        (10, 5, 6),
-        "only the foreign segment can reuse its counts"
+        (5, 5, 6),
+        "a new snapshot must rescore only the five matching segments"
     );
+    #[cfg(target_os = "linux")]
+    let switched_readers = body_reader_counts(&index, &fixture.0, b"_invert.lance").await;
     let switched = index.keyword(query, &foreign, 20).await.unwrap();
+    #[cfg(target_os = "linux")]
+    assert_eq!(switched_readers(), (1, 1, 6));
     drop(index);
     let index = Index::open(&config, &store).await.unwrap();
     #[cfg(target_os = "linux")]
@@ -3650,6 +3654,30 @@ async fn cold_scoped_keyword_matches_native_global_bm25_across_segments() {
     );
     assert_eq!(wider.len(), 21);
     assert_native_bm25(&index, "spruce", &key, &wider).await;
+    // The first sorted term is absent. Reuse the counts across order and multiplicity
+    // changes, but score the new token sequence with its own limit.
+    let initial = index
+        .keyword("absent maple spruce", &own, 20)
+        .await
+        .unwrap();
+    assert_eq!(initial.len(), 20);
+    let reordered = "spruce absent maple spruce";
+    #[cfg(target_os = "linux")]
+    let counted = body_reader_counts(&index, &fixture.0, b"_invert.lance").await;
+    let repeated = index.keyword(reordered, &own, 21).await.unwrap();
+    #[cfg(target_os = "linux")]
+    assert_eq!(counted(), (5, 5, 6));
+    assert_eq!(repeated.len(), 21);
+    assert_native_bm25(&index, reordered, &key, &repeated).await;
+    // The native sparse lookup limit counts repeated tokens too.
+    let oversized = format!("absent maple {}", "spruce ".repeat(15));
+    #[cfg(target_os = "linux")]
+    let fallback = body_reader_counts(&index, &fixture.0, b"_invert.lance").await;
+    let large = index.keyword(&oversized, &own, 21).await.unwrap();
+    #[cfg(target_os = "linux")]
+    assert_eq!(fallback(), (10, 5, 6));
+    assert_eq!(large.len(), 21);
+    assert_native_bm25(&index, &oversized, &key, &large).await;
     let other = index.keyword("spruce", &foreign, 20).await.unwrap();
     assert_eq!(other.len(), 10);
     assert!(other.iter().all(|(_, rev)| rev / 512 == 2));
@@ -3793,7 +3821,18 @@ async fn cold_scoped_keyword_matches_native_global_bm25_across_segments() {
         .delete(&format!("revision = {}", retracted.1))
         .await
         .unwrap();
+    #[cfg(target_os = "linux")]
+    let after_delete = body_reader_counts(&index, &fixture.0, b"_invert.lance").await;
     let current = index.keyword(query, &own, 20).await.unwrap();
+    #[cfg(target_os = "linux")]
+    {
+        // The small tail can be scored from cached pages without an OS open.
+        let (opens, visited, total) = after_delete();
+        assert_eq!((opens, total), (visited, 7));
+        assert!((5..=6).contains(&visited));
+    }
+    assert_eq!(current.len(), 20);
+    assert!(current.iter().any(|(_, rev)| *rev >= 3072));
     assert!(!current.contains(retracted));
     assert_native_bm25(&index, query, &key, &current).await;
     let warm = index.keyword("spruce", &own, 20).await.unwrap();

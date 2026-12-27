@@ -15,7 +15,7 @@ use lance_index::{
         SargableQuery, SearchResult,
         inverted::{
             DetachedExactSearch, DocumentGranularity, InvertedIndex, MemBM25Scorer,
-            query::{FtsSearchParams, Operator, try_collect_query_tokens},
+            query::{FtsSearchParams, Operator, try_collect_query_tokens, uses_fuzzy_expansion},
         },
         lance_format::LanceIndexStore,
     },
@@ -296,7 +296,8 @@ pub(super) async fn segmented(
     let mut terms: Vec<&String> = Vec::new();
     let mut previous = None;
     let mut binding = None;
-    if body.len() <= 128
+    if !uses_fuzzy_expansion(params.fuzziness)
+        && body.len() <= 128
         && body.len().saturating_mul(per_row) <= search_cache.capacity_bytes().unwrap_or(0) / 32
     {
         terms.extend(tokens.as_ref());
@@ -315,7 +316,9 @@ pub(super) async fn segmented(
         binding = Some((key, objects));
     }
     let mut retained = Vec::new();
-    let single = tokens.len() == 1 && terms.first().is_some_and(|term| term.len() <= 256);
+    // Match Lance's sparse dictionary lookup limits before deduplication. Only
+    // document frequencies are shared across different orders and repetitions.
+    let sparse = (1..=16).contains(&tokens.len()) && terms.iter().all(|term| term.len() <= 256);
     let mut deleted = None;
     let mut matching = Vec::new();
     // Divide one metadata-cache-sized allowance among the daemon's 16 possible readers.
@@ -340,7 +343,7 @@ pub(super) async fn segmented(
             && let Some(hit) = previous
                 .as_ref()
                 .and_then(|s| s.rows.iter().find(|r| r.segment == uuid))
-            && (single || !in_scope || hit.frequencies.iter().all(|&n| n == 0))
+            && (sparse || !in_scope || hit.frequencies.iter().all(|&n| n == 0))
         {
             add_corpus(&mut global, hit.total_tokens, hit.num_docs)?;
             for (&term, &df) in terms.iter().zip(&hit.frequencies) {
@@ -349,7 +352,7 @@ pub(super) async fn segmented(
                     .checked_add(df)
                     .ok_or_else(|| error("INDEX_CORRUPT"))?;
             }
-            if in_scope && single && hit.frequencies.first().is_some_and(|&n| n != 0) {
+            if in_scope && hit.frequencies.iter().any(|&n| n != 0) {
                 matching.push((segment, SegmentRead::Counted));
             }
             retained.push(hit.clone());
@@ -372,7 +375,7 @@ pub(super) async fn segmented(
         let found = stats.scorer.token_docs.values().any(|df| *df > 0);
         if !stats.deleted_fragments.is_empty() {
             *deleted.get_or_insert_with(Default::default) |= &stats.deleted_fragments;
-        } else if cacheable && (single || !in_scope || !found) {
+        } else if cacheable && (sparse || !in_scope || !found) {
             retained.push(Counts {
                 segment: uuid,
                 total_tokens: stats.scorer.total_tokens,

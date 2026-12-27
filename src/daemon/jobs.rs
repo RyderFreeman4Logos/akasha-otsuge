@@ -2168,7 +2168,7 @@ pub(super) struct JobAdmission {
     capture_since_scan: bool,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct MixedQueue {
     captures: BTreeSet<String>,
     searches: BTreeSet<String>,
@@ -2183,7 +2183,8 @@ impl MixedQueue {
         }
     }
 
-    // Return true on the first opportunity to yield the last slot to a capture.
+    // Return whether this is the first opportunity to yield the last slot
+    // and how many jobs a serial capture would pass if its claim succeeds.
     fn choose(
         self: &Arc<Self>,
         scan: &mut [String],
@@ -2192,11 +2193,11 @@ impl MixedQueue {
         cap: usize,
         turns: &mut CaptureTurns,
         active_ids: impl FnOnce() -> Result<Vec<String>>,
-    ) -> Result<bool> {
+    ) -> Result<(bool, usize)> {
         let (inspected, ids) = scan.split_at_mut(index);
         let serial = cap == 1 && owned.is_empty();
         if (!serial && cap < 2) || owned.len() + 1 < cap || owned.contains(&ids[0]) {
-            return Ok(false);
+            return Ok((false, 0));
         }
         // A serial slot is free for each individual attempt, even when a
         // previous running record would not fit above the disk reserve.
@@ -2209,14 +2210,15 @@ impl MixedQueue {
             || (!serial && owned.is_disjoint(&self.searches))
             || !owned.is_disjoint(&self.captures)
         {
-            return Ok(false);
+            return Ok((false, 0));
         }
         // Never promote a capture past an older model, maintenance or other job.
         let Some(next) =
             (1..ids.len()).find(|&i| !owned.contains(&ids[i]) && self.captures.contains(&ids[i]))
         else {
-            return Ok(first_turn);
+            return Ok((first_turn, 0));
         };
+        let mut serial_passed = 0;
         if turns
             .get(&ids[0])
             .unwrap_or(self)
@@ -2235,8 +2237,19 @@ impl MixedQueue {
                 // before this capture can block its turn.
                 let active = active_ids()?;
                 if active.contains(first) || others.any(|id| active.contains(id)) {
-                    return Ok(false);
+                    return Ok((false, 0));
                 }
+            }
+            // A previously protected search keeps its turn across a cap change.
+            if ids[1..next].iter().any(|id| {
+                turns
+                    .get(id)
+                    .is_some_and(|turn| !turn.captures.contains(&ids[next]))
+            }) {
+                return Ok((false, 0));
+            }
+            if serial {
+                serial_passed = next;
             }
             // A later search takes its own turn only when it actually yields
             // to a capture. A scan of blocked searches must not freeze all of
@@ -2248,7 +2261,7 @@ impl MixedQueue {
             }
             ids[..=next].rotate_right(1);
         }
-        Ok(first_turn)
+        Ok((first_turn, serial_passed))
     }
 }
 
@@ -2983,6 +2996,10 @@ impl Service {
                         .finish_job(job, revision, "cancelled", Some("CANCELLED"))
                         .await?;
                     admission.turns.remove(&id);
+                    // A scan copied before cancellation must not restore this turn.
+                    if admission.kinds.searches.contains(&id) {
+                        Arc::make_mut(&mut admission.kinds).searches.remove(&id);
+                    }
                     job = service.job(&id)?.1;
                 } else {
                     service.save_job(&job, Some(revision), vec![]).await?;
@@ -3164,10 +3181,15 @@ impl Service {
                 _ => {}
             }
         }
-        if ready
+        let (first_turn, serial_passed) = if ready
             && row.1.is_search()
             && matches!(earlier_waiter, ScanWait::Clear | ScanWait::Maintenance(_))
-            && kinds.choose(ids, index, owned, cap, turns, || Ok(self.active()?.1))?
+        {
+            kinds.choose(ids, index, owned, cap, turns, || Ok(self.active()?.1))?
+        } else {
+            (false, 0)
+        };
+        if first_turn
             && *capture_since_scan
             && ids.iter().filter(|id| kinds.captures.contains(*id)).count() < kinds.captures.len()
         {
@@ -3195,6 +3217,16 @@ impl Service {
                 now,
             )
             .await?;
+        if started && serial_passed > 1 {
+            // Only a successful promotion used the slot. After rotation the
+            // original head already has a turn and sits just behind the capture.
+            let JobAdmission { kinds, turns, .. } = &mut *admission;
+            for id in &ids[index + 2..=index + serial_passed] {
+                if kinds.searches.contains(id) && !turns.contains_key(id) {
+                    turns.insert(id.clone(), Arc::clone(kinds));
+                }
+            }
+        }
         // Keep an unclaimed id in the scan so a later promotion still sees it.
         Ok(started.then(|| (std::mem::take(&mut ids[index]), maintenance)))
     }

@@ -522,6 +522,7 @@ fn startup_stderr(child: &Child) -> String {
         Err(error) => format!("<unavailable: {error}>"),
     }
 }
+#[track_caller]
 fn receive(stream: &mut UnixStream) -> Value {
     try_receive(stream).unwrap()
 }

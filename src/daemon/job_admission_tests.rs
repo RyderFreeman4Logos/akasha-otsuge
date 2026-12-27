@@ -44,16 +44,30 @@ async fn admission_reuses_queued_heads_until_claim() {
 
 #[tokio::test]
 async fn serial_search_yields_only_to_its_waiting_captures() {
-    let (root, mut service, binding) =
-        fixture("serial-captures", "[runtime]\nmax_concurrent_jobs=1").await;
-    submit_search(&service, &binding.scope, "search").await;
+    check_serial_searches("serial-captures", &["search"]).await;
+}
+
+#[tokio::test]
+async fn serial_capture_preserves_every_search_it_passes_across_reopen() {
+    check_serial_searches("serial-crossed", &["search", "successor"]).await;
+}
+
+async fn check_serial_searches(name: &str, searches: &[&str]) {
+    let (root, mut service, binding) = fixture(name, "[runtime]\nmax_concurrent_jobs=1").await;
+    for id in searches {
+        submit_search(&service, &binding.scope, id).await;
+    }
     for id in ["first", "second"] {
         service
             .submit(id.into(), binding.clone(), root.0.join(id))
             .await
             .unwrap();
     }
-    for expected in ["first", "second", "search", "late"] {
+    for expected in ["first", "second"]
+        .into_iter()
+        .chain(searches.iter().copied())
+        .chain(["late"])
+    {
         let mut scan = service.active().unwrap().1;
         let mut wait = ScanWait::Clear;
         let started = next(&service, &mut scan, 0, &BTreeSet::new(), &mut wait).await;
@@ -83,6 +97,90 @@ async fn serial_search_yields_only_to_its_waiting_captures() {
         }
     }
     service.storage.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn serial_capture_only_protects_searches_it_actually_passes() {
+    let (root, service, binding) =
+        fixture("serial-delayed", "[runtime]\nmax_concurrent_jobs=1").await;
+    for id in ["oldest", "cancelled", "next"] {
+        submit_search(&service, &binding.scope, id).await;
+    }
+    for id in ["retry", "ready"] {
+        service
+            .submit(id.into(), binding.clone(), root.0.join(id))
+            .await
+            .unwrap();
+    }
+    submit_search(&service, &binding.scope, "trailing").await;
+    let (revision, mut retry) = service.job("retry").unwrap();
+    retry.retry_at_ms = ipc::now_ms().unwrap() + 60_000;
+    service
+        .save_job(&retry, Some(revision), vec![])
+        .await
+        .unwrap();
+    let mut scan = service.active().unwrap().1;
+    service.cancel_job("cancelled".into()).await.unwrap();
+    let mut wait = ScanWait::Clear;
+    let owned = BTreeSet::new();
+    assert!(
+        next(&service, &mut scan, 0, &owned, &mut wait)
+            .await
+            .is_none()
+    );
+    assert_eq!(scan[0], "retry");
+    assert_eq!(service.admission.lock().await.turns.len(), 1);
+    assert_eq!(
+        next(&service, &mut scan, 1, &owned, &mut wait)
+            .await
+            .as_deref(),
+        Some("ready")
+    );
+    {
+        let admission = service.admission.lock().await;
+        assert_eq!(admission.turns.len(), 2);
+        assert!(Arc::ptr_eq(
+            &admission.turns["oldest"],
+            &admission.turns["next"]
+        ));
+    }
+    service.storage.close().await.unwrap();
+}
+
+#[test]
+fn serial_capture_respects_intervening_turns_and_maintenance() {
+    let arrivals = Arc::new(MixedQueue {
+        searches: BTreeSet::from(["older".into(), "waiting".into()]),
+        captures: BTreeSet::from(["late".into()]),
+    });
+    let mut turns = CaptureTurns::from([("waiting".into(), Arc::default())]);
+    let mut scan = ["older".into(), "waiting".into(), "late".into()];
+    arrivals
+        .choose(
+            &mut scan,
+            0,
+            &BTreeSet::new(),
+            1,
+            &mut turns,
+            || unreachable!(),
+        )
+        .unwrap();
+    assert_eq!(scan, ["older", "waiting", "late"]);
+
+    let mut turns = CaptureTurns::new();
+    let mut scan = [
+        "older".into(),
+        "waiting".into(),
+        "maintenance".into(),
+        "late".into(),
+    ];
+    arrivals
+        .choose(&mut scan, 0, &BTreeSet::new(), 1, &mut turns, || {
+            Ok(vec!["maintenance".into()])
+        })
+        .unwrap();
+    assert_eq!(scan, ["older", "waiting", "maintenance", "late"]);
+    assert!(!turns.contains_key("waiting"));
 }
 
 #[test]
@@ -483,16 +581,35 @@ fn a_younger_turn_does_not_hide_the_oldest_search_on_a_later_scan() {
     assert_eq!(scan[1], "early");
     assert!(turns.contains_key("next"));
 
+    // The previously blocked oldest search cannot let a new capture pass next.
+    let with_late = Arc::new(MixedQueue {
+        searches: with_early.searches.clone(),
+        captures: BTreeSet::from(["late".into()]),
+    });
+    let mut scan = [
+        "running".into(),
+        "oldest".into(),
+        "next".into(),
+        "late".into(),
+    ];
+    with_late
+        .choose(
+            &mut scan,
+            1,
+            &running,
+            2,
+            &mut turns.clone(),
+            || unreachable!(),
+        )
+        .unwrap();
+    assert_eq!(scan, ["running", "oldest", "next", "late"]);
+
     // Early completed; the still oversized oldest search encounters the last slot on its own.
     let mut scan = ["running".into(), "oldest".into(), "next".into()];
     Arc::new(MixedQueue::default())
         .choose(&mut scan, 1, &running, 2, &mut turns, || unreachable!())
         .unwrap();
     turns.remove("next");
-    let with_late = Arc::new(MixedQueue {
-        searches: with_early.searches.clone(),
-        captures: BTreeSet::from(["late".into()]),
-    });
     let mut scan = ["running".into(), "oldest".into(), "late".into()];
     with_late
         .choose(&mut scan, 1, &running, 2, &mut turns, || unreachable!())

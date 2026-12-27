@@ -188,9 +188,11 @@ the key, scope and text segments together in one Lance version. If publication
 stops, a reader can still search the unindexed rows. A retry also handles gaps
 left by older writers that published one column at a time.
 
-For a bounded single-token query, the search cache can reuse document counts
-from unchanged segments without deleted fragments. The scorer still resolves
-term IDs and applies the current visibility mask and corpus statistics.
+For exact queries with up to 16 tokens of at most 256 bytes each, the search
+cache can reuse document counts for the same set of terms in unchanged segments
+without deleted fragments. Repeated tokens count toward the limit. The scorer
+still resolves term IDs for the current query and applies the current visibility
+mask and corpus statistics.
 
 The product creates address-based tables. If an externally created table uses
 stable row IDs and lacks coverage for multiple indexed columns, an explicit
