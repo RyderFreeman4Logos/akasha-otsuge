@@ -2315,7 +2315,8 @@ async fn segmented_ann_preserves_unindexed_rows_and_snapshot_during_native_updat
             .map(|i| (format!("r{i:03}"), i as u64 + 1))
             .collect::<Vec<_>>()
     };
-    table.add(records(0, 32)).execute().await.unwrap();
+    table.add(records(0, 16)).execute().await.unwrap();
+    table.add(records(16, 32)).execute().await.unwrap();
     assert_eq!(
         index.search(&query, &scope(), 8, || Ok(())).await.unwrap(),
         hits(32, &[])
@@ -2337,6 +2338,30 @@ async fn segmented_ann_preserves_unindexed_rows_and_snapshot_during_native_updat
         .execute()
         .await
         .unwrap();
+    // A metadata-only sync after reopening should preserve the two indexed fragments.
+    {
+        let reopened = Index::open(&cfg, &storage).await.unwrap();
+        let vector = reopened.vector_index(&storage, &cfg).await.unwrap();
+        let native = vector.table.dataset().unwrap();
+        let before = native.get().await.unwrap();
+        assert_eq!(before.count_fragments(), 2);
+        let results = vector.search(&query, &scope(), 8, || Ok(())).await.unwrap();
+        reopened
+            .maintain_tables(Some(&vector), true, &|| Ok(()))
+            .await
+            .unwrap();
+        assert!(Arc::ptr_eq(&before, &native.get().await.unwrap()));
+        assert_eq!(
+            vector.search(&query, &scope(), 8, || Ok(())).await.unwrap(),
+            results
+        );
+        assert_eq!(
+            vector
+                .projections
+                .load(std::sync::atomic::Ordering::Relaxed),
+            1
+        );
+    }
     for wave in 1..9 {
         table
             .add(records(32 * wave, 32 * (wave + 1)))
@@ -2488,6 +2513,23 @@ async fn segmented_ann_preserves_unindexed_rows_and_snapshot_during_native_updat
         // Remove a winner from each of the indexed and unindexed inputs.
         table.delete("id IN ('r286','r292')").await.unwrap();
         table.add(records(294, 300)).execute().await.unwrap();
+        let version = table.version().await.unwrap();
+        assert!(
+            index
+                .compaction_exclusions(version)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let reopened = Index::open(&cfg, &storage).await.unwrap();
+        let vector = reopened.vector_index(&storage, &cfg).await.unwrap();
+        let keep = vector.compaction_exclusions(version).await.unwrap();
+        // Leave the last indexed fragment with a deletion and both unindexed tails eligible.
+        assert_eq!(keep.len(), 9);
+        let current = vector.table.dataset().unwrap().get().await.unwrap();
+        for (i, f) in current.iter_fragments().enumerate() {
+            assert_eq!(keep.contains(&(f.id as u32)), i < 9);
+        }
         table
             .optimize(OptimizeAction::Compact {
                 options: CompactionOptions {

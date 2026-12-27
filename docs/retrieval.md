@@ -193,6 +193,12 @@ A physical fragment larger than the checkpoint runs alone. A retry reads native
 coverage to find the remaining fragments. Queries against active generations
 remain available.
 
+If synchronization leaves the vector table at its opening version, maintenance
+keeps single-file fragments covered by the vector index when they have no
+deletions or overlays. This avoids remapping an unchanged IVF segment on
+restart. Unindexed rows still go through tail indexing. After a vector write,
+normal compaction applies again.
+
 `index status` reports requested-generation progress, its model identity and
 dimension, any explicit `embedding_scopes`, the active vector
 generation/configuration, and `building`. Search
