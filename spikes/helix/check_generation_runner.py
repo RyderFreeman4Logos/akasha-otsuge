@@ -1,15 +1,15 @@
 #!/usr/bin/env python3
 """Real interrupted-cursor resume and no-duplicate-owner checks for the runner."""
 import json
-import os
 import pathlib
-import signal
 import subprocess
 import sys
-import tempfile
 import time
 
-from run_case import digest, publish
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2]))
+from spikes.helix import generation_interruption as interruption
+from spikes.helix.check_generation_workload import diagnostic_database
+from spikes.helix.run_case import digest, publish
 
 
 def main():
@@ -21,16 +21,17 @@ def main():
     case_runner = runner.with_name('run_case.py')
     records = []
     started = time.monotonic()
-    with tempfile.TemporaryDirectory(prefix='akasha-generation-runner-') as temporary:
-        root = pathlib.Path(temporary)
+    units = []
+    with diagnostic_database(output, units, prefix='akasha-generation-runner-') as root:
         (root / 'OWNER').write_text('akasha-otsuge MVP-003 disposable generation runner database\n')
         database = root / 'database'
-        publish(output / 'admission.json', dict(binary_sha256=digest(binary), runner_sha256=digest(runner), harness_sha256=digest(__file__), temporary_root=temporary))
+        publish(output / 'admission.json', dict(binary_sha256=digest(binary), runner_sha256=digest(runner), harness_sha256=digest(__file__),
+            interruption_sha256=digest(interruption.__file__), temporary_root=str(root)))
 
         def run(name, command, expected=0):
             with (output / (name+'.log')).open('x') as log:
-                result = subprocess.run(command, stdout=log, stderr=subprocess.STDOUT, timeout=180)
-            assert result.returncode == expected if expected == 0 else result.returncode != 0, name
+                result = interruption.run_command(units, command, expected, stdout=log, stderr=subprocess.STDOUT)
+            assert result.returncode == expected, name
             records.append(dict(name=name, command=command, exit=result.returncode))
             publish(output / 'progress.json', dict(completed=len(records), total=9, phase=name, elapsed_s=time.monotonic()-started))
             return (output / (name+'.log')).read_text()
@@ -69,8 +70,9 @@ max_attempts = 1
         assert 'INDEX_OBSERVATION_SECONDS:180' in pathlib.Path(begun['attempts'][0]['log']).read_text()
         fill = config('fill', dict(op='backfill', generation=1, waves=2, hold='after-backfill-commit'))
         with (output / 'interrupted-controller.log').open('x') as log:
+            units.append(None)
             controller = subprocess.Popen([sys.executable, str(runner), str(fill)], stdout=log, stderr=subprocess.STDOUT)
-            engine_pid = None
+            attempt = None
             try:
                 deadline = time.monotonic() + 60
                 while time.monotonic() < deadline:
@@ -79,28 +81,24 @@ max_attempts = 1
                         state = json.loads(state_path.read_text())
                         if state['attempts']:
                             attempt = state['attempts'][-1]
-                            engine_log = pathlib.Path(attempt['log'])
-                            if engine_log.exists() and 'PROBE_CHECKPOINT:after-backfill-commit' in engine_log.read_text():
-                                events = [json.loads(line) for line in engine_log.with_name('memory.jsonl').read_text().splitlines()]
-                                executable = next(e for e in events if e['event'] == 'executable')
-                                engine_pid = executable['pid']
+                            worker = interruption.checkpoint_worker(attempt)
+                            if worker:
                                 break
                     assert controller.poll() is None
                     time.sleep(0.05)
                 else:
                     raise TimeoutError('native backfill checkpoint not reached')
                 controller.kill()
-                assert controller.wait(timeout=10) == -9
+                if controller.wait(timeout=10) != -9:
+                    raise RuntimeError('controller interruption unconfirmed')
                 run('live-unit-refused', [sys.executable, str(runner), str(fill), '--resume'], expected=1)
                 assert 'still live' in (output / 'live-unit-refused.log').read_text()
-                os.kill(engine_pid, signal.SIGKILL)
-                subprocess.run(['systemctl', '--user', 'stop', attempt['unit']], check=True, timeout=60)
-            finally:
-                if controller.poll() is None:
-                    controller.kill()
-                    controller.wait(timeout=10)
-                if 'attempt' in locals():
-                    subprocess.run(['systemctl', '--user', 'stop', attempt['unit']], check=False, capture_output=True, timeout=60)
+                interruption.interrupt_worker(worker)
+                interruption.wait_interrupted(attempt, worker)
+                units.pop()
+            except BaseException as failure:
+                interruption.stop_failed(controller, attempt, failure)
+                raise
         case_path = output / 'blocked-case.toml'
         case_path.write_text(f'''[run]
 id = "blocked-generation-case"

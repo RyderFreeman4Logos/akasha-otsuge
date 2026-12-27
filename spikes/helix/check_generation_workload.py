@@ -29,10 +29,10 @@ def completed_unit(database, directory):
     return state['unit']
 
 
-def launch(units, command, log, samples, unit=None):
+def launch(units, command, log, samples, unit=None, *, timeout=None):
     units.append(None)  # An interrupted wait cannot attest that the controller returned.
     try:
-        terminal = subprocess.run(command, stdout=log, stderr=subprocess.STDOUT)
+        terminal = subprocess.run(command, stdout=log, stderr=subprocess.STDOUT, timeout=timeout)
     except (FileNotFoundError, PermissionError):
         units.pop()  # The launcher itself could not be executed.
         raise
@@ -110,7 +110,7 @@ def retire(path, parent_fd, owner_fd, units):
 
 
 @contextmanager
-def diagnostic_database(output, units):
+def diagnostic_database(output, units, *, prefix='akasha-generation-workload-'):
     if 'AKASHA_SCRATCH_ROOT' in os.environ:
         root = pathlib.Path(os.environ['AKASHA_SCRATCH_ROOT'])
         scratch.private_directory(root, create=True)
@@ -119,7 +119,7 @@ def diagnostic_database(output, units):
     with ExitStack() as handles:
         parent = os.open(root, scratch.DIRECTORY)
         handles.callback(os.close, parent)
-        path = root / ('akasha-generation-workload-' + uuid.uuid4().hex)
+        path = root / (prefix + uuid.uuid4().hex)
         os.mkdir(path.name, 0o700, dir_fd=parent)
         outcome = dict(path=str(path), removed=False, removal_persistence_confirmed=False)
         owner = failure = None
