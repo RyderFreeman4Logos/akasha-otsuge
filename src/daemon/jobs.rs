@@ -846,6 +846,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_serial_capture_completion_wakes_observers_and_relies_on_the_join() {
+        use futures::FutureExt;
+        for cap in [1, 2] {
+            let (root, service, binding) = fixture(
+                "joined-capture",
+                &format!("[runtime]\nmax_concurrent_jobs={cap}"),
+            )
+            .await;
+            let path = root.0.join("capture.jsonl");
+            std::fs::write(&path, resume_frame("capture")).unwrap();
+            service
+                .submit("capture".into(), binding, path)
+                .await
+                .unwrap();
+            let wake = || service.scheduler_wake.notified().now_or_never();
+            assert!(wake().is_some());
+            assert!(service.claim("capture", 0).await.unwrap());
+            let changed = service.job_changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            let mut running = JoinSet::new();
+            running.spawn(service.clone().execute_job("capture".into()));
+            running.join_next().await.unwrap().unwrap().unwrap();
+            assert_eq!(service.job("capture").unwrap().1.state, "succeeded");
+            assert!(changed.as_mut().now_or_never().is_some());
+            assert_eq!(wake().is_some(), cap > 1);
+            service.storage.close().await.unwrap();
+        }
+    }
+
+    #[tokio::test]
     async fn a_read_observer_cannot_consume_the_schedulers_pending_wakeup() {
         let (_root, service, binding) = fixture("scheduler-wakeup", "").await;
         service
@@ -1906,6 +1937,15 @@ mod tests {
         );
     }
 
+    fn resume_frame(id: &str) -> String {
+        let row = json!({"schema_version":1,"event":{
+            "event_id":id,"source_version":"1","runtime_instance":"test","branch":"main",
+            "parent":null,"fork_cutoff":null,"event_time_ms":null,"observed_time_ms":1,
+            "visibility":"user","kind":{"kind":"resume"},"text":"original"
+        },"raw_hex":"726177"});
+        format!("{row}\n")
+    }
+
     #[tokio::test(start_paused = true)]
     async fn final_physical_batch_obeys_the_original_execution_deadline() {
         let (fixture, service, binding) = fixture("final-deadline", "").await;
@@ -1916,15 +1956,11 @@ mod tests {
             ("frame-before", false, true),
             ("frame-after", true, true),
         ] {
-            let mut input = String::new();
-            if frame {
-                let row = json!({"schema_version":1,"event":{
-                    "event_id":id,"source_version":"1","runtime_instance":"test","branch":"main",
-                    "parent":null,"fork_cutoff":null,"event_time_ms":null,"observed_time_ms":1,
-                    "visibility":"user","kind":{"kind":"resume"},"text":"original"
-                },"raw_hex":"726177"});
-                input = format!("{row}\n");
-            }
+            let input = if frame {
+                resume_frame(id)
+            } else {
+                String::new()
+            };
             std::fs::write(&path, input).unwrap();
             let mut binding = binding.clone();
             binding.stream = id.into();
@@ -3012,6 +3048,18 @@ impl Service {
     }
     async fn finish_job(
         &self,
+        job: Job,
+        revision: u64,
+        state: &str,
+        error: Option<&str>,
+    ) -> Result<()> {
+        self.finish_and_notify_observers(job, revision, state, error)
+            .await?;
+        self.scheduler_wake.notify_one();
+        Ok(())
+    }
+    async fn finish_and_notify_observers(
+        &self,
         mut job: Job,
         revision: u64,
         state: &str,
@@ -3043,7 +3091,7 @@ impl Service {
             }],
         )
         .await?;
-        self.wake_jobs();
+        self.job_changed.notify_waiters();
         Ok(())
     }
     pub(super) async fn recover(&self) -> Result<()> {
@@ -3465,6 +3513,19 @@ impl Service {
                             .await;
                     }
                     if !more {
+                        // Joining the sole worker already wakes the scheduler for a full scan.
+                        let slots = self
+                            .config
+                            .pin()
+                            .resolved()
+                            .config()
+                            .runtime
+                            .max_concurrent_jobs;
+                        if slots == 1 {
+                            return self
+                                .finish_and_notify_observers(job, revision, "succeeded", None)
+                                .await;
+                        }
                         return self.finish_job(job, revision, "succeeded", None).await;
                     }
                     if !reached
