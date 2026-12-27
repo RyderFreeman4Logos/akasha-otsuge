@@ -16,7 +16,7 @@ pub(crate) use vector::{activate_vector, active_vector};
 use arrow_array::{Array, RecordBatch, RecordBatchIterator, StringArray, UInt64Array};
 use arrow_schema::{DataType, Field, Schema};
 use futures::TryStreamExt;
-use lance::cache::{LanceCache, QuickCacheBackend, QuickCacheShardPolicy};
+use lance::cache::{LanceCache, QuickCacheBackend};
 use lancedb::{
     Connection, ObjectStoreRegistry, Session, Table,
     index::{
@@ -472,15 +472,13 @@ impl IndexOwner {
         let search_bytes = (metadata_bytes / 4).min(2 << 20);
         let search_cache =
             LanceCache::with_backend(Arc::new(QuickCacheBackend::with_capacity(search_bytes)));
-        // Share Lance's index budget and its default single shard with the posting projections.
-        let indexes = Arc::new(QuickCacheBackend::with_shard_policy(
-            bytes / 32,
-            QuickCacheShardPolicy::Single,
-        ));
+        // Scope and vector scans otherwise evict the postings before the next snapshot.
+        let index_bytes = bytes / 32;
+        let term_bytes = (index_bytes / 2).min(16 << 20);
         let term_rows =
-            LanceCache::with_backend(indexes.clone()).with_key_prefix("akasha-term-rows");
-        let session = Session::with_index_cache_backend(
-            indexes,
+            LanceCache::with_backend(Arc::new(QuickCacheBackend::with_capacity(term_bytes)));
+        let session = Session::new(
+            index_bytes - term_bytes,
             metadata_bytes - search_bytes,
             Arc::new(ObjectStoreRegistry::default()),
         )

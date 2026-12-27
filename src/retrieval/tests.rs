@@ -3713,9 +3713,12 @@ async fn cold_scoped_keyword_matches_native_global_bm25_across_segments() {
     assert_eq!(index.keyword(query, &own, 2).await.unwrap().len(), 2);
     assert_eq!(got.len(), 20);
     assert_native_bm25(&index, query, &key, &got).await;
+    // Reading the scope tree and native postings must not consume the term cache.
+    assert_eq!(index.owner.term_rows.size_bytes().await, 0);
     // A new limit must rescore the same physical rows without reopening postings.
     let single = index.keyword("spruce", &own, 20).await.unwrap();
     assert_eq!(single.len(), 20);
+    assert!(index.owner.term_rows.size_bytes().await > 0);
     #[cfg(target_os = "linux")]
     let counted = body_reader_counts(&index, &fixture.0, b"_invert.lance").await;
     let wider = index.keyword("spruce", &own, 21).await.unwrap();
@@ -3751,6 +3754,33 @@ async fn cold_scoped_keyword_matches_native_global_bm25_across_segments() {
     assert_eq!(fallback(), (10, 5, 6));
     assert_eq!(large.len(), 21);
     assert_native_bm25(&index, &oversized, &key, &large).await;
+    let changed_order = format!("{}maple absent", "spruce ".repeat(15));
+    // Same frequencies, different positions. The first lookup still needs the dictionaries.
+    #[cfg(target_os = "linux")]
+    let order = body_reader_counts(&index, &fixture.0, b"_tokens.lance").await;
+    let changed = index.keyword(&changed_order, &own, 20).await.unwrap();
+    #[cfg(target_os = "linux")]
+    assert_eq!(order(), (5, 5, 6));
+    assert_eq!(changed.len(), 20);
+    assert_native_bm25(&index, &changed_order, &key, &changed).await;
+    let outside = index.keyword(&oversized, &foreign, 20).await.unwrap();
+    assert_eq!(outside.len(), 20);
+    assert!(outside.iter().all(|(_, rev)| rev / 512 == 2));
+    let wrapper = index.table.dataset().unwrap();
+    let saved = wrapper.get().await.unwrap();
+    wrapper.update((*saved).clone());
+    #[cfg(target_os = "linux")]
+    let dicts = body_reader_counts(&index, &fixture.0, b"_tokens.lance").await;
+    #[cfg(target_os = "linux")]
+    let postings = body_reader_counts(&index, &fixture.0, b"_invert.lance").await;
+    let again = index.keyword(&oversized, &own, 22).await.unwrap();
+    #[cfg(target_os = "linux")]
+    {
+        assert_eq!(dicts(), (0, 0, 6));
+        assert_eq!(postings(), (5, 5, 6));
+    }
+    assert_eq!(again.len(), 22);
+    assert_native_bm25(&index, &oversized, &key, &again).await;
     let other = index.keyword("spruce", &foreign, 20).await.unwrap();
     assert_eq!(other.len(), 10);
     assert!(other.iter().all(|(_, rev)| rev / 512 == 2));

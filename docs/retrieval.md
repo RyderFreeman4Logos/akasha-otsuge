@@ -194,12 +194,20 @@ left by older writers that published one column at a time.
 
 For exact queries with up to 16 tokens of at most 256 bytes each, the search
 cache can reuse document counts for the same set of terms in unchanged segments
-without deleted fragments. Repeated tokens count toward the limit. Multi-term
-queries resolve their term IDs again. For a single term, the index cache can
-also hold complete lists of row addresses, term frequencies and scoring lengths
-for an immutable segment. These lists share Lance's existing index budget.
-They are limited to 8,192 matches per segment and at most 1/128 of that budget
-per projection. Larger lists and unsupported formats use native search.
+without deleted fragments. Repeated tokens count toward the limit.
+Longer token sequences can also reuse numeric dictionary IDs when the ordered
+tokens, positions and immutable storage binding match. They still open the
+postings and apply the current visibility mask and global statistics. An
+eviction or an insufficient plan budget restores native dictionary lookup.
+
+For a single term, the index cache can hold a complete list of row addresses,
+term frequencies and scoring lengths for an immutable segment. Variable-length
+integers encode the changed address bits between successive rows, the frequency
+and the scoring length. A separate cache for these lists and numeric dictionary
+IDs takes half of the existing index budget, capped at 16 MiB. A scope or
+vector index scan cannot evict its entries. Each list must fit within 1/64 of
+this cache and contain at most 32,768 matches. Larger lists and unsupported
+formats use native search.
 Each new snapshot applies its own scope, deletions and corpus statistics before
 choosing the highest-scoring rows.
 
