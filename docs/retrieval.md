@@ -200,27 +200,29 @@ left by older writers that published one column at a time.
 For exact queries with up to 16 tokens of at most 256 bytes each, the search
 cache can reuse document counts for the same set of terms in unchanged segments
 without deleted fragments. Repeated tokens count toward the limit.
-Longer token sequences can also reuse numeric dictionary IDs when the ordered
-tokens, positions and immutable storage binding match. They still open the
-postings and apply the current visibility mask and global statistics. An
-eviction or an insufficient plan budget restores native dictionary lookup.
+Longer text queries can reuse dictionary IDs when the ordered tokens,
+positions and immutable storage binding match. Each occurrence takes 1–5
+bytes per partition, including a one-byte marker for a missing term. The
+reader still opens the postings and applies the current visibility mask
+and global statistics. An eviction or an insufficient plan budget restores
+native dictionary lookup.
 For long exact text queries, a posting group with a single requested term
 can supply that term alone. Groups shared by multiple terms retain read-ahead.
 
 For a single term, the index cache can hold a complete list of row addresses,
 term frequencies and scoring lengths for an immutable segment. Each row uses
-2–20 bytes. One variable-length integer encodes the changed address bits
-relative to the previous row. The low bit of the length field indicates
-whether an additional integer follows for occurrences beyond the first.
-The length code always restores the exact scoring length. Within each modern
+2–20 bytes. The reader restores each address by adding a variable-length
+delta to the previous address, wrapping at 64 bits. The length field also
+records term frequencies up to three. Higher frequencies use one more
+integer. The scoring length is always exact. Within each modern
 segment, exact single-term text searches merge row partitions in partition
 ID order so parallel reads cannot choose different winners at a tied cutoff.
 
 A separate cache for these lists and numeric dictionary
 IDs takes half of the existing index budget, capped at 16 MiB. A scope or
-vector index scan cannot evict its entries. Each list must fit within 1/64 of
-this cache and contain at most 32,768 matches. Larger lists and unsupported
-formats use native search.
+vector index scan cannot evict its entries. A dictionary plan must fit in
+1/128 of this cache. Each posting list must fit in 1/64 and contain at most
+32,768 matches. Larger lists and unsupported formats use native search.
 Each new snapshot applies its own scope, deletions and corpus statistics before
 choosing the highest-scoring rows.
 
