@@ -14,7 +14,7 @@ use lance_index::{
     scalar::{
         SargableQuery, SearchResult,
         inverted::{
-            DocumentGranularity, InvertedIndex, MemBM25Scorer,
+            DetachedExactSearch, DocumentGranularity, InvertedIndex, MemBM25Scorer,
             query::{FtsSearchParams, Operator, try_collect_query_tokens},
         },
         lance_format::LanceIndexStore,
@@ -160,6 +160,11 @@ async fn open_body(store: Arc<LanceIndexStore>, cache: &LanceCache) -> Result<Ar
         return Err(error("INDEX_CORRUPT"));
     }
     Ok(index)
+}
+
+enum SegmentRead {
+    Fresh(Option<DetachedExactSearch>),
+    Counted,
 }
 
 // Each scoring pass below finishes before the next segment opens. Retain all
@@ -310,6 +315,7 @@ pub(super) async fn segmented(
         binding = Some((key, objects));
     }
     let mut retained = Vec::new();
+    let single = tokens.len() == 1 && terms.first().is_some_and(|term| term.len() <= 256);
     let mut deleted = None;
     let mut matching = Vec::new();
     // Divide one metadata-cache-sized allowance among the daemon's 16 possible readers.
@@ -334,7 +340,7 @@ pub(super) async fn segmented(
             && let Some(hit) = previous
                 .as_ref()
                 .and_then(|s| s.rows.iter().find(|r| r.segment == uuid))
-            && (!in_scope || hit.frequencies.iter().all(|&n| n == 0))
+            && (single || !in_scope || hit.frequencies.iter().all(|&n| n == 0))
         {
             add_corpus(&mut global, hit.total_tokens, hit.num_docs)?;
             for (&term, &df) in terms.iter().zip(&hit.frequencies) {
@@ -342,6 +348,9 @@ pub(super) async fn segmented(
                 *count = count
                     .checked_add(df)
                     .ok_or_else(|| error("INDEX_CORRUPT"))?;
+            }
+            if in_scope && single && hit.frequencies.first().is_some_and(|&n| n != 0) {
+                matching.push((segment, SegmentRead::Counted));
             }
             retained.push(hit.clone());
             continue;
@@ -363,7 +372,7 @@ pub(super) async fn segmented(
         let found = stats.scorer.token_docs.values().any(|df| *df > 0);
         if !stats.deleted_fragments.is_empty() {
             *deleted.get_or_insert_with(Default::default) |= &stats.deleted_fragments;
-        } else if cacheable && (!in_scope || !found) {
+        } else if cacheable && (single || !in_scope || !found) {
             retained.push(Counts {
                 segment: uuid,
                 total_tokens: stats.scorer.total_tokens,
@@ -388,7 +397,7 @@ pub(super) async fn segmented(
                 }
                 _ => None,
             };
-            matching.push((segment, plan));
+            matching.push((segment, SegmentRead::Fresh(plan)));
         }
         let stats = stats.scorer;
         add_corpus(&mut global, stats.total_tokens, stats.num_docs)?;
@@ -423,31 +432,49 @@ pub(super) async fn segmented(
     let filter = Arc::new(filter);
     filter.wait_for_ready().await.map_err(index_error)?;
     let mut best = Vec::new();
-    for (segment, plan) in matching {
+    for (segment, read) in matching {
         let (store, segment_cache) = body_store(&dataset, segment, &cache).await?;
-        let docs = if let Some(plan) = plan {
-            plan.search_documents(
-                store,
-                &segment_cache,
-                params.clone(),
-                Operator::Or,
-                filter.clone(),
-                Arc::new(NoOpMetricsCollector),
-                &global,
-            )
-            .await
-        } else {
-            open_body(store, &segment_cache)
-                .await?
-                .bm25_search_documents(
+        let docs = match read {
+            // Only the counts survive an update. Resolve IDs and visibility again.
+            SegmentRead::Counted => {
+                InvertedIndex::search_segment_with_witness_cache(
+                    store,
+                    &segment_cache,
+                    &search_cache.with_key_prefix(&segment.uuid.to_string()),
                     tokens.clone(),
                     params.clone(),
                     Operator::Or,
                     filter.clone(),
                     Arc::new(NoOpMetricsCollector),
-                    Some(&global),
+                    &global,
                 )
                 .await
+            }
+            SegmentRead::Fresh(Some(plan)) => {
+                plan.search_documents(
+                    store,
+                    &segment_cache,
+                    params.clone(),
+                    Operator::Or,
+                    filter.clone(),
+                    Arc::new(NoOpMetricsCollector),
+                    &global,
+                )
+                .await
+            }
+            SegmentRead::Fresh(None) => {
+                open_body(store, &segment_cache)
+                    .await?
+                    .bm25_search_documents(
+                        tokens.clone(),
+                        params.clone(),
+                        Operator::Or,
+                        filter.clone(),
+                        Arc::new(NoOpMetricsCollector),
+                        Some(&global),
+                    )
+                    .await
+            }
         }
         .map_err(index_error)?;
         best.extend(docs);

@@ -3498,6 +3498,23 @@ async fn cold_scoped_keyword_matches_native_global_bm25_across_segments() {
     assert_eq!(index.keyword(query, &own, 2).await.unwrap().len(), 2);
     assert_eq!(got.len(), 20);
     assert_native_bm25(&index, query, &key, &got).await;
+    // A different limit misses the ranking cache. Reuse counts, not scored rows.
+    let single = index.keyword("spruce", &own, 20).await.unwrap();
+    assert_eq!(single.len(), 20);
+    #[cfg(target_os = "linux")]
+    let counted = body_reader_counts(&index, &fixture.0, b"_invert.lance").await;
+    let wider = index.keyword("spruce", &own, 21).await.unwrap();
+    #[cfg(target_os = "linux")]
+    assert_eq!(
+        counted(),
+        (5, 5, 6),
+        "one scoring reader per matching segment"
+    );
+    assert_eq!(wider.len(), 21);
+    assert_native_bm25(&index, "spruce", &key, &wider).await;
+    let other = index.keyword("spruce", &foreign, 20).await.unwrap();
+    assert_eq!(other.len(), 10);
+    assert!(other.iter().all(|(_, rev)| rev / 512 == 2));
     assert!(
         index
             .keyword("unknownword", &own, 20)
@@ -3641,6 +3658,16 @@ async fn cold_scoped_keyword_matches_native_global_bm25_across_segments() {
     let current = index.keyword(query, &own, 20).await.unwrap();
     assert!(!current.contains(retracted));
     assert_native_bm25(&index, query, &key, &current).await;
+    let warm = index.keyword("spruce", &own, 20).await.unwrap();
+    index
+        .table
+        .delete(&format!("revision = {}", warm[0].1))
+        .await
+        .unwrap();
+    let rescored = index.keyword("spruce", &own, 20).await.unwrap();
+    assert_eq!(rescored.len(), 20);
+    assert!(!rescored.contains(&warm[0]));
+    assert_native_bm25(&index, "spruce", &key, &rescored).await;
     // A legacy table without scope index details keeps the normal native query path.
     index.table.drop_index("scope_idx").await.unwrap();
     assert!(
