@@ -36,6 +36,8 @@ use crate::storage::{
 const GENERATION: &str = "lexical-icu-v1";
 const TABLE: &str = "memory_lexical_v1";
 const MAX_LEXICAL_SEGMENTS: usize = 4;
+const COMPLETION_RANGE: usize = 2048;
+const NATIVE_BATCH_ROWS: usize = 256;
 fn error(code: &'static str) -> StorageError {
     StorageError::new(code)
 }
@@ -1448,8 +1450,10 @@ impl CompletionLedger {
             Self::Range { outcomes, records } => {
                 *records += entries.len();
                 outcomes.push(entries.into_iter().map(|e| e.outcome).collect());
-                // Each transaction contributes at most 64 additional outcomes.
-                Ok(*records >= 4096)
+                // Coalesce sparse outbox ranges only while they fit one row batch.
+                // Always finish the current transaction (at most 64 more outcomes).
+                Ok(*records >= 4096
+                    || (outcomes.len() >= COMPLETION_RANGE && *records >= NATIVE_BATCH_ROWS))
             }
         }
     }
@@ -1457,17 +1461,24 @@ impl CompletionLedger {
     fn finish(self, generation: &str, first: u64) -> Result<Vec<Change>> {
         match self {
             Self::Singles(changes) => Ok(changes),
-            Self::Range { outcomes, .. } => Ok(vec![Change {
-                key: RecordKey {
-                    kind: RecordKind::State,
-                    id: format!("search/completion-range/{generation}/{first:020}"),
-                },
-                expected_revision: None,
-                content: serde_json::to_string(&serde_json::json!({
-                    "generation": generation, "first": first, "last": first + (outcomes.len() as u64 - 1),
-                    "empty": "not_required", "outcomes_by_outbox_memory_order": outcomes,
-                }))?,
-            }]),
+            Self::Range { outcomes, .. } => outcomes
+                .chunks(COMPLETION_RANGE)
+                .enumerate()
+                .map(|(i, rows)| {
+                    let first = first + (i * COMPLETION_RANGE) as u64;
+                    Ok(Change {
+                        key: RecordKey {
+                            kind: RecordKind::State,
+                            id: format!("search/completion-range/{generation}/{first:020}"),
+                        },
+                        expected_revision: None,
+                        content: serde_json::to_string(&serde_json::json!({
+                            "generation": generation, "first": first, "last": first + (rows.len() as u64 - 1),
+                            "empty": "not_required", "outcomes_by_outbox_memory_order": rows,
+                        }))?,
+                    })
+                })
+                .collect(),
         }
     }
 }

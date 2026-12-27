@@ -342,11 +342,16 @@ impl Domain<'_> {
             .transpose()
     }
 
-    fn memory_permission(&self, context: &ReadContext, memory: &str) -> Result<ReadPermission> {
+    fn memory_permission(
+        &self,
+        context: &ReadContext,
+        memory: &str,
+        current: impl FnOnce(&RecordKey) -> Result<Option<Revision>>,
+    ) -> Result<ReadPermission> {
         if !id(memory) {
             return Err(error("INVALID_MEMORY"));
         }
-        self.read_permission(context)
+        self.read_permission_with(context, current)
     }
 
     pub(super) fn granted_memory(
@@ -365,7 +370,8 @@ impl Domain<'_> {
     ) -> Result<ReadResult<MemoryState>> {
         self.storage
             .read_current(|mut read| {
-                let permission = self.memory_permission(context, memory)?;
+                let permission =
+                    self.memory_permission(context, memory, |key| read.live_head(key))?;
                 self.get_locked(&mut read, &permission, memory, at, None)
             })
             .await
@@ -433,7 +439,8 @@ impl Domain<'_> {
             let stop = self
                 .storage
                 .read_current(|mut read| {
-                    let permission = self.memory_permission(context, &first.0)?;
+                    let permission =
+                        self.memory_permission(context, &first.0, |key| read.live_head(key))?;
                     let mut validated = None;
                     for (memory, revision) in std::iter::once(first).chain(&mut ranked).take(8) {
                         if !id(&memory) {
@@ -757,8 +764,9 @@ impl Domain<'_> {
         }
         self.storage
             .serialized_read(|| {
-                let current =
-                    self.granted_memory(&self.memory_permission(context, memory)?, memory)?;
+                let permission = self
+                    .memory_permission(context, memory, |key| self.storage.current_for_poll(key))?;
+                let current = self.granted_memory(&permission, memory)?;
                 let seqs = self.storage.revision_seqs(
                     &memory_key(memory),
                     from,
