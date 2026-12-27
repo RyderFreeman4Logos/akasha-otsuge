@@ -190,9 +190,14 @@ left by older writers that published one column at a time.
 
 For exact queries with up to 16 tokens of at most 256 bytes each, the search
 cache can reuse document counts for the same set of terms in unchanged segments
-without deleted fragments. Repeated tokens count toward the limit. The scorer
-still resolves term IDs for the current query and applies the current visibility
-mask and corpus statistics.
+without deleted fragments. Repeated tokens count toward the limit. Multi-term
+queries resolve their term IDs again. For a single term, the index cache can
+also hold complete lists of row addresses, term frequencies and scoring lengths
+for an immutable segment. These lists share Lance's existing index budget.
+They are limited to 8,192 matches per segment and at most 1/128 of that budget
+per projection. Larger lists and unsupported formats use native search.
+Each new snapshot applies its own scope, deletions and corpus statistics before
+choosing the highest-scoring rows.
 
 The product creates address-based tables. If an externally created table uses
 stable row IDs and lacks coverage for multiple indexed columns, an explicit

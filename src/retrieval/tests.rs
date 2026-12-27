@@ -3640,7 +3640,7 @@ async fn cold_scoped_keyword_matches_native_global_bm25_across_segments() {
     assert_eq!(index.keyword(query, &own, 2).await.unwrap().len(), 2);
     assert_eq!(got.len(), 20);
     assert_native_bm25(&index, query, &key, &got).await;
-    // A different limit misses the ranking cache. Reuse counts, not scored rows.
+    // A new limit must rescore the same physical rows without reopening postings.
     let single = index.keyword("spruce", &own, 20).await.unwrap();
     assert_eq!(single.len(), 20);
     #[cfg(target_os = "linux")]
@@ -3649,8 +3649,8 @@ async fn cold_scoped_keyword_matches_native_global_bm25_across_segments() {
     #[cfg(target_os = "linux")]
     assert_eq!(
         counted(),
-        (5, 5, 6),
-        "one scoring reader per matching segment"
+        (0, 0, 6),
+        "the five matching segments already have complete term rows"
     );
     assert_eq!(wider.len(), 21);
     assert_native_bm25(&index, "spruce", &key, &wider).await;
@@ -3841,7 +3841,15 @@ async fn cold_scoped_keyword_matches_native_global_bm25_across_segments() {
         .delete(&format!("revision = {}", warm[0].1))
         .await
         .unwrap();
+    #[cfg(target_os = "linux")]
+    let after_delete = body_reader_counts(&index, &fixture.0, b"_invert.lance").await;
     let rescored = index.keyword("spruce", &own, 20).await.unwrap();
+    #[cfg(target_os = "linux")]
+    assert_eq!(
+        after_delete(),
+        (0, 0, 7),
+        "reopened immutable postings after deletion"
+    );
     assert_eq!(rescored.len(), 20);
     assert!(!rescored.contains(&warm[0]));
     assert_native_bm25(&index, "spruce", &key, &rescored).await;

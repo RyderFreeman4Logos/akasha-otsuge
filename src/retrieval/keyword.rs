@@ -165,6 +165,7 @@ async fn open_body(store: Arc<LanceIndexStore>, cache: &LanceCache) -> Result<Ar
 enum SegmentRead {
     Fresh(Option<DetachedExactSearch>),
     Counted,
+    Single(Option<DetachedExactSearch>),
 }
 
 // Each scoring pass below finishes before the next segment opens. Retain all
@@ -319,6 +320,7 @@ pub(super) async fn segmented(
     // Match Lance's sparse dictionary lookup limits before deduplication. Only
     // document frequencies are shared across different orders and repetitions.
     let sparse = (1..=16).contains(&tokens.len()) && terms.iter().all(|term| term.len() <= 256);
+    let single = sparse && tokens.len() == 1;
     let mut deleted = None;
     let mut matching = Vec::new();
     // Divide one metadata-cache-sized allowance among the daemon's 16 possible readers.
@@ -353,7 +355,14 @@ pub(super) async fn segmented(
                     .ok_or_else(|| error("INDEX_CORRUPT"))?;
             }
             if in_scope && hit.frequencies.iter().any(|&n| n != 0) {
-                matching.push((segment, SegmentRead::Counted));
+                matching.push((
+                    segment,
+                    if single {
+                        SegmentRead::Single(None)
+                    } else {
+                        SegmentRead::Counted
+                    },
+                ));
             }
             retained.push(hit.clone());
             continue;
@@ -400,7 +409,13 @@ pub(super) async fn segmented(
                 }
                 _ => None,
             };
-            matching.push((segment, SegmentRead::Fresh(plan)));
+            let read =
+                if single && plan.is_some() && cacheable && stats.deleted_fragments.is_empty() {
+                    SegmentRead::Single(plan)
+                } else {
+                    SegmentRead::Fresh(plan)
+                };
+            matching.push((segment, read));
         }
         let stats = stats.scorer;
         add_corpus(&mut global, stats.total_tokens, stats.num_docs)?;
@@ -438,7 +453,27 @@ pub(super) async fn segmented(
     for (segment, read) in matching {
         let (store, segment_cache) = body_store(&dataset, segment, &cache).await?;
         let docs = match read {
-            // Only the counts survive an update. Resolve IDs and visibility again.
+            SegmentRead::Single(plan) => {
+                let uuid = segment.uuid.to_string();
+                InvertedIndex::search_single_term_segment(
+                    store,
+                    &segment_cache,
+                    &search_cache.with_key_prefix(&uuid),
+                    &index
+                        .owner
+                        .term_rows
+                        .with_key_prefix(dataset.uri())
+                        .with_key_prefix(&uuid),
+                    tokens.clone(),
+                    plan.as_ref(),
+                    limit,
+                    filter.clone(),
+                    Arc::new(NoOpMetricsCollector),
+                    &global,
+                )
+                .await
+            }
+            // Multi-term hits share only counts. Resolve IDs and visibility again.
             SegmentRead::Counted => {
                 InvertedIndex::search_segment_with_witness_cache(
                     store,
