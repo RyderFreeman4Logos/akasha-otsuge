@@ -222,7 +222,7 @@ impl Domain<'_> {
         let _ = GRANT_READS.try_with(|n| n.set(n.get() + 1));
         let revision = self
             .storage
-            .current(&grant_key(&context.principal))?
+            .current_for_poll(&grant_key(&context.principal))?
             .ok_or_else(|| error("READ_DENIED"))?;
         if !self.storage.locally_written(revision.commit_seq)? {
             return Err(error("READ_DENIED"));
@@ -457,9 +457,9 @@ impl Domain<'_> {
         &self,
         key: &RecordKey,
         scope: &Scope,
-        at: u64,
+        point: &crate::storage::ReadPoint,
     ) -> Result<Option<TimedMemory>> {
-        let Some(state) = self.storage.at(key, at)? else {
+        let Some(state) = point.get(key)? else {
             return Ok(None);
         };
         let head: AdoptionHead = serde_json::from_str(&state.content)?;
@@ -468,9 +468,8 @@ impl Domain<'_> {
         }
         let seq = state.commit_seq;
         let memory = self.resolve_adoption(state, &head.memory_id, None)?;
-        if self
-            .storage
-            .at(&adoption_key(&head.memory_id), at)?
+        if point
+            .get(&adoption_key(&head.memory_id))?
             .map(|v| v.commit_seq)
             != Some(seq)
         {
@@ -510,7 +509,7 @@ impl Domain<'_> {
         self.storage
             .read_state_ranges(|empty, members| {
                 self.permission(context, Some(scope))?;
-                self.storage.check_point(at)?;
+                let point = self.storage.read_point(at)?;
                 let prefix = scope_prefix(scope)?;
                 let start = RecordKey {
                     kind: RecordKind::State,
@@ -544,7 +543,7 @@ impl Domain<'_> {
                 let mut examined = 0;
                 let mut bytes = 0;
                 for key in keys.iter().take(budget.limit) {
-                    if let Some(timed) = self.scoped_memory_at(key, scope, at)?
+                    if let Some(timed) = self.scoped_memory_at(key, scope, &point)?
                         && timed.memory.record.lifecycle == Lifecycle::Active
                     {
                         let size = serde_json::to_vec(&timed)?.len();
@@ -676,8 +675,8 @@ impl Domain<'_> {
         self.storage
             .serialized_read(|| {
                 self.permission(context, Some(scope))?;
-                self.storage.check_point(from)?;
-                self.storage.check_point(to)?;
+                let before_point = self.storage.read_point(from)?;
+                let after_point = self.storage.read_point(to)?;
                 let prefix = scope_prefix(scope)?;
                 let keys = self.storage.head_keys(
                     &RecordKey {
@@ -695,8 +694,8 @@ impl Domain<'_> {
                 let mut examined = 0;
                 let mut bytes = 0;
                 for key in keys.iter().take(budget.limit) {
-                    let before = self.scoped_memory_at(key, scope, from)?;
-                    let after = self.scoped_memory_at(key, scope, to)?;
+                    let before = self.scoped_memory_at(key, scope, &before_point)?;
+                    let after = self.scoped_memory_at(key, scope, &after_point)?;
                     if before != after {
                         let item = MemoryDifference { before, after };
                         let size = serde_json::to_vec(&item)?.len();

@@ -824,6 +824,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_busy_serial_slot_needs_no_enqueue_wakeup_but_cancellation_still_wakes() {
+        use futures::FutureExt;
+        let (root, service, binding) =
+            fixture("busy-wakeup", "[runtime]\nmax_concurrent_jobs=1").await;
+        let submit = |id: &str| service.submit(id.into(), binding.clone(), root.0.join(id));
+        let wake = || service.scheduler_wake.notified().now_or_never();
+        submit("first").await.unwrap();
+        assert!(wake().is_some());
+        assert!(service.claim("first", 0).await.unwrap());
+        let changed = service.job_changed.notified();
+        tokio::pin!(changed);
+        changed.as_mut().enable();
+        submit("waiting").await.unwrap();
+        assert!(wake().is_none());
+        assert!(changed.as_mut().now_or_never().is_none());
+        service.cancel_job("first".into()).await.unwrap();
+        assert!(wake().is_some());
+        assert!(changed.as_mut().now_or_never().is_some());
+        service.storage.close().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn a_read_observer_cannot_consume_the_schedulers_pending_wakeup() {
         let (_root, service, binding) = fixture("scheduler-wakeup", "").await;
         service
@@ -1216,7 +1238,8 @@ mod tests {
         assert_eq!(poll().await.unwrap()["state"], "queued");
         let hits = service.storage.head_hits().await;
         assert_eq!(poll().await.unwrap()["state"], "queued");
-        assert_eq!(service.storage.head_hits().await, hits + 1);
+        // The job and the grant both have unchanged heads.
+        assert_eq!(service.storage.head_hits().await, hits + 2);
         assert!(service.claim("capture", 0).await.unwrap());
         service
             .storage
@@ -2784,6 +2807,8 @@ impl Service {
             {
                 return Err(Error("RESOURCE_BUSY"));
             }
+            // A busy serial worker already wakes the scheduler on completion.
+            let wake_scheduler = runtime.max_concurrent_jobs > 1 || ids.len() == queued;
             ids.push(id);
             service
                 .save_job(
@@ -2805,7 +2830,9 @@ impl Service {
                     Arc::new(kinds)
                 };
             }
-            service.wake_jobs();
+            if wake_scheduler {
+                service.scheduler_wake.notify_one();
+            }
             Ok(serde_json::to_value(job)?)
         })
         .await

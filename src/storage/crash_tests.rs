@@ -671,6 +671,20 @@ fn evidence_group_recovers_and_exports_individual_commit_points() {
             Storage::import_archive(&target, &archive).await.unwrap();
             let store = Storage::open(&target).await.unwrap();
             assert_eq!(store.commit_evidence(&changes, 2).await.unwrap(), [1, 2]);
+            {
+                let point = store.read_point(1).unwrap();
+                assert!(point.get(&changes[1].key).unwrap().is_none());
+                assert_eq!(
+                    point.get(&changes[0].key).unwrap().unwrap().content,
+                    changes[0].content
+                );
+                let mut invalid = changes[0].key.clone();
+                invalid.id.clear();
+                assert_eq!(
+                    point.get(&invalid).unwrap_err().code,
+                    "INVALID_STORAGE_REQUEST"
+                );
+            }
             for (seq, c) in (1..).zip(changes) {
                 assert!(store.at(&c.key, seq - 1).unwrap().is_none());
                 assert_eq!(store.at(&c.key, seq).unwrap().unwrap().content, c.content);
@@ -714,6 +728,45 @@ async fn evidence_conflict_rolls_back_every_staged_chunk() {
         [2, 1, 2]
     );
     store.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn invalid_evidence_receipt_rolls_back_the_preceding_chunk() {
+    let root = std::env::temp_dir().join(format!("akasha-chunk-receipt-{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    let _fixture = OwnedFixture(root.clone());
+    let batch = chunks();
+    let [a, b] = &batch;
+    for (missing, key) in [
+        ("receipt", format!("receipt/{}", b.key.id)),
+        ("head", b.key.head()),
+    ] {
+        let store = Storage::open(&config(&root.join(missing))).await.unwrap();
+        assert_eq!(store.commit_evidence(&batch[1..], 1).await.unwrap(), [1]);
+        let mut tx = store.tree.begin().unwrap();
+        tx.delete(key.as_bytes()).unwrap();
+        tx.commit().await.unwrap();
+        drop(tx);
+        assert_eq!(store.current(&b.key).unwrap().is_none(), missing == "head");
+        assert_eq!(
+            store.receipt(&b.key.id).unwrap().is_none(),
+            missing == "receipt"
+        );
+
+        assert_eq!(
+            store.commit_evidence(&batch, 1).await.unwrap_err().code,
+            "INVALID_EVIDENCE_RECEIPT"
+        );
+        assert_eq!(store.sequence().unwrap(), 1);
+        assert!(store.current(&a.key).unwrap().is_none());
+        assert!(store.revision(&a.key, 2).unwrap().is_none());
+        assert!(store.receipt(&a.key.id).unwrap().is_none());
+        assert!(store.outbox(2).unwrap().is_none());
+        let tx = store.tree.begin().unwrap();
+        assert!(tx.get(b"clock/00000000000000000002").unwrap().is_none());
+        drop(tx);
+        store.close().await.unwrap();
+    }
 }
 
 #[tokio::test]
