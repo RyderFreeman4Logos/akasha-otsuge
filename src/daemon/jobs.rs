@@ -33,6 +33,12 @@ mod incident;
 mod models;
 #[path = "outcome.rs"]
 mod outcome;
+// Compile the isolated offline observer against the scheduler in local test builds.
+#[cfg(test)]
+#[allow(dead_code)]
+mod reference_check {
+    include!("../../scripts/evaluation/reference_service.rs");
+}
 #[path = "retrieval.rs"]
 mod retrieval;
 
