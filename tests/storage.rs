@@ -301,7 +301,7 @@ async fn malformed_and_oversized_batches_are_rejected_before_any_effect() {
 
 #[tokio::test]
 async fn content_hash_and_revision_identity_are_checked_on_read() {
-    for corruption in ["content", "key", "seq"] {
+    for corruption in ["legacy", "content", "key", "seq", "previous", "truncated"] {
         let fixture = Fixture::new();
         let config = fixture.config();
         let store = Storage::open(&config).await.unwrap();
@@ -311,6 +311,8 @@ async fn content_hash_and_revision_identity_are_checked_on_read() {
         let mut revision = store.current(&key).unwrap().unwrap();
         store.close().await.unwrap();
         match corruption {
+            "legacy" | "truncated" => (),
+            "previous" => revision.previous = Some(1),
             "content" => revision.content.push_str("tampered"),
             "key" => revision.key.id = "wrong-memory".into(),
             "seq" => revision.commit_seq = 99,
@@ -326,19 +328,40 @@ async fn content_hash_and_revision_identity_are_checked_on_read() {
         .unwrap();
         let mut tx = raw.begin().unwrap();
         tx.set_durability(surrealkv::Durability::Immediate);
-        tx.set(
-            b"revision/memory/0008/memory-1/00000000000000000001",
-            zstd::bulk::compress(&serde_json::to_vec(&revision).unwrap(), 1).unwrap(),
-        )
-        .unwrap();
+        let path = b"revision/memory/0008/memory-1/00000000000000000001";
+        let stored = tx.get(path).unwrap().unwrap();
+        let bytes = zstd::bulk::decompress(&stored, 1024).unwrap();
+        assert_eq!(
+            bytes,
+            br#"[["memory","memory-1"],1,null,"first memory","6c9202e709e9b4af31ca0e002c9c4c4da4210b8d012b727a0d885f12f2c70883"]"#
+        );
+        let mut replacement = serde_json::to_vec(&revision).unwrap();
+        assert_eq!(replacement[0], b'{');
+        if corruption == "truncated" {
+            replacement = br#"[["memory","memory-1"],1,null,"first memory"]"#.to_vec();
+        }
+        tx.set(path, zstd::bulk::compress(&replacement, 1).unwrap())
+            .unwrap();
         tx.commit().await.unwrap();
         raw.close().await.unwrap();
         let reopened = Storage::open(&config).await.unwrap();
-        assert_eq!(
-            reopened.current(&key).unwrap_err().code,
-            "STORAGE_CORRUPT",
-            "{corruption}"
-        );
+        if corruption == "legacy" {
+            assert_eq!(reopened.current(&key).unwrap().unwrap(), revision);
+            let mut next = request;
+            next.request_id = "second".into();
+            next.changes.retain(|change| change.key == key);
+            next.changes[0].expected_revision = Some(1);
+            next.changes[0].content = "second memory".into();
+            reopened.commit(&next).await.unwrap();
+            assert_eq!(reopened.current(&key).unwrap().unwrap().previous, Some(1));
+            assert_eq!(reopened.revision(&key, 1).unwrap().unwrap(), revision);
+        } else {
+            assert_eq!(
+                reopened.current(&key).unwrap_err().code,
+                "STORAGE_CORRUPT",
+                "{corruption}"
+            );
+        }
         reopened.close().await.unwrap();
     }
 }

@@ -11,8 +11,8 @@ use surrealkv::{Durability, Transaction};
 use super::archive::{ArchiveCommit, ArchiveFile, ArchiveManifest};
 use super::import_publish::{Replacement, Root};
 use super::{
-    Change, CommitRequest, OutboxEntry, RecordKind, Result, Revision, RevisionRef, Storage,
-    StorageError, hash, layout, number, read_revision,
+    Change, CommitRequest, OutboxEntry, RecordKind, Result, RevisionRef, Storage, StorageError,
+    hash, layout, number, read_revision,
 };
 use crate::config::ResolvedConfig;
 
@@ -111,13 +111,7 @@ impl Input {
     fn finish(mut self, expected: &ArchiveFile) -> Result<()> {
         if !self.file.fill_buf()?.is_empty()
             || self.bytes != expected.bytes
-            || self
-                .digest
-                .finalize()
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect::<String>()
-                != expected.sha256
+            || crate::capture::encode_hex(&self.digest.finalize()) != expected.sha256
         {
             return Err(invalid());
         }
@@ -541,21 +535,18 @@ impl Storage {
             return Err(invalid());
         }
         for change in &request.changes {
-            let revision = Revision {
-                key: change.key.clone(),
-                commit_seq: seq,
-                previous: change.expected_revision,
-                content: change.content.clone(),
-                content_sha256: hash(change.content.as_bytes()),
-            };
             if resumed {
-                if read_revision(tx, &change.key, seq)? != Some(revision) {
+                // read_revision already verifies the key, sequence and content digest.
+                let revision = read_revision(tx, &change.key, seq)?.ok_or_else(invalid)?;
+                if revision.previous != change.expected_revision
+                    || revision.content != change.content
+                {
                     return Err(invalid());
                 }
             } else {
                 tx.set(
                     change.key.revision(seq).as_bytes(),
-                    zstd::bulk::compress(&serde_json::to_vec(&revision)?, 1)?,
+                    change.compressed_revision(seq)?,
                 )?;
             }
         }

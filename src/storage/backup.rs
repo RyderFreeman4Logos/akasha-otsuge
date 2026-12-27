@@ -68,11 +68,7 @@ fn inventory(root: &Path, relative: &Path, files: &mut Vec<BackupFile>) -> Resul
             files.push(BackupFile {
                 path,
                 bytes,
-                sha256: hasher
-                    .finalize()
-                    .iter()
-                    .map(|b| format!("{b:02x}"))
-                    .collect(),
+                sha256: crate::capture::encode_hex(&hasher.finalize()),
             });
         } else {
             return Err(invalid());
