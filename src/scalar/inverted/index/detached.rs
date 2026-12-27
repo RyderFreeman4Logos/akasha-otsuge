@@ -97,8 +97,8 @@ impl InvertedIndex {
             |n, t| {
                 n.checked_add(
                     std::mem::size_of::<Option<u32>>()
-                        + 2 * std::mem::size_of::<(String, u32)>()
-                        + 2,
+                        // Include table slack and control bytes at power-of-two boundaries.
+                        + 3 * (std::mem::size_of::<(String, u32)>() + 1),
                 )?
                 .checked_add(t.len())
             },
@@ -145,6 +145,21 @@ impl DetachedExactSearch {
     /// are shared with the caller and with the other segments in the request.
     pub fn size_bytes(&self) -> usize {
         self.charged
+    }
+
+    /// Storage held between the statistics and scoring passes, excluding shared
+    /// query tokens. When scoring segments serially, reserve the largest
+    /// `size_bytes() - retained_bytes()` in addition to all retained plans.
+    pub fn retained_bytes(&self) -> usize {
+        // These allocations are a subset of the checked charge at construction.
+        std::mem::size_of_val(self)
+            + self.binding.directory_bytes()
+            + std::mem::size_of_val(self.parts.as_ref())
+            + self
+                .parts
+                .iter()
+                .map(|(_, ids)| std::mem::size_of_val(ids.as_ref()))
+                .sum::<usize>()
     }
 
     pub(super) fn check_partitions(

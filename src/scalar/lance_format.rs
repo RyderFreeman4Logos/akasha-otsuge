@@ -101,6 +101,10 @@ pub(crate) struct DetachedIndexBinding {
 }
 
 impl DetachedIndexBinding {
+    pub(crate) fn directory_bytes(&self) -> usize {
+        self.directory.as_ref().len()
+    }
+
     pub(crate) fn matches(&self, store: &dyn IndexStore) -> bool {
         store
             .as_any()

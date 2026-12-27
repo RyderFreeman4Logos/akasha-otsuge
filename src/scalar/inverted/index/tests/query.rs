@@ -2012,6 +2012,30 @@ async fn detached_exact_search_reopens_only_the_captured_immutable_segment() {
         .await
         .unwrap();
     let plan = index.detach_exact_search(tokens.clone(), 8192).unwrap();
+    // Both partitions retain a slot for each occurrence, including missing IDs.
+    assert_eq!(
+        plan.retained_bytes(),
+        std::mem::size_of_val(&plan)
+            + store.binding_bytes()
+            + 2 * (std::mem::size_of::<(u64, Box<[Option<u32>]>)>()
+                + tokens.len() * std::mem::size_of::<Option<u32>>())
+    );
+    assert!(plan.retained_bytes() < plan.size_bytes());
+    for count in [57, 113] {
+        let words = Arc::new(Tokens::new(
+            (0..count).map(|i| format!("word{i}")).collect(),
+            DocType::Text,
+        ));
+        let exact = TokenSet::exact_terms(&words, &vec![Some(0); count]);
+        let TokenMap::HashMap(map) = exact.tokens else {
+            panic!()
+        };
+        let buckets = map.capacity().next_power_of_two();
+        let table = buckets * (std::mem::size_of::<(String, u32)>() + 1) + 16;
+        let text = map.keys().map(String::len).sum::<usize>();
+        let wide = index.detach_exact_search(words, usize::MAX).unwrap();
+        assert!(wide.size_bytes() - wide.retained_bytes() >= 2 * (table + text));
+    }
     assert!(
         index
             .detach_exact_search(tokens.clone(), plan.size_bytes() - 1)

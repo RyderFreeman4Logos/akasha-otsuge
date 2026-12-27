@@ -73,11 +73,13 @@ impl TokenSet {
     // This map is used only by a private exact search with these same terms. Original
     // posting IDs are retained without serializing a sparse on-disk token dictionary.
     pub(super) fn exact_terms(terms: &Tokens, ids: &[Option<u32>]) -> Self {
-        let tokens = terms
-            .into_iter()
-            .zip(ids)
-            .filter_map(|(term, id)| id.map(|id| (term.clone(), id)))
-            .collect();
+        // Reserve once so a growing map never needs two tables while scoring.
+        let mut tokens = HashMap::with_capacity(ids.iter().flatten().count());
+        for (term, id) in terms.into_iter().zip(ids) {
+            if let Some(id) = id {
+                tokens.insert(term.clone(), *id);
+            }
+        }
         Self {
             tokens: TokenMap::HashMap(tokens),
             ..Self::default()

@@ -9,7 +9,6 @@
 //! and run ``l2`` distance on the unit vectors.
 //!
 
-use core::f32;
 use std::cmp::Reverse;
 use std::ops::{AddAssign, DivAssign};
 use std::sync::Arc;
