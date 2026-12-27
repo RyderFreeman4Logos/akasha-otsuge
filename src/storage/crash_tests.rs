@@ -613,6 +613,68 @@ fn commit_replaces_legacy_counter_history_and_preserves_active_readers() {
 }
 
 #[test]
+fn import_batches_disjoint_heads_without_splitting_a_commit() {
+    let root = std::env::temp_dir().join(format!("akasha-import-batch-{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    let _fixture = OwnedFixture(root.clone());
+    let archive = root.join("archive");
+    let key = |n: u64| RecordKey {
+        kind: RecordKind::Memory,
+        id: n.to_string(),
+    };
+    runtime().block_on(async {
+        let source = config(&root.join("source"));
+        let store = Storage::open(&source).await.unwrap();
+        for (id, range) in [("z", 0..31), ("m", 31..63), ("a", 63..65)] {
+            let mut batch = request(id);
+            batch.changes = range
+                .map(|n| Change {
+                    key: key(n),
+                    expected_revision: None,
+                    content: id.into(),
+                })
+                .collect();
+            store.commit(&batch).await.unwrap();
+        }
+        store.close().await.unwrap();
+        Storage::export_archive(&source, &archive).await.unwrap();
+    });
+    let target = config(&root);
+    for phase in ["import-staged", "import-head"] {
+        kill_at(&root, phase, "storage::crash_tests::import_crash_child");
+        std::fs::remove_file(root.join("reached")).unwrap();
+        runtime().block_on(async {
+            let admission = layout::Admission::acquire(&root.join("data"), true).unwrap();
+            let stage = import_publish::Root::open(&admission, ".archive-import").unwrap();
+            let tree = Storage::open_tree(&target, &stage).unwrap();
+            let tx = tree.begin().unwrap();
+            if phase == "import-staged" {
+                // Archive order is a, m, z. Only the first two commits fit.
+                assert!(tx.get(b"receipt/a").unwrap().is_some());
+                assert!(tx.get(b"receipt/m").unwrap().is_some());
+                assert!(tx.get(b"receipt/z").unwrap().is_none());
+                assert_eq!(sequence(tx.get(SEQUENCE).unwrap()).unwrap(), 0);
+            } else {
+                assert_eq!(sequence(tx.get(SEQUENCE).unwrap()).unwrap(), 2);
+            }
+            assert!(tx.get(key(63).head().as_bytes()).unwrap().is_none());
+            drop(tx);
+            tree.close().await.unwrap();
+        });
+    }
+    runtime().block_on(async {
+        Storage::import_archive(&target, &archive).await.unwrap();
+        let restored = Storage::open(&target).await.unwrap();
+        assert_eq!(restored.sequence().unwrap(), 3);
+        for (n, seq) in [(0, 1), (62, 2), (63, 3), (64, 3)] {
+            assert!(restored.at(&key(n), seq - 1).unwrap().is_none());
+            assert_eq!(restored.at(&key(n), seq).unwrap().unwrap().commit_seq, seq);
+        }
+        restored.close().await.unwrap();
+    });
+}
+
+#[test]
 fn killed_archive_import_resumes_staging_heads_and_publication_without_duplicates() {
     for phase in [
         "import-staged",
