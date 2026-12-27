@@ -28,9 +28,10 @@ def main():
         publish(output / 'admission.json', dict(binary_sha256=digest(binary), runner_sha256=digest(runner), harness_sha256=digest(__file__),
             interruption_sha256=digest(interruption.__file__), temporary_root=str(root)))
 
-        def run(name, command, expected=0):
+        def run(name, command, expected=0, *, direct=False):
             with (output / (name+'.log')).open('x') as log:
-                result = interruption.run_command(units, command, expected, stdout=log, stderr=subprocess.STDOUT)
+                result = interruption.run_command(units, command, expected, direct=direct,
+                                                  stdout=log, stderr=subprocess.STDOUT)
             assert result.returncode == expected, name
             records.append(dict(name=name, command=command, exit=result.returncode))
             publish(output / 'progress.json', dict(completed=len(records), total=9, phase=name, elapsed_s=time.monotonic()-started))
@@ -57,7 +58,8 @@ max_attempts = 1
 ''')
             return conf
 
-        run('load', [str(binary), str(database), '--load', str(source_run / 'input.jsonl'), str(source_run / 'manifest.json')])
+        run('load', [str(binary), str(database), '--load', str(source_run / 'input.jsonl'), str(source_run / 'manifest.json')],
+            direct=True)
         begin = json.loads((source_run / 'begin.json').read_text())
         begin['manifest'] = str(source_run / 'manifest.json')
         conf = config('begin', begin)
@@ -132,7 +134,7 @@ max_attempts = 1
         run('disk-refused', [sys.executable, str(runner), str(blocked)], expected=1)
         assert 'insufficient disk' in (output / 'disk-refused.log').read_text()
         assert json.loads((output / 'disk-blocked/state.json').read_text())['attempts'] == []
-        result = run('coverage', [str(binary), str(database), 'MATCH (d:Derived1Text) RETURN count(d)'])
+        result = run('coverage', [str(binary), str(database), 'MATCH (d:Derived1Text) RETURN count(d)'], direct=True)
         assert json.loads(result.splitlines()[-1])['rows'] == [[8]]
         assert len(records) == 9
     publish(output / 'result.json', dict(status='passed', records=records, seconds=time.monotonic()-started, binary_sha256=digest(binary), process_crash_only=True, not_tested=['native ordinary-write disk admission', 'full-size operation', 'power loss']))

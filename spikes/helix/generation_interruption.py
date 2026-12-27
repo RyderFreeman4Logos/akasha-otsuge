@@ -17,7 +17,7 @@ def run_probe(units, command, *, timeout=180):
         return subprocess.CompletedProcess(command, child.returncode, stdout, stderr)
 
 
-def run_command(units, command, expected, *, timeout=180, refused_output=None, **options):
+def run_command(units, command, expected, *, timeout=180, direct=False, refused_output=None, **options):
     # A lost controller may have left a service using this database.
     units.append(None)
     try:
@@ -25,7 +25,10 @@ def run_command(units, command, expected, *, timeout=180, refused_output=None, *
     except (FileNotFoundError, PermissionError):
         units.pop()
         raise
-    if result.returncode == expected:
+    if direct:
+        # A returned native probe has been reaped even when its exit code fails the check.
+        units.pop()
+    elif result.returncode == expected:
         # A failed generation can return the same code as a preflight refusal.
         # The runner creates its output before it can start a service.
         if refused_output is not None:

@@ -117,6 +117,39 @@ class GenerationInterruption(unittest.TestCase):
                 self.assertTrue(root.is_dir())
                 self.assertFalse(receipt['removed'])
 
+    def test_reaped_load_error_preserves_logs_and_releases_partial_import(self):
+        source = self.samples.parent
+        self.enterContext(patch.dict(os.environ, AKASHA_SCRATCH_ROOT=str(source / 'scratch')))
+        guard = self.enterContext(patch.object(workload.scratch, 'guard_consumers', return_value=set()))
+        for driver in (runner, abandon):
+            output = source / driver.__name__
+            argv = [driver.__file__, __file__, str(source), str(output)]
+
+            def fail_load(command, **options):
+                self.assertEqual(command[2], '--load')
+                self.assertEqual(options['timeout'], 180)
+                database = Path(command[1])
+                database.mkdir()
+                (database / 'partial').write_text('partial import')
+                if driver is runner:
+                    self.assertEqual(options['stderr'], subprocess.STDOUT)
+                    options['stdout'].write('progress\nfailed\n')
+                    return subprocess.CompletedProcess(command, 1)
+                return subprocess.CompletedProcess(command, 1, 'progress\n', 'failed\n')
+
+            guard.reset_mock()
+            self.show.side_effect = fail_load
+            with self.subTest(driver=driver.__name__), patch.object(sys, 'argv', argv):
+                with self.assertRaises(AssertionError) as raised:
+                    driver.main()
+                self.assertEqual(raised.exception.args, ('load',) if driver is runner else (('load', 'failed\n'),))
+                self.assertEqual((output / 'load.log').read_text(), 'progress\nfailed\n')
+                receipt = json.loads((output / 'cleanup.json').read_text())
+                self.assertTrue(receipt['removed'] and receipt['removal_persistence_confirmed'])
+                self.assertFalse(Path(receipt['path']).exists())
+                self.assertFalse((output / 'result.json').exists())
+                guard.assert_called_once()
+
     def test_oracle_and_abort_require_confirmed_controller_exit(self):
         source = self.samples.parent
         self.write(self.worker)
@@ -229,11 +262,12 @@ class GenerationInterruption(unittest.TestCase):
         self.enterContext(patch('builtins.print'))
         process = self.enterContext(patch.object(subprocess, 'Popen')).return_value
         process.wait.return_value = process.poll.return_value = -9
-        for passed in [False, True]:
-            output = source / str(passed)
+        for case in ['interrupted', 'coverage-failed', 'passed']:
+            confirmed = case != 'interrupted'
+            output = source / case
             argv = [abandon.__file__, __file__, str(source), str(output)]
-            self.write(self.start, self.worker, self.native, *([self.exit] if passed else []))
-            codes = iter([0, 0, 1, 1, 1, 0, 0, 1, 0, 1, 1, 0])
+            self.write(self.start, self.worker, self.native, *([self.exit] if confirmed else []))
+            codes = iter([0, 0, 1, 1, 1, 0, 0, 1, 0, 1, 1, int(case == 'coverage-failed')])
 
             def run(command, **options):
                 if command[0] == 'systemctl':
@@ -248,14 +282,18 @@ class GenerationInterruption(unittest.TestCase):
                 return subprocess.CompletedProcess(command, next(codes), reply, '')
 
             self.show.side_effect = run
-            with self.subTest(passed=passed), patch.object(sys, 'argv', argv):
-                if passed:
+            with self.subTest(case=case), patch.object(sys, 'argv', argv):
+                if case == 'passed':
                     abandon.main()
+                elif case == 'coverage-failed':
+                    with self.assertRaisesRegex(AssertionError, 'coverage'):
+                        abandon.main()
                 else:
                     with self.assertRaisesRegex(ValueError, 'receipt') as raised:
                         abandon.main()
                     self.assertIn('generation service stop failed', raised.exception.__notes__[0])
                 receipt = json.loads((output / 'cleanup.json').read_text())
-                self.assertEqual(receipt['removed'], passed)
-                self.assertEqual((Path(receipt['path']) / 'database').exists(), not passed)
-                self.assertEqual((output / 'result.json').exists(), passed)
+                self.assertEqual(receipt['removed'], confirmed)
+                self.assertEqual(receipt['removal_persistence_confirmed'], confirmed)
+                self.assertEqual((Path(receipt['path']) / 'database').exists(), not confirmed)
+                self.assertEqual((output / 'result.json').exists(), case == 'passed')
