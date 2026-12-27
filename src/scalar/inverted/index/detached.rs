@@ -55,28 +55,68 @@ impl InvertedIndex {
         params: &FtsSearchParams,
         max_plan_bytes: usize,
     ) -> Result<ExactSegmentStatistics> {
-        let exact = !uses_fuzzy_expansion(params.fuzziness);
-        let bounded =
-            exact && tokens.len() <= 16 && tokens.as_ref().into_iter().all(|t| t.len() <= 256);
-        let index = Self::load_for_search(
-            store,
-            None,
-            cache,
-            None,
-            bounded.then_some((&tokens, witness_cache)),
-        )
-        .await?;
+        let index =
+            Self::load_segment_for_terms(store, cache, witness_cache, &tokens, params).await?;
         let scorer = index.bm25_base_scorer(&tokens, params, None).await?;
         Ok(ExactSegmentStatistics {
             scorer,
             deleted_fragments: index.deleted_fragments().clone(),
             document_granularity: index.params().get_document_granularity(),
-            plan: if exact {
+            plan: if !uses_fuzzy_expansion(params.fuzziness) {
                 index.detach_exact_search(tokens, max_plan_bytes)
             } else {
                 None
             },
         })
+    }
+
+    // A sparse token set is valid only for the supplied query.
+    async fn load_segment_for_terms(
+        store: Arc<dyn IndexStore>,
+        cache: &LanceCache,
+        witness_cache: &LanceCache,
+        tokens: &Tokens,
+        params: &FtsSearchParams,
+    ) -> Result<Arc<Self>> {
+        let bounded = !uses_fuzzy_expansion(params.fuzziness)
+            && tokens.len() <= 16
+            && tokens.into_iter().all(|t| t.len() <= 256);
+        Self::load_for_search(
+            store,
+            None,
+            cache,
+            None,
+            bounded.then_some((tokens, witness_cache)),
+        )
+        .await
+    }
+
+    /// Score an immutable row segment using existing global statistics and the current mask.
+    /// Scope both caches to this segment. Fuzzy search still requires a prepared vocabulary.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn search_segment_with_witness_cache(
+        store: Arc<dyn IndexStore>,
+        cache: &LanceCache,
+        witness_cache: &LanceCache,
+        tokens: Arc<Tokens>,
+        params: Arc<FtsSearchParams>,
+        operator: Operator,
+        prefilter: Arc<dyn PreFilter>,
+        metrics: Arc<dyn MetricsCollector>,
+        global: &MemBM25Scorer,
+    ) -> Result<Vec<ScoredDoc>> {
+        let index =
+            Self::load_segment_for_terms(store, cache, witness_cache, &tokens, &params).await?;
+        if index.params().get_document_granularity() != DocumentGranularity::Row
+            || !index.deleted_fragments().is_empty()
+        {
+            return Err(Error::invalid_input(
+                "segment search requires row documents and no deleted fragments",
+            ));
+        }
+        index
+            .bm25_search_documents(tokens, params, operator, prefilter, metrics, Some(global))
+            .await
     }
 
     /// Capture a bounded plan after loading a segment for global BM25 statistics.

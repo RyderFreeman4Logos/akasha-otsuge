@@ -1769,6 +1769,27 @@ async fn write_large_dictionary_fixture(store: &Arc<LanceIndexStore>) {
     write_test_metadata(store, vec![0], InvertedIndexParams::default()).await;
 }
 
+struct BlockedRow(u64);
+
+#[async_trait]
+impl PreFilter for BlockedRow {
+    async fn wait_for_ready(&self) -> Result<()> {
+        Ok(())
+    }
+
+    fn is_empty(&self) -> bool {
+        false
+    }
+
+    fn mask(&self) -> Arc<RowAddrMask> {
+        Arc::new(RowAddrMask::from_block([self.0].into_iter().collect()))
+    }
+
+    fn filter_row_ids<'a>(&self, row_ids: Box<dyn Iterator<Item = &'a u64> + 'a>) -> Vec<u64> {
+        self.mask().selected_indices(row_ids)
+    }
+}
+
 #[tokio::test]
 async fn exact_segment_statistics_preserves_new_term_df_after_evicting_native_pages() {
     let directory = tempfile::tempdir().unwrap();
@@ -1821,7 +1842,9 @@ async fn exact_segment_statistics_preserves_new_term_df_after_evicting_native_pa
     assert_eq!(result.scorer.token_docs[&term(222222)], 0);
     metadata.clear().await;
     objects.io_stats_incremental();
-    let original = InvertedIndex::load(store, None, &metadata).await.unwrap();
+    let original = InvertedIndex::load(store.clone(), None, &metadata)
+        .await
+        .unwrap();
     let oracle = original
         .bm25_base_scorer(&terms, &params, None)
         .await
@@ -1832,6 +1855,99 @@ async fn exact_segment_statistics_preserves_new_term_df_after_evicting_native_pa
     assert_eq!(&result.deleted_fragments, original.deleted_fragments());
     let full = objects.io_stats_incremental().read_bytes;
     assert!(ranged < full, "ranged={ranged} full={full}");
+
+    // Another segment changes the surviving term's document frequency.
+    let mut global = oracle;
+    global.update(&HashMap::from([(term(14137), 1)]), 2);
+    let params = Arc::new(params);
+    let expected = original
+        .bm25_search_documents(
+            terms.clone(),
+            params.clone(),
+            Operator::Or,
+            Arc::new(BlockedRow(87)),
+            Arc::new(NoOpMetricsCollector),
+            Some(&global),
+        )
+        .await
+        .unwrap();
+    assert_eq!(expected.len(), 1);
+    assert_eq!(expected[0].row_id, 14137);
+    let full_search = full + objects.io_stats_incremental().read_bytes;
+    drop(original);
+    metadata.clear().await;
+    let found = InvertedIndex::search_segment_with_witness_cache(
+        store,
+        &metadata,
+        &witnesses,
+        terms,
+        params,
+        Operator::Or,
+        Arc::new(BlockedRow(87)),
+        Arc::new(NoOpMetricsCollector),
+        &global,
+    )
+    .await
+    .unwrap();
+    let sparse_search = objects.io_stats_incremental().read_bytes;
+    assert_eq!(found, expected);
+    assert!(
+        sparse_search < full_search,
+        "sparse={sparse_search} full={full_search}"
+    );
+}
+
+#[tokio::test]
+async fn search_segment_with_witness_cache_rejects_list_elements_and_deleted_fragments() {
+    let cache = Arc::new(LanceCache::no_cache());
+    let store = |name: &str| {
+        Arc::new(LanceIndexStore::new(
+            Arc::new(ObjectStore::memory()),
+            name.into(),
+            cache.clone(),
+        ))
+    };
+    let elements = store("elements");
+    let mut part = InnerBuilder::new(0, false, TokenSetFormat::default());
+    part.tokens.get_or_add("alpha");
+    part.posting_lists.push(PostingListBuilder::new(false));
+    part.posting_lists[0].add(0, PositionRecorder::Count(1));
+    part.docs.append_with_doc_index(0, 1, &[0]).unwrap();
+    part.write(elements.as_ref()).await.unwrap();
+    write_test_metadata(&elements, vec![0], InvertedIndexParams::default()).await;
+
+    let deleted = store("deleted");
+    InvertedIndexBuilder::from_existing_index(
+        InvertedIndexParams::default(),
+        None,
+        vec![],
+        TokenSetFormat::default(),
+        None,
+        RoaringBitmap::from_iter([5]),
+    )
+    .update(empty_doc_stream(), deleted.as_ref(), None)
+    .await
+    .unwrap();
+
+    for store in [elements, deleted] {
+        let err = InvertedIndex::search_segment_with_witness_cache(
+            store,
+            &cache,
+            &cache,
+            Arc::new(Tokens::new(vec!["alpha".into()], DocType::Text)),
+            Arc::new(FtsSearchParams::new()),
+            Operator::Or,
+            Arc::new(NoFilter),
+            Arc::new(NoOpMetricsCollector),
+            &MemBM25Scorer::new(1, 1, HashMap::from([("alpha".into(), 1)])),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("row documents and no deleted fragments")
+        );
+    }
 }
 
 #[tokio::test]
