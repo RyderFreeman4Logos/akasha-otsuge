@@ -199,11 +199,18 @@ Longer token sequences can also reuse numeric dictionary IDs when the ordered
 tokens, positions and immutable storage binding match. They still open the
 postings and apply the current visibility mask and global statistics. An
 eviction or an insufficient plan budget restores native dictionary lookup.
+For long exact text queries, a posting group with a single requested term
+can supply that term alone. Groups shared by multiple terms retain read-ahead.
 
 For a single term, the index cache can hold a complete list of row addresses,
 term frequencies and scoring lengths for an immutable segment. Variable-length
 integers encode the changed address bits between successive rows, the frequency
-and the scoring length. A separate cache for these lists and numeric dictionary
+and the scoring length. A compact length code is used only when it restores
+the exact scoring length. Within each modern segment, exact single-term text
+searches merge row partitions in partition ID order so parallel reads cannot
+choose different winners at a tied cutoff.
+
+A separate cache for these lists and numeric dictionary
 IDs takes half of the existing index budget, capped at 16 MiB. A scope or
 vector index scan cannot evict its entries. Each list must fit within 1/64 of
 this cache and contain at most 32,768 matches. Larger lists and unsupported

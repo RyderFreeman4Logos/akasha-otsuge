@@ -3956,6 +3956,17 @@ async fn cold_scoped_keyword_matches_native_global_bm25_across_segments() {
     assert_eq!(rescored.len(), 20);
     assert!(!rescored.contains(&warm[0]));
     assert_native_bm25(&index, "spruce", &key, &rescored).await;
+    for native in [false, true] {
+        let mut cold = Index::open(&config, &store).await.unwrap();
+        if native {
+            Arc::get_mut(&mut cold.owner).unwrap().term_rows = LanceCache::no_cache();
+        }
+        assert_eq!(
+            cold.keyword("spruce", &own, 20).await.unwrap(),
+            rescored,
+            "cold search must retain the same ordered IDs at the cutoff (native={native})"
+        );
+    }
     // A legacy table without scope index details keeps the normal native query path.
     index.table.drop_index("scope_idx").await.unwrap();
     assert!(
