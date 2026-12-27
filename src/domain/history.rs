@@ -218,12 +218,18 @@ impl Domain<'_> {
     }
 
     pub(super) fn read_permission(&self, context: &ReadContext) -> Result<ReadPermission> {
+        self.read_permission_with(context, |key| self.storage.current_for_poll(key))
+    }
+
+    fn read_permission_with(
+        &self,
+        context: &ReadContext,
+        current: impl FnOnce(&RecordKey) -> Result<Option<Revision>>,
+    ) -> Result<ReadPermission> {
         #[cfg(test)]
         let _ = GRANT_READS.try_with(|n| n.set(n.get() + 1));
-        let revision = self
-            .storage
-            .current_for_poll(&grant_key(&context.principal))?
-            .ok_or_else(|| error("READ_DENIED"))?;
+        let revision =
+            current(&grant_key(&context.principal))?.ok_or_else(|| error("READ_DENIED"))?;
         if !self.storage.locally_written(revision.commit_seq)? {
             return Err(error("READ_DENIED"));
         }
@@ -507,9 +513,12 @@ impl Domain<'_> {
             return Err(error("INVALID_CURSOR"));
         }
         self.storage
-            .read_state_ranges(|empty, members| {
-                self.permission(context, Some(scope))?;
+            .read_current(|mut read| {
+                // Reuse only the live revision under the writer lease, never a permission.
+                self.read_permission_with(context, |key| read.live_head(key))?
+                    .check(Some(scope))?;
                 let point = self.storage.read_point(at)?;
+                let (empty, members) = read.state_ranges();
                 let prefix = scope_prefix(scope)?;
                 let start = RecordKey {
                     kind: RecordKind::State,
@@ -581,7 +590,7 @@ impl Domain<'_> {
                         examined,
                     },
                     read_seq: at,
-                    validated_at_seq: self.storage.sequence()?,
+                    validated_at_seq: point.validated_at_seq,
                     retrieval_mode: RetrievalMode::HistoricalState,
                 })
             })

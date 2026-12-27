@@ -108,6 +108,71 @@ async fn seed(store: &Storage) -> ReviewDecision {
 }
 
 #[tokio::test]
+async fn state_pages_reuse_the_live_grant_head_and_recheck_local_authority() {
+    let root = std::env::temp_dir().join(format!("akasha-state-grant-{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    let _fixture = Fixture(root.clone());
+    let source = config(&root.join("source"));
+    let target = config(&root);
+    let archive = root.join("archive");
+    let store = Storage::open(&source).await.unwrap();
+    let scope = scope();
+    let imported = Domain::new(&store)
+        .set_read_grant("grant", "operator", Some(&scope), None, 1)
+        .await
+        .unwrap()
+        .commit_seq;
+    store.close().await.unwrap();
+    Storage::export_archive(&source, &archive).await.unwrap();
+    Storage::import_archive(&target, &archive).await.unwrap();
+
+    let store = Storage::open(&target).await.unwrap();
+    let domain = Domain::new(&store);
+    let reader = context();
+    let budget = PageBudget {
+        limit: 1,
+        max_bytes: 1024,
+    };
+    let state = |at| domain.state(&reader, &scope, at, None, budget);
+    for _ in 0..2 {
+        assert_eq!(state(imported).await.unwrap_err().code, "READ_DENIED");
+    }
+    let local = domain
+        .set_read_grant("local", "operator", Some(&scope), Some(imported), 1)
+        .await
+        .unwrap()
+        .commit_seq;
+    let page = state(imported).await.unwrap();
+    assert_eq!((page.read_seq, page.validated_at_seq), (imported, local));
+    let hits = store.head_hits().await;
+    assert_eq!(state(imported).await.unwrap(), page);
+    assert_eq!(store.head_hits().await, hits + 1);
+    let unrelated = domain
+        .set_read_grant("another", "reader", Some(&scope), None, 1)
+        .await
+        .unwrap()
+        .commit_seq;
+    let hits = store.head_hits().await;
+    let page = state(imported).await.unwrap();
+    assert_eq!(
+        (page.read_seq, page.validated_at_seq),
+        (imported, unrelated)
+    );
+    assert_eq!(store.head_hits().await, hits + 1);
+    assert_eq!(
+        state(unrelated + 1).await.unwrap_err().code,
+        "INVALID_READ_POINT"
+    );
+    domain
+        .set_read_grant("revoke", "operator", None, Some(local), 1)
+        .await
+        .unwrap();
+    assert_eq!(state(imported).await.unwrap_err().code, "READ_DENIED");
+    assert_eq!(state(u64::MAX).await.unwrap_err().code, "READ_DENIED");
+    store.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn recall_loads_one_live_grant_per_serialized_operation() {
     use futures::FutureExt;
     use history::GRANT_READS;
