@@ -198,6 +198,26 @@ impl Service {
         first_error.lock().unwrap().map_or(Ok(()), Err)
     }
 
+    async fn read_index_status(
+        &self,
+        read: impl Fn() -> crate::storage::Result<serde_json::Value>,
+    ) -> Result<serde_json::Value> {
+        let context = jobs::context()?;
+        let observe = || {
+            crate::domain::Domain::new(&self.storage)
+                .permission(&context, Some(&jobs::owner_scope()))?;
+            read()
+        };
+        // An unchanged sequence covers all heads. Retry a raced observation, including errors.
+        let before = self.storage.sequence()?;
+        let first = observe();
+        if self.storage.sequence()? == before {
+            return Ok(first?);
+        }
+        drop(first);
+        Ok(self.storage.serialized_read(observe).await?)
+    }
+
     async fn dispatch(
         self: &Arc<Self>,
         request_id: &str,
@@ -357,12 +377,9 @@ impl Service {
                 include_queue,
                 include_build_epoch,
             } => {
-                crate::domain::Domain::new(&self.storage)
-                    .permission(&jobs::context()?, Some(&jobs::owner_scope()))?;
                 let snapshot = self.config.pin();
                 let mut value = self
-                    .storage
-                    .serialized_read(|| {
+                    .read_index_status(|| {
                         let mut value = crate::retrieval::Index::status_report(
                             &self.storage,
                             snapshot.resolved(),

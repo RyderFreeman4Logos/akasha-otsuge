@@ -27,6 +27,7 @@ use tokio::sync::Mutex;
 use crate::config::ResolvedConfig;
 
 pub use archive::ArchiveManifest;
+pub(crate) use history::CurrentRead;
 pub use mempal::{MempalArchive, migrate_mempal, migrate_mempal_previous};
 use native::PinnedTree;
 

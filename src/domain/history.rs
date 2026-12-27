@@ -159,7 +159,7 @@ tokio::task_local! {
     pub(super) static GRANT_READS: std::cell::Cell<usize>;
 }
 
-/// Reuse only inside one synchronous serialized_read or commit_checked callback.
+/// Reuse only inside one synchronous callback holding the writer lease.
 pub(super) struct ReadPermission {
     allowed: Scope,
     revision: u64,
@@ -360,46 +360,97 @@ impl Domain<'_> {
         self.storage
             .read_current(|mut read| {
                 let permission = self.memory_permission(context, memory)?;
-                let current = read
-                    .current(&memory_key(memory))?
-                    .map(|row| self.read_memory(row))
-                    .transpose()?;
-                let current = permission.check_memory(current)?;
-                let validated = self.storage.sequence()?;
-                let read_seq = at.unwrap_or(validated);
-                let adopted = match at {
-                    Some(point) => self.adopted_at(memory, point, current)?,
-                    None => read
-                        .current(&adoption_key(memory))?
-                        .map(|state| self.resolve_adoption(state, memory, current))
-                        .transpose()?,
-                };
-                let data = match adopted {
-                    None => MemoryState::Absent,
-                    Some(memory) => {
-                        let timed = TimedMemory {
-                            recorded_at_ms: read.recorded_at_ms(memory.revision.commit_seq)?,
-                            memory,
-                        };
-                        if timed.memory.record.lifecycle == Lifecycle::Active {
-                            MemoryState::Active(timed)
-                        } else {
-                            MemoryState::Retired(timed)
-                        }
-                    }
-                };
-                Ok(ReadResult {
-                    data,
-                    read_seq,
-                    validated_at_seq: validated,
-                    retrieval_mode: if at.is_some() {
-                        RetrievalMode::HistoricalState
-                    } else {
-                        RetrievalMode::CurrentState
-                    },
-                })
+                self.get_locked(&mut read, &permission, memory, at, None)
             })
             .await
+    }
+
+    fn get_locked(
+        &self,
+        read: &mut crate::storage::CurrentRead<'_>,
+        permission: &ReadPermission,
+        memory: &str,
+        at: Option<u64>,
+        validated: Option<u64>,
+    ) -> Result<ReadResult<MemoryState>> {
+        let current = read
+            .current(&memory_key(memory))?
+            .map(|row| self.read_memory(row))
+            .transpose()?;
+        let current = permission.check_memory(current)?;
+        let validated = match validated {
+            Some(seq) => seq,
+            None => self.storage.sequence()?,
+        };
+        let read_seq = at.unwrap_or(validated);
+        let adopted = match at {
+            Some(point) => self.adopted_at(memory, point, current)?,
+            None => read
+                .current(&adoption_key(memory))?
+                .map(|state| self.resolve_adoption(state, memory, current))
+                .transpose()?,
+        };
+        let data = match adopted {
+            None => MemoryState::Absent,
+            Some(memory) => {
+                let timed = TimedMemory {
+                    recorded_at_ms: read.recorded_at_ms(memory.revision.commit_seq)?,
+                    memory,
+                };
+                if timed.memory.record.lifecycle == Lifecycle::Active {
+                    MemoryState::Active(timed)
+                } else {
+                    MemoryState::Retired(timed)
+                }
+            }
+        };
+        Ok(ReadResult {
+            data,
+            read_seq,
+            validated_at_seq: validated,
+            retrieval_mode: if at.is_some() {
+                RetrievalMode::HistoricalState
+            } else {
+                RetrievalMode::CurrentState
+            },
+        })
+    }
+
+    /// Stop on the first accepted prefix. Release the writer every eight candidates.
+    pub(crate) async fn visit_ranked(
+        &self,
+        context: &ReadContext,
+        mut ranked: impl Iterator<Item = (String, u64)>,
+        mut finished: impl FnMut(TimedMemory) -> bool,
+    ) -> Result<()> {
+        while let Some(first) = ranked.next() {
+            let stop = self
+                .storage
+                .read_current(|mut read| {
+                    let permission = self.memory_permission(context, &first.0)?;
+                    let mut validated = None;
+                    for (memory, revision) in std::iter::once(first).chain(&mut ranked).take(8) {
+                        if !id(&memory) {
+                            return Err(error("INVALID_MEMORY"));
+                        }
+                        let result =
+                            self.get_locked(&mut read, &permission, &memory, None, validated)?;
+                        validated = Some(result.validated_at_seq);
+                        if let MemoryState::Active(item) = result.data
+                            && item.memory.revision.commit_seq == revision
+                            && finished(item)
+                        {
+                            return Ok(true);
+                        }
+                    }
+                    Ok(false)
+                })
+                .await?;
+            if stop {
+                break;
+            }
+        }
+        Ok(())
     }
 
     fn scoped_memory_at(

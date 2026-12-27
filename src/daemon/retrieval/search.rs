@@ -1,5 +1,5 @@
 use super::*;
-use crate::domain::{Coverage, MemoryState, RecallDraft, RecallStatus, RetrievalMode, Truncation};
+use crate::domain::{Coverage, RecallDraft, RecallStatus, RetrievalMode, Truncation};
 
 impl Service {
     async fn search_read<T: Send + 'static>(
@@ -171,23 +171,23 @@ impl Service {
             .applicable_rules(&context, &scope, read_seq, now, limit)
             .await?;
         let mut selected: Vec<_> = rules.iter().map(|r| r.memory.revision.clone()).collect();
-        for ((memory_id, revision), _) in ranked.into_iter().take(limit) {
-            // Only a reranker can promote a later hit above an already valid prefix.
-            if retrieval.reranker.is_none() && selected.len() >= top_k {
-                break;
-            }
-            if let MemoryState::Active(timed) = domain.get(&context, &memory_id, None).await?.data
-                && timed.memory.revision.commit_seq == revision
-                && revision <= read_seq
-                && scope.contains(&timed.memory.record.draft.scope)
-                && timed.memory.record.draft.valid_at(now)
-            {
-                if selected.contains(&timed.memory.revision) {
-                    continue;
-                }
-                selected.push(timed.memory.revision.clone());
-                items.push(timed);
-            }
+        // Only a reranker can promote a later hit above an already valid prefix.
+        let full = |count| retrieval.reranker.is_none() && count >= top_k;
+        if !full(selected.len()) {
+            let candidates = ranked.into_iter().take(limit).map(|(key, _)| key);
+            domain
+                .visit_ranked(&context, candidates, |timed| {
+                    if timed.memory.revision.commit_seq <= read_seq
+                        && scope.contains(&timed.memory.record.draft.scope)
+                        && timed.memory.record.draft.valid_at(now)
+                        && !selected.contains(&timed.memory.revision)
+                    {
+                        selected.push(timed.memory.revision.clone());
+                        items.push(timed);
+                    }
+                    full(selected.len())
+                })
+                .await?;
         }
         if let Some(profile) = &retrieval.reranker {
             let mut scores = Vec::new();
