@@ -6,11 +6,12 @@ import os
 import pathlib
 import subprocess
 import sys
-import tempfile
 import time
 import uuid
 
-from run_case import digest, scratch_environment, process_identity, publish
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2]))
+from spikes.helix.check_generation_workload import diagnostic_database, launch
+from spikes.helix.run_case import digest, scratch_environment, process_identity, publish
 
 
 def main():
@@ -42,31 +43,33 @@ def main():
             raise ValueError("query vector differs from its real source")
     output.mkdir(mode=0o700)
     (output / "OWNER").write_text("akasha-otsuge MVP-003 owned visibility diagnostic receipts\n")
-    publish(output / "admission.json", {"controller":process_identity(os.getpid()),
-        "binary_sha256":digest(binary), "source_sha256":expected["prepared_sha256"],
-        "fixture_sha256":digest(fixture), "selected_documents":8, "data_kind":"public source subset; not scale acceptance"})
     prepared=output / "input.jsonl"
     prepared.write_text("".join(json.dumps(selected[query["key"]])+"\n" for query in queries))
     observer = pathlib.Path(__file__).resolve().parents[1] / "measure.py"
     started=time.monotonic()
     results={}
     attempt=uuid.uuid4().hex
-    with tempfile.TemporaryDirectory(prefix="akasha-visibility-") as temporary:
-        database=pathlib.Path(temporary)/"database"
+    units=[]
+    with diagnostic_database(output, units, prefix="akasha-visibility-") as temporary:
+        publish(output / "admission.json", {"controller":process_identity(os.getpid()), "temporary_root":str(temporary),
+            "binary_sha256":digest(binary), "source_sha256":expected["prepared_sha256"],
+            "fixture_sha256":digest(fixture), "selected_documents":8, "data_kind":"public source subset; not scale acceptance"})
+        database=temporary/"database"
         for index,(name,args) in enumerate([
             ("import",["--load",str(prepared)]), ("indexes",["--build-indexes","300"]),
             ("seed",["--visibility-seed",str(fixture)]), ("reopen",["--visibility-verify",str(fixture)])]):
             elapsed=time.monotonic()-started
             publish(output/"progress.json",{"phase":name,"completed":index,"total":4,"elapsed_s":elapsed,"rate_per_s":index/elapsed,"eta_s":None})
             unit=f"akasha-visibility-{attempt}-{name}"
-            command=["systemd-run","--user","--quiet","--wait","--pipe","--collect","--unit="+unit, *scratch_environment(),
+            samples=output/(name+"-memory.jsonl")
+            command=["systemd-run","--user","--quiet","--wait","--pipe","--collect","--slice=app.slice","--unit="+unit, *scratch_environment(),
                      "-p","MemoryMax=671088640","-p","MemorySwapMax=0","-p","RuntimeMaxSec=600",
                      "-p","Environment=AKASHA_SPIKE_PROFILE=low",sys.executable,str(observer),
-                     str(output/(name+"-memory.jsonl")),str(binary),str(database),*args]
+                     str(samples),str(binary),str(database),*args]
             publish(output/(name+"-command.json"),{"unit":unit,"command":command})
             try:
                 with (output/(name+".log")).open("x") as log:
-                    result=subprocess.run(command,stdout=log,stderr=subprocess.STDOUT,timeout=630)
+                    result=launch(units, command, log, samples, unit, timeout=630)
             finally:
                 subprocess.run(["systemctl","--user","stop",unit],capture_output=True,timeout=30,check=False)
             if result.returncode:

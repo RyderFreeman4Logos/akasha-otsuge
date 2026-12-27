@@ -173,8 +173,10 @@ same boundary; lowering it allows existing jobs to drain without admitting extra
 work from a stale scheduling decision.
 
 With one slot, an ordinary search can yield to captures already waiting when
-the scheduler first considers that search for the free slot. With two or more
-slots, this rule applies to the last slot when a search is already running.
+the scheduler first considers that search for the free slot. If a capture
+passes several searches to start in that slot, each of those searches keeps
+its place ahead of later arrivals. With two or more slots, a search can yield
+the last slot to a waiting capture when another search is already running.
 The eligible set for a search cannot grow. An empty set stays empty. Later captures
 wait behind that search, including after a cancellation or a concurrency change.
 A search that temporarily cannot run keeps its eligible captures. Another

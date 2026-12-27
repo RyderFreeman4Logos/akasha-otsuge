@@ -69,21 +69,38 @@ pub(crate) struct CurrentRead<'a> {
 
 impl CurrentRead<'_> {
     pub(crate) fn current(&mut self, key: &RecordKey) -> Result<Option<Revision>> {
+        self.cached_head(key, |store, key| {
+            // State heads use the same validated read point as historical adoption.
+            if key.kind == super::RecordKind::State {
+                store.at(key, store.sequence()?)
+            } else {
+                store.current(key)
+            }
+        })
+    }
+
+    pub(crate) fn live_head(&mut self, key: &RecordKey) -> Result<Option<Revision>> {
+        self.cached_head(key, Storage::current)
+    }
+
+    fn cached_head(
+        &mut self,
+        key: &RecordKey,
+        load: impl FnOnce(&Storage, &RecordKey) -> Result<Option<Revision>>,
+    ) -> Result<Option<Revision>> {
         if let Some(row) = self.state.cached_head(key) {
             return Ok(Some(row));
         }
-        // State heads use the same timestamped lookup as historical adoption.
-        let row = if key.kind == super::RecordKind::State {
-            self.store.at(key, self.store.sequence()?)?
-        } else {
-            self.store.current(key)?
-        };
-        let Some(row) = row else {
+        let Some(row) = load(self.store, key)? else {
             return Ok(None);
         };
         let cap = super::head_cache_mib(self.store.budget_mib()) * super::MIB;
         self.state.remember(&row, cap);
         Ok(Some(row))
+    }
+
+    pub(crate) fn state_ranges(&mut self) -> (&mut EmptyStateRanges, &mut StateMembers) {
+        (&mut self.state.empty, &mut self.state.members)
     }
 
     pub(crate) fn recorded_at_ms(&mut self, seq: u64) -> Result<u64> {
@@ -297,15 +314,6 @@ impl Storage {
         })
     }
 
-    pub(crate) async fn read_state_ranges<T>(
-        &self,
-        read: impl FnOnce(&mut EmptyStateRanges, &mut StateMembers) -> Result<T>,
-    ) -> Result<T> {
-        let mut state = self.writer.lock().await;
-        let ReadState { empty, members, .. } = &mut *state;
-        read(empty, members)
-    }
-
     pub(crate) fn check_point(&self, at: u64) -> Result<()> {
         if at > i64::MAX as u64 || at > self.sequence()? {
             return Err(StorageError::new("INVALID_READ_POINT"));
@@ -405,10 +413,18 @@ impl Storage {
 
     pub(crate) fn read_point(&self, at: u64) -> Result<ReadPoint> {
         let tx = self.tree.begin()?;
-        if at > i64::MAX as u64 || at > sequence(tx.get(SEQUENCE)?)? {
+        if at > i64::MAX as u64 {
             return Err(StorageError::new("INVALID_READ_POINT"));
         }
-        Ok(ReadPoint { tx, at })
+        let validated_at_seq = sequence(tx.get(SEQUENCE)?)?;
+        if at > validated_at_seq {
+            return Err(StorageError::new("INVALID_READ_POINT"));
+        }
+        Ok(ReadPoint {
+            tx,
+            at,
+            validated_at_seq,
+        })
     }
 }
 
@@ -416,6 +432,7 @@ impl Storage {
 pub(crate) struct ReadPoint {
     tx: Transaction,
     at: u64,
+    pub(crate) validated_at_seq: u64,
 }
 
 impl ReadPoint {
@@ -444,7 +461,13 @@ impl ReadPoint {
     }
 
     fn lookup(&self, key: &RecordKey) -> Result<Option<Revision>> {
-        let seq = number(self.tx.get_at(key.head().as_bytes(), self.at + 1)?)?;
+        let head = key.head();
+        // The sequence and the head must come from the same transaction.
+        let seq = number(if self.at == self.validated_at_seq {
+            self.tx.get(head.as_bytes())?
+        } else {
+            self.tx.get_at(head.as_bytes(), self.at + 1)?
+        })?;
         if seq == 0 {
             return Ok(None);
         }

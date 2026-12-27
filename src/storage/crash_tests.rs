@@ -607,13 +607,21 @@ fn commit_replaces_legacy_counter_history_and_preserves_active_readers() {
         let store = Storage::open(&config).await.unwrap();
         let snapshot = store.tree.begin().unwrap();
         let mut update = request("update");
+        let point = store.read_point(1).unwrap();
         let memory = original.changes[1].key.clone();
-        update.changes = vec![Change {
+        update.changes.truncate(1);
+        update.changes.push(Change {
             key: memory.clone(),
             expected_revision: Some(1),
             content: "revised".into(),
-        }];
+        });
         assert_eq!(store.commit(&update).await.unwrap().commit_seq, 2);
+        let new_key = &update.changes[0].key;
+        assert_eq!(point.get(&memory).unwrap().unwrap().commit_seq, 1);
+        assert!(point.get(new_key).unwrap().is_none());
+        drop(point);
+        assert!(store.at(new_key, 1).unwrap().is_none());
+        assert_eq!(store.at(new_key, 2).unwrap().unwrap().commit_seq, 2);
         assert_eq!(sequence(snapshot.get(SEQUENCE).unwrap()).unwrap(), 1);
         drop(snapshot);
         assert_only_current_sequence(&store, 2);

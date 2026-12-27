@@ -292,6 +292,7 @@ pub(crate) struct IndexOwner {
     budget_mib: u32,
     connection: Connection,
     search_cache: LanceCache,
+    term_rows: LanceCache,
 }
 
 #[derive(Default)]
@@ -471,8 +472,13 @@ impl IndexOwner {
         let search_bytes = (metadata_bytes / 4).min(2 << 20);
         let search_cache =
             LanceCache::with_backend(Arc::new(QuickCacheBackend::with_capacity(search_bytes)));
+        // Scope and vector scans otherwise evict the postings before the next snapshot.
+        let index_bytes = bytes / 32;
+        let term_bytes = (index_bytes / 2).min(16 << 20);
+        let term_rows =
+            LanceCache::with_backend(Arc::new(QuickCacheBackend::with_capacity(term_bytes)));
         let session = Session::new(
-            bytes / 32,
+            index_bytes - term_bytes,
             metadata_bytes - search_bytes,
             Arc::new(ObjectStoreRegistry::default()),
         )
@@ -488,6 +494,7 @@ impl IndexOwner {
             budget_mib: config.config().runtime.memory_budget_mib,
             connection,
             search_cache,
+            term_rows,
         })
     }
 }
@@ -920,10 +927,9 @@ impl Index {
             .iter()
             .try_fold(0u64, |n, s| n.checked_add(s.len()))?;
         let mut incoming = 0usize;
+        let mut has_deletions = false;
         for fragment in dataset.iter_fragments() {
-            if fragment.deletion_file.is_some() {
-                return None;
-            }
+            has_deletions |= fragment.deletion_file.is_some();
             let id = u32::try_from(fragment.id).ok()?;
             let rows = fragment.physical_rows?;
             if let Some(i) = segments.iter().position(|s| s.contains(id)) {
@@ -934,7 +940,9 @@ impl Index {
             }
         }
         // Each claimed fragment must match exactly one live fragment across all segments.
-        if unmatched != 0 {
+        if unmatched != 0
+            || (has_deletions && (incoming == 0 || dataset.manifest().uses_stable_row_ids()))
+        {
             return None;
         }
         let mut count = 0;
@@ -950,7 +958,8 @@ impl Index {
             incoming = incoming.checked_add(size)?;
             count += 1;
         }
-        Some(count)
+        // A separate tail can rely on the row-address deletion mask without rewriting old segments.
+        (!has_deletions || count == 0).then_some(count)
     }
 
     // Native searches include newly appended rows until the next maintenance window.

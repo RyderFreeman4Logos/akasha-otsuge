@@ -160,6 +160,12 @@ without replacing existing history. Daemon initialization itself creates local
 commits, so finish these prefix extensions before starting the imported daemon.
 This operation does not merge independent local and foreign branches.
 
+If a longer archive diverges after some batches have been staged, import
+returns `IMPORT_CONFLICT`. After both stores close, it removes the matching
+unpublished stage only if no heads had been rebuilt at the start of the
+attempt and there is no replacement marker. You can then retry with a valid
+successor. A completed database or a stage with local commits is preserved.
+
 The importer builds one complete temporary native database for the longer
 archive. Both histories remain open during validation, then both native handles
 close while exclusive admission is retained. A durable replacement marker binds

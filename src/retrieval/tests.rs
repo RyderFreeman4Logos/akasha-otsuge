@@ -2936,6 +2936,79 @@ async fn append_lexical_texts(
     index.table.add(rows).execute().await.unwrap();
 }
 
+#[tokio::test]
+async fn lexical_append_preserves_a_large_segment_with_deleted_row_addresses() {
+    use lance::index::DatasetIndexExt;
+
+    let fixture = Fixture::new();
+    let config = fixture.config();
+    let store = Storage::open(&config).await.unwrap();
+    let index = Index::open(&config, &store).await.unwrap();
+    let own = scope();
+    // Exceed the 1024-row incremental compaction budget and give each hit a distinct score.
+    let texts = (0..2048).map(|row| {
+        match row {
+            0 => "cedar cedar cedar cedar",
+            1 => "cedar cedar oak oak",
+            2 => "cedar oak oak oak",
+            _ => "oak oak oak oak",
+        }
+        .to_owned()
+    });
+    append_lexical_texts(&index, 0..2048, &own, texts).await;
+    lexical::ensure_indexes(&index.table, index.budget_mib, false, true, &|| Ok(()))
+        .await
+        .unwrap();
+    let original = {
+        let dataset = index.table.dataset().unwrap().get().await.unwrap();
+        assert!(!dataset.manifest().uses_stable_row_ids());
+        dataset.load_indices().await.unwrap()
+    };
+    assert_eq!(original.len(), 3);
+    index.table.delete("revision = 0").await.unwrap();
+    assert_eq!(index.lexical_merge_count().await, None);
+    append_lexical_texts(
+        &index,
+        2048..2049,
+        &own,
+        ["cedar cedar cedar oak".into()].into_iter(),
+    )
+    .await;
+    index
+        .maintain_tables(None, false, &|| Ok(()))
+        .await
+        .unwrap();
+    drop(index);
+
+    let index = Index::open(&config, &store).await.unwrap();
+    let dataset = index.table.dataset().unwrap().get().await.unwrap();
+    let segments = dataset.load_indices().await.unwrap();
+    for old in original.iter() {
+        assert!(
+            segments.iter().any(|s| s.uuid == old.uuid),
+            "rewrote {}",
+            old.name
+        );
+        let stats = index.table.index_stats(&old.name).await.unwrap().unwrap();
+        assert_eq!((stats.num_indices, stats.num_unindexed_rows), (Some(2), 0));
+    }
+    let key = hash(&serde_json::to_vec(&own).unwrap());
+    let hits = keyword::segmented(&index, "cedar", &key, 2)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        hits,
+        vec![("member-2048".into(), 2048), ("member-1".into(), 1)]
+    );
+    assert_native_bm25(&index, "cedar", &key, &hits).await;
+    // Another single row would merge with the previous tail. Leave that to Lance.
+    append_lexical_fragment(&index, 2049, &own).await;
+    assert_eq!(index.lexical_merge_count().await, None);
+    drop(index);
+    store.close().await.unwrap();
+}
+
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn segmented_lexical_tail_does_not_read_unrelated_postings() {
@@ -3616,10 +3689,14 @@ async fn cold_scoped_keyword_matches_native_global_bm25_across_segments() {
     #[cfg(target_os = "linux")]
     assert_eq!(
         replacement(),
-        (10, 5, 6),
-        "only the foreign segment can reuse its counts"
+        (5, 5, 6),
+        "a new snapshot must rescore only the five matching segments"
     );
+    #[cfg(target_os = "linux")]
+    let switched_readers = body_reader_counts(&index, &fixture.0, b"_invert.lance").await;
     let switched = index.keyword(query, &foreign, 20).await.unwrap();
+    #[cfg(target_os = "linux")]
+    assert_eq!(switched_readers(), (1, 1, 6));
     drop(index);
     let index = Index::open(&config, &store).await.unwrap();
     #[cfg(target_os = "linux")]
@@ -3636,20 +3713,74 @@ async fn cold_scoped_keyword_matches_native_global_bm25_across_segments() {
     assert_eq!(index.keyword(query, &own, 2).await.unwrap().len(), 2);
     assert_eq!(got.len(), 20);
     assert_native_bm25(&index, query, &key, &got).await;
-    // A different limit misses the ranking cache. Reuse counts, not scored rows.
+    // Reading the scope tree and native postings must not consume the term cache.
+    assert_eq!(index.owner.term_rows.size_bytes().await, 0);
+    // A new limit must rescore the same physical rows without reopening postings.
     let single = index.keyword("spruce", &own, 20).await.unwrap();
     assert_eq!(single.len(), 20);
+    assert!(index.owner.term_rows.size_bytes().await > 0);
     #[cfg(target_os = "linux")]
     let counted = body_reader_counts(&index, &fixture.0, b"_invert.lance").await;
     let wider = index.keyword("spruce", &own, 21).await.unwrap();
     #[cfg(target_os = "linux")]
     assert_eq!(
         counted(),
-        (5, 5, 6),
-        "one scoring reader per matching segment"
+        (0, 0, 6),
+        "the five matching segments already have complete term rows"
     );
     assert_eq!(wider.len(), 21);
     assert_native_bm25(&index, "spruce", &key, &wider).await;
+    // The first sorted term is absent. Reuse the counts across order and multiplicity
+    // changes, but score the new token sequence with its own limit.
+    let initial = index
+        .keyword("absent maple spruce", &own, 20)
+        .await
+        .unwrap();
+    assert_eq!(initial.len(), 20);
+    let reordered = "spruce absent maple spruce";
+    #[cfg(target_os = "linux")]
+    let counted = body_reader_counts(&index, &fixture.0, b"_invert.lance").await;
+    let repeated = index.keyword(reordered, &own, 21).await.unwrap();
+    #[cfg(target_os = "linux")]
+    assert_eq!(counted(), (5, 5, 6));
+    assert_eq!(repeated.len(), 21);
+    assert_native_bm25(&index, reordered, &key, &repeated).await;
+    // The native sparse lookup limit counts repeated tokens too.
+    let oversized = format!("absent maple {}", "spruce ".repeat(15));
+    #[cfg(target_os = "linux")]
+    let fallback = body_reader_counts(&index, &fixture.0, b"_invert.lance").await;
+    let large = index.keyword(&oversized, &own, 21).await.unwrap();
+    #[cfg(target_os = "linux")]
+    assert_eq!(fallback(), (10, 5, 6));
+    assert_eq!(large.len(), 21);
+    assert_native_bm25(&index, &oversized, &key, &large).await;
+    let changed_order = format!("{}maple absent", "spruce ".repeat(15));
+    // Same frequencies, different positions. The first lookup still needs the dictionaries.
+    #[cfg(target_os = "linux")]
+    let order = body_reader_counts(&index, &fixture.0, b"_tokens.lance").await;
+    let changed = index.keyword(&changed_order, &own, 20).await.unwrap();
+    #[cfg(target_os = "linux")]
+    assert_eq!(order(), (5, 5, 6));
+    assert_eq!(changed.len(), 20);
+    assert_native_bm25(&index, &changed_order, &key, &changed).await;
+    let outside = index.keyword(&oversized, &foreign, 20).await.unwrap();
+    assert_eq!(outside.len(), 20);
+    assert!(outside.iter().all(|(_, rev)| rev / 512 == 2));
+    let wrapper = index.table.dataset().unwrap();
+    let saved = wrapper.get().await.unwrap();
+    wrapper.update((*saved).clone());
+    #[cfg(target_os = "linux")]
+    let dicts = body_reader_counts(&index, &fixture.0, b"_tokens.lance").await;
+    #[cfg(target_os = "linux")]
+    let postings = body_reader_counts(&index, &fixture.0, b"_invert.lance").await;
+    let again = index.keyword(&oversized, &own, 22).await.unwrap();
+    #[cfg(target_os = "linux")]
+    {
+        assert_eq!(dicts(), (0, 0, 6));
+        assert_eq!(postings(), (5, 5, 6));
+    }
+    assert_eq!(again.len(), 22);
+    assert_native_bm25(&index, &oversized, &key, &again).await;
     let other = index.keyword("spruce", &foreign, 20).await.unwrap();
     assert_eq!(other.len(), 10);
     assert!(other.iter().all(|(_, rev)| rev / 512 == 2));
@@ -3793,7 +3924,18 @@ async fn cold_scoped_keyword_matches_native_global_bm25_across_segments() {
         .delete(&format!("revision = {}", retracted.1))
         .await
         .unwrap();
+    #[cfg(target_os = "linux")]
+    let after_delete = body_reader_counts(&index, &fixture.0, b"_invert.lance").await;
     let current = index.keyword(query, &own, 20).await.unwrap();
+    #[cfg(target_os = "linux")]
+    {
+        // The small tail can be scored from cached pages without an OS open.
+        let (opens, visited, total) = after_delete();
+        assert_eq!((opens, total), (visited, 7));
+        assert!((5..=6).contains(&visited));
+    }
+    assert_eq!(current.len(), 20);
+    assert!(current.iter().any(|(_, rev)| *rev >= 3072));
     assert!(!current.contains(retracted));
     assert_native_bm25(&index, query, &key, &current).await;
     let warm = index.keyword("spruce", &own, 20).await.unwrap();
@@ -3802,10 +3944,29 @@ async fn cold_scoped_keyword_matches_native_global_bm25_across_segments() {
         .delete(&format!("revision = {}", warm[0].1))
         .await
         .unwrap();
+    #[cfg(target_os = "linux")]
+    let after_delete = body_reader_counts(&index, &fixture.0, b"_invert.lance").await;
     let rescored = index.keyword("spruce", &own, 20).await.unwrap();
+    #[cfg(target_os = "linux")]
+    assert_eq!(
+        after_delete(),
+        (0, 0, 7),
+        "reopened immutable postings after deletion"
+    );
     assert_eq!(rescored.len(), 20);
     assert!(!rescored.contains(&warm[0]));
     assert_native_bm25(&index, "spruce", &key, &rescored).await;
+    for native in [false, true] {
+        let mut cold = Index::open(&config, &store).await.unwrap();
+        if native {
+            Arc::get_mut(&mut cold.owner).unwrap().term_rows = LanceCache::no_cache();
+        }
+        assert_eq!(
+            cold.keyword("spruce", &own, 20).await.unwrap(),
+            rescored,
+            "cold search must retain the same ordered IDs at the cutoff (native={native})"
+        );
+    }
     // A legacy table without scope index details keeps the normal native query path.
     index.table.drop_index("scope_idx").await.unwrap();
     assert!(

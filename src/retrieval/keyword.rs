@@ -15,7 +15,7 @@ use lance_index::{
         SargableQuery, SearchResult,
         inverted::{
             DetachedExactSearch, DocumentGranularity, InvertedIndex, MemBM25Scorer,
-            query::{FtsSearchParams, Operator, try_collect_query_tokens},
+            query::{FtsSearchParams, Operator, try_collect_query_tokens, uses_fuzzy_expansion},
         },
         lance_format::LanceIndexStore,
     },
@@ -165,6 +165,7 @@ async fn open_body(store: Arc<LanceIndexStore>, cache: &LanceCache) -> Result<Ar
 enum SegmentRead {
     Fresh(Option<DetachedExactSearch>),
     Counted,
+    Single(Option<DetachedExactSearch>),
 }
 
 // Each scoring pass below finishes before the next segment opens. Retain all
@@ -296,7 +297,8 @@ pub(super) async fn segmented(
     let mut terms: Vec<&String> = Vec::new();
     let mut previous = None;
     let mut binding = None;
-    if body.len() <= 128
+    if !uses_fuzzy_expansion(params.fuzziness)
+        && body.len() <= 128
         && body.len().saturating_mul(per_row) <= search_cache.capacity_bytes().unwrap_or(0) / 32
     {
         terms.extend(tokens.as_ref());
@@ -315,7 +317,12 @@ pub(super) async fn segmented(
         binding = Some((key, objects));
     }
     let mut retained = Vec::new();
-    let single = tokens.len() == 1 && terms.first().is_some_and(|term| term.len() <= 256);
+    // Match Lance's sparse dictionary lookup limits before deduplication. Only
+    // document frequencies are shared across different orders and repetitions.
+    let sparse = (1..=16).contains(&tokens.len()) && terms.iter().all(|term| term.len() <= 256);
+    let single = sparse && tokens.len() == 1;
+    let wide = tokens.len() > 16;
+    let projections = index.owner.term_rows.with_key_prefix(dataset.uri());
     let mut deleted = None;
     let mut matching = Vec::new();
     // Divide one metadata-cache-sized allowance among the daemon's 16 possible readers.
@@ -336,11 +343,33 @@ pub(super) async fn segmented(
         // External bases can resolve elsewhere.
         let cacheable = binding.is_some() && segment.base_id.is_none();
         let uuid = segment.uuid.as_u128();
+        let hit = previous
+            .as_ref()
+            .and_then(|s| s.rows.iter().find(|r| r.segment == uuid));
+        // Wide queries need the original ordered IDs in addition to unordered counts.
+        let needs_score = in_scope && hit.is_some_and(|h| h.frequencies.iter().any(|&n| n != 0));
+        let prepared = if wide && cacheable && needs_score {
+            Some(body_store(&dataset, segment, &cache).await?)
+        } else {
+            None
+        };
+        let saved = if let Some((store, _)) = &prepared
+            && let Some(plan) = DetachedExactSearch::cached(
+                store.as_ref(),
+                &projections.with_key_prefix(&segment.uuid.to_string()),
+                tokens.clone(),
+                budget.remaining,
+            )
+            .await
+            && budget.accept(plan.size_bytes(), plan.retained_bytes())?
+        {
+            Some(plan)
+        } else {
+            None
+        };
         if cacheable
-            && let Some(hit) = previous
-                .as_ref()
-                .and_then(|s| s.rows.iter().find(|r| r.segment == uuid))
-            && (single || !in_scope || hit.frequencies.iter().all(|&n| n == 0))
+            && let Some(hit) = hit
+            && (sparse || saved.is_some() || !needs_score)
         {
             add_corpus(&mut global, hit.total_tokens, hit.num_docs)?;
             for (&term, &df) in terms.iter().zip(&hit.frequencies) {
@@ -349,13 +378,25 @@ pub(super) async fn segmented(
                     .checked_add(df)
                     .ok_or_else(|| error("INDEX_CORRUPT"))?;
             }
-            if in_scope && single && hit.frequencies.first().is_some_and(|&n| n != 0) {
-                matching.push((segment, SegmentRead::Counted));
+            if needs_score {
+                matching.push((
+                    segment,
+                    if let Some(plan) = saved {
+                        SegmentRead::Fresh(Some(plan))
+                    } else if single {
+                        SegmentRead::Single(None)
+                    } else {
+                        SegmentRead::Counted
+                    },
+                ));
             }
             retained.push(hit.clone());
             continue;
         }
-        let (store, segment_cache) = body_store(&dataset, segment, &cache).await?;
+        let (store, segment_cache) = match prepared {
+            Some(pair) => pair,
+            None => body_store(&dataset, segment, &cache).await?,
+        };
         let stats = InvertedIndex::exact_segment_statistics_with_witness_cache(
             store,
             &segment_cache,
@@ -372,7 +413,7 @@ pub(super) async fn segmented(
         let found = stats.scorer.token_docs.values().any(|df| *df > 0);
         if !stats.deleted_fragments.is_empty() {
             *deleted.get_or_insert_with(Default::default) |= &stats.deleted_fragments;
-        } else if cacheable && (single || !in_scope || !found) {
+        } else if cacheable && (sparse || wide || !in_scope || !found) {
             retained.push(Counts {
                 segment: uuid,
                 total_tokens: stats.scorer.total_tokens,
@@ -397,7 +438,21 @@ pub(super) async fn segmented(
                 }
                 _ => None,
             };
-            matching.push((segment, SegmentRead::Fresh(plan)));
+            if wide
+                && cacheable
+                && stats.deleted_fragments.is_empty()
+                && let Some(plan) = &plan
+            {
+                plan.cache_ids(&projections.with_key_prefix(&segment.uuid.to_string()))
+                    .await;
+            }
+            let read =
+                if single && plan.is_some() && cacheable && stats.deleted_fragments.is_empty() {
+                    SegmentRead::Single(plan)
+                } else {
+                    SegmentRead::Fresh(plan)
+                };
+            matching.push((segment, read));
         }
         let stats = stats.scorer;
         add_corpus(&mut global, stats.total_tokens, stats.num_docs)?;
@@ -435,7 +490,23 @@ pub(super) async fn segmented(
     for (segment, read) in matching {
         let (store, segment_cache) = body_store(&dataset, segment, &cache).await?;
         let docs = match read {
-            // Only the counts survive an update. Resolve IDs and visibility again.
+            SegmentRead::Single(plan) => {
+                let uuid = segment.uuid.to_string();
+                InvertedIndex::search_single_term_segment(
+                    store,
+                    &segment_cache,
+                    &search_cache.with_key_prefix(&uuid),
+                    &projections.with_key_prefix(&uuid),
+                    tokens.clone(),
+                    plan.as_ref(),
+                    limit,
+                    filter.clone(),
+                    Arc::new(NoOpMetricsCollector),
+                    &global,
+                )
+                .await
+            }
+            // Multi-term hits share only counts. Resolve IDs and visibility again.
             SegmentRead::Counted => {
                 InvertedIndex::search_segment_with_witness_cache(
                     store,

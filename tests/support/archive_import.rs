@@ -613,6 +613,18 @@ async fn incremental_archive_refuses_divergent_local_and_corrupt_successors_with
             let mut other = original.clone();
             other.changes[1].content = "different first history".into();
             store.commit(&other).await.unwrap();
+            // Archives sort by request ID. The next request forces this full batch
+            // to disk before the conflicting z-original is compared.
+            let mut batch = original.clone();
+            batch.request_id = "a-batch".into();
+            batch.changes = (0..64)
+                .map(|i| {
+                    let mut change = original.changes[1].clone();
+                    change.key.id = format!("memory/batch-{i}");
+                    change
+                })
+                .collect();
+            store.commit(&batch).await.unwrap();
         }
         let mut change = original.clone();
         change.request_id = "a-external-update".into();
@@ -629,9 +641,11 @@ async fn incremental_archive_refuses_divergent_local_and_corrupt_successors_with
             bytes[0] ^= 1;
             std::fs::write(path, bytes).unwrap();
         }
+        let output = target.import(&next);
+        assert!(!output.status.success(), "accepted {scenario}");
         assert!(
-            !target.import(&next).status.success(),
-            "accepted {scenario}"
+            !target.0.join("data/.archive-import").exists(),
+            "{scenario}"
         );
         let after = target.0.join("after");
         assert!(target.export(&after).status.success());
@@ -642,5 +656,81 @@ async fn incremental_archive_refuses_divergent_local_and_corrupt_successors_with
                 "{scenario}: {name}"
             );
         }
+        if scenario == "divergent" {
+            assert_eq!(
+                serde_json::from_slice::<Value>(&output.stderr).unwrap()["error"]["code"],
+                "IMPORT_CONFLICT"
+            );
+            assert!(!target.0.join("data/.archive-replace.json").exists());
+            let store = Storage::open(&source.config()).await.unwrap();
+            let receipt = store.commit(&change).await.unwrap();
+            store.close().await.unwrap();
+            let successor = source.0.join("successor");
+            assert!(source.export(&successor).status.success());
+            assert!(target.import(&successor).status.success());
+            let restored = Storage::open(&target.config()).await.unwrap();
+            assert_eq!(restored.receipt(&change.request_id).unwrap(), Some(receipt));
+            restored.close().await.unwrap();
+        }
+    }
+}
+
+#[tokio::test]
+async fn incremental_archive_preserves_matching_stage_with_local_commit() {
+    let target = Fixture::new();
+    let owner = Fixture::new();
+    let entry = |id: &str| {
+        let mut entry = request();
+        entry.request_id = id.into();
+        entry.changes.retain(|c| c.key.kind == RecordKind::Memory);
+        entry.changes[0].key.id = id.into();
+        entry
+    };
+    for (destination, ids) in [
+        (&target, &["short"][..]),
+        (&owner, &["z-fork", "a-next"][..]),
+    ] {
+        let source = Fixture::new();
+        let store = Storage::open(&source.config()).await.unwrap();
+        for id in ids {
+            store.commit(&entry(id)).await.unwrap();
+        }
+        store.close().await.unwrap();
+        let archive = destination.0.join("archive");
+        assert!(source.export(&archive).status.success());
+        assert!(destination.import(&archive).status.success());
+    }
+    let store = Storage::open(&owner.config()).await.unwrap();
+    assert_eq!(store.commit(&entry("local")).await.unwrap().commit_seq, 3);
+    store.close().await.unwrap();
+    drop(store);
+    let before = owner.0.join("before");
+    assert!(owner.export(&before).status.success());
+
+    // The import identity matches exactly, but this directory has since been live.
+    let archive = owner.0.join("archive");
+    let authority = owner.0.join("data/authority");
+    let stage = target.0.join("data/.archive-import");
+    std::fs::rename(&authority, &stage).unwrap();
+    let manifest = std::fs::read(archive.join("manifest.json")).unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&std::fs::read(stage.join("import.json")).unwrap())
+            .unwrap(),
+        json!({"archive_sha256": digest(&manifest), "commit_seq": 2})
+    );
+    let output = target.import(&archive);
+    assert!(!output.status.success());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&output.stderr).unwrap()["error"]["code"],
+        "IMPORT_CONFLICT"
+    );
+    std::fs::rename(&stage, &authority).unwrap();
+    let after = owner.0.join("after");
+    assert!(owner.export(&after).status.success());
+    for name in ["manifest.json", "commits.jsonl", "blobs.bin"] {
+        assert_eq!(
+            std::fs::read(before.join(name)).unwrap(),
+            std::fs::read(after.join(name)).unwrap()
+        );
     }
 }

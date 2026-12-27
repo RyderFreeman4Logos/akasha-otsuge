@@ -177,6 +177,10 @@ For an old index with missing coverage, Lance can recover a B-tree's fragment
 IDs from its stored row addresses. When an index requires replacement, its old
 segments stay registered until all new groups are ready for a single commit.
 
+On an address-based table with aligned index coverage, a small append can
+keep larger segments even after a row deletion. Queries still apply the live
+deletion mask. When a merge is due, native maintenance handles the deletion.
+
 When an update leaves a small gap in a heavily segmented lexical index,
 the writer uses the recorded fragment coverage to train the new segment.
 It can include smaller existing segments within the same row and fragment
@@ -188,9 +192,31 @@ the key, scope and text segments together in one Lance version. If publication
 stops, a reader can still search the unindexed rows. A retry also handles gaps
 left by older writers that published one column at a time.
 
-For a bounded single-token query, the search cache can reuse document counts
-from unchanged segments without deleted fragments. The scorer still resolves
-term IDs and applies the current visibility mask and corpus statistics.
+For exact queries with up to 16 tokens of at most 256 bytes each, the search
+cache can reuse document counts for the same set of terms in unchanged segments
+without deleted fragments. Repeated tokens count toward the limit.
+Longer token sequences can also reuse numeric dictionary IDs when the ordered
+tokens, positions and immutable storage binding match. They still open the
+postings and apply the current visibility mask and global statistics. An
+eviction or an insufficient plan budget restores native dictionary lookup.
+For long exact text queries, a posting group with a single requested term
+can supply that term alone. Groups shared by multiple terms retain read-ahead.
+
+For a single term, the index cache can hold a complete list of row addresses,
+term frequencies and scoring lengths for an immutable segment. Variable-length
+integers encode the changed address bits between successive rows, the frequency
+and the scoring length. A compact length code is used only when it restores
+the exact scoring length. Within each modern segment, exact single-term text
+searches merge row partitions in partition ID order so parallel reads cannot
+choose different winners at a tied cutoff.
+
+A separate cache for these lists and numeric dictionary
+IDs takes half of the existing index budget, capped at 16 MiB. A scope or
+vector index scan cannot evict its entries. Each list must fit within 1/64 of
+this cache and contain at most 32,768 matches. Larger lists and unsupported
+formats use native search.
+Each new snapshot applies its own scope, deletions and corpus statistics before
+choosing the highest-scoring rows.
 
 The product creates address-based tables. If an externally created table uses
 stable row IDs and lacks coverage for multiple indexed columns, an explicit

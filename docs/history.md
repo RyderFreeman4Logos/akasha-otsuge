@@ -62,7 +62,11 @@ Current memory lookups can reuse a store-local copy of the latest revision and
 adoption head. The writer evicts every changed key before committing, including
 when the caller may lose the response. If a native write is still unresolved
 after the writer releases its lease, these reads return `COMMIT_RESULT_UNKNOWN`
-until that write is reconciled. Each lookup still checks the current
+until that write is reconciled. This also applies to state pages and pages
+of applicable rules. A page can reuse the current grant revision under the
+writer lock. It still checks local provenance, principal and scope each time.
+The validation sequence comes from the same snapshot as the historical scan.
+Each lookup still checks the current
 grant and scope, resolves adoption separately from pending proposals, and
 reports the current validation sequence. Historical adoption uses the requested
 read point. Immutable commit clocks can be reused across lookups. Storage
