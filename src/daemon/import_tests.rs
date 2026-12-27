@@ -172,6 +172,12 @@ async fn imported_fixture(name: &str) -> (tests::Fixture, PathBuf, u64, CommitRe
                     json!({"generation":"lexical-icu-v1","lexical_watermark":1,"indexed_rows":17})
                         .to_string(),
                 ),
+                (
+                    "search/lexical-rebuild",
+                    json!({"generation":format!("lexical-icu-v1-{}", "a".repeat(64)),
+                        "lexical_watermark":0,"indexed_rows":0,"discarding":true})
+                    .to_string(),
+                ),
             ]
             .into_iter()
             .map(|(id, content)| Change {
@@ -335,6 +341,11 @@ async fn imported_runtime_bootstrap_preserves_history_and_starts_fresh_once() {
         assert_eq!(progress.lexical_watermark, 0);
         assert_eq!(progress.indexed_rows, 0);
         assert_ne!(progress.generation, "lexical-icu-v1");
+        assert!(
+            crate::retrieval::pending_rebuild(&service.storage)
+                .unwrap()
+                .is_none()
+        );
         assert_eq!(
             service
                 .storage

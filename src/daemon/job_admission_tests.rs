@@ -8,7 +8,11 @@ async fn next(
     owned: &BTreeSet<String>,
     wait: &mut ScanWait,
 ) -> Option<String> {
-    service.claim_next(scan, index, owned, wait).await.unwrap()
+    service
+        .claim_next(scan, index, owned, wait)
+        .await
+        .unwrap()
+        .map(|(id, _)| id)
 }
 
 async fn submit_search(service: &Arc<Service>, scope: &Scope, id: &str) {

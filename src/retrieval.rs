@@ -193,7 +193,7 @@ pub struct Status {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     candidate_vector: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    discarding: bool,
+    pub(crate) discarding: bool,
 }
 
 fn publication_key(generation: &str) -> RecordKey {
@@ -727,6 +727,48 @@ impl Index {
             // A newly created table failing to open must surface the real storage error.
             repair = false;
         }
+    }
+
+    pub(crate) async fn resume_discard(
+        storage: &Storage,
+        owner: &Arc<IndexOwner>,
+        config: &crate::config::Snapshot<()>,
+        authorize: &(impl Fn() -> Result<()> + Sync),
+    ) -> Result<()> {
+        // Recheck ownership after the builder and native readers have been excluded.
+        let Some(mut pending) = pending_rebuild(storage)? else {
+            return Ok(());
+        };
+        if !pending.discarding
+            || pending.generation == GENERATION
+            || storage
+                .current(&publication_key(&pending.generation))?
+                .is_some()
+        {
+            return Ok(());
+        }
+        let Some(row) = storage.current(&state_key())? else {
+            return Ok(());
+        };
+        if !storage.locally_written(row.commit_seq)? {
+            return Ok(());
+        }
+        let published: Status = serde_json::from_str(&row.content)?;
+        validate_progress(storage, &published)?;
+        if published.generation == pending.generation
+            || published.discarding
+            || published.candidate_vector.is_some()
+        {
+            return Ok(());
+        }
+        if let Some(owned) = &pending.candidate_vector
+            && vector::status(storage, config.resolved(), &pending.generation)?
+                .is_none_or(|wanted| wanted.generation != *owned)
+        {
+            return Ok(());
+        }
+        // Keep the intent so the next admitted sync can create its replacement.
+        Self::discard_candidate(storage, owner, config.generation(), &mut pending, authorize).await
     }
 
     async fn discard_candidate(

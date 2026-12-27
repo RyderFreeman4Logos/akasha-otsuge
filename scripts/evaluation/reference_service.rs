@@ -27,7 +27,7 @@ async fn sync_private_index(service: &Arc<Service>) -> Result<Value> {
     let claimed = service
         .claim_next(&mut [id.to_owned()], 0, &BTreeSet::new(), &mut ScanWait::Clear)
         .await?;
-    if claimed.as_deref() != Some(id) {
+    if !matches!(claimed, Some((claimed_id, true)) if claimed_id == id) {
         return Err(Error("REFERENCE_SYNC_NOT_CLAIMED"));
     }
     service.clone().execute_job(id.to_owned()).await?;
@@ -373,7 +373,7 @@ pub async fn run() -> Result<()> {
                 &mut ScanWait::Clear,
             )
             .await?;
-        if claimed.as_deref() != Some(id) {
+        if !matches!(claimed, Some((claimed_id, false)) if claimed_id == id) {
             return Err(Error("REFERENCE_CONSULT_NOT_CLAIMED"));
         }
         let ready = scoped_search(&service, id, &scope, task).await?;

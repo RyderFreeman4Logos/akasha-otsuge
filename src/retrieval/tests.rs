@@ -1224,6 +1224,47 @@ async fn retirement_keeps_old_tables_until_the_published_files_are_present() {
 }
 
 #[tokio::test]
+async fn idle_discard_never_drops_a_building_default_active_or_witnessed_generation() -> Result<()>
+{
+    let fixture = Fixture::new();
+    let config = fixture.config();
+    let snapshot = crate::config::ConfigManager::new(1, config.clone(), |_| Ok(()))
+        .unwrap()
+        .pin();
+    let store = Storage::open(&config).await?;
+    let owner = Arc::new(IndexOwner::open(&config).await?);
+    let base = status(&store)?;
+    let next = Index::start_rebuild(&store, "next", 1, &|| Ok(())).await?;
+    for progress in [&base, &next] {
+        drop(Index::open_generation(owner.clone(), progress.clone(), false).await?);
+    }
+    for (active, candidate, discarding, witnessed) in [
+        (&base, &next, false, false),
+        (&next, &base, true, false),
+        (&next, &next, true, false),
+        (&base, &next, true, true),
+    ] {
+        let mut candidate = candidate.clone();
+        candidate.discarding = discarding;
+        save_pending(&store, 1, Some(&candidate), &|| Ok(())).await?;
+        let mut changes = Vec::new();
+        if witnessed {
+            changes.push(Change {
+                key: publication_key(&candidate.generation),
+                expected_revision: None,
+                content: "{}".into(),
+            });
+        }
+        publish_progress(&store, state_key(), 1, active, changes, &|| Ok(())).await?;
+        Index::resume_discard(&store, &owner, &snapshot, &|| Ok(())).await?;
+        let names = owner.connection.table_names().execute().await.unwrap();
+        assert_eq!(names.len(), 2);
+    }
+    drop(owner);
+    store.close().await
+}
+
+#[tokio::test]
 async fn damaged_candidate_cleanup_resumes_without_touching_the_published_table() {
     for damaged in ["missing lexical", "corrupt lexical", "corrupt vector"] {
         let fixture = Fixture::new();
@@ -1346,11 +1387,50 @@ async fn damaged_candidate_cleanup_resumes_without_touching_the_published_table(
         let store = Storage::open(&config).await.unwrap();
         let pending = pending_rebuild(&store).unwrap().unwrap();
         assert!(pending.discarding);
+        let owner = Arc::new(IndexOwner::open(&config).await.unwrap());
+        if damaged == "corrupt vector" {
+            let disabled = crate::config::ConfigManager::new(2, fixture.config(), |_| Ok(()))
+                .unwrap()
+                .pin();
+            Index::resume_discard(&store, &owner, &disabled, &|| Ok(()))
+                .await
+                .unwrap();
+            // A marker must not authorize dropping a vector claimed by the published generation.
+            let mut active = status(&store).unwrap();
+            active.vector = vector::status(&store, &config, &old).unwrap();
+            activate_vector(&store, &active, &snapshot, 0, &|| Ok(()))
+                .await
+                .unwrap();
+            let denied = Index::resume_discard(&store, &owner, &snapshot, &|| Ok(())).await;
+            assert_eq!(denied.unwrap_err().code, "INDEX_GENERATION_MISMATCH");
+            active.vector = vector::status(&store, &config, &active.generation).unwrap();
+            activate_vector(&store, &active, &snapshot, 0, &|| Ok(()))
+                .await
+                .unwrap();
+            assert!(
+                owner
+                    .connection
+                    .table_names()
+                    .execute()
+                    .await
+                    .unwrap()
+                    .contains(&table_name(&old))
+            );
+            let before = store.sequence().unwrap();
+            Index::resume_discard(&store, &owner, &snapshot, &|| Ok(()))
+                .await
+                .unwrap();
+            assert_eq!(
+                owner.connection.table_names().execute().await.unwrap(),
+                [TABLE]
+            );
+            assert_eq!(store.sequence().unwrap(), before);
+        }
         let replacement = Index::open_candidate(
             &store,
-            &Arc::new(IndexOwner::open(&config).await.unwrap()),
+            &owner,
             &snapshot,
-            pending,
+            pending_rebuild(&store).unwrap().unwrap(),
             "reopen",
             false,
             &|| Ok(()),
