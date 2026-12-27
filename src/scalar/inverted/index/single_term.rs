@@ -113,7 +113,7 @@ impl SingleTermRows {
             }
             if df > 0 {
                 total += df;
-                parts.push((reader, docs, id, df));
+                parts.push((part, docs, id, df));
             }
         }
         let budget = max_bytes.saturating_sub(parts.len() * size_of::<u16>());
@@ -124,8 +124,11 @@ impl SingleTermRows {
         let mut rows = Vec::with_capacity(budget.min(total * 20));
         let mut ends = Vec::with_capacity(parts.len());
         let mut count = 0u16;
-        for (reader, docs, id, df) in parts {
-            let posting = reader
+        // Async open order must not decide ties at a partition's score floor.
+        parts.sort_unstable_by_key(|(part, ..)| part.id());
+        for (part, docs, id, df) in parts {
+            let posting = part
+                .inverted_list
                 .posting_list_with_policy(id, false, metrics, PostingReadPolicy::CacheAwareExact)
                 .await?;
             if !posting.has_impacts() {
@@ -433,7 +436,7 @@ mod tests {
 
     #[tokio::test]
     async fn bounds_all_partitions_and_reapplies_visibility() -> Result<()> {
-        let index = fixture(2, &[0, 1, 2, 3, 4, 5, 6, 7]).await?;
+        let mut index = fixture(2, &[0, 1, 2, 3, 4, 5, 6, 7]).await?;
         let size = 16 * 3 + 2 * size_of::<u16>();
         assert!(
             SingleTermRows::try_new(&index, "spruce", &NoOpMetricsCollector, size - 1)
@@ -454,6 +457,20 @@ mod tests {
         assert_eq!(filtered.len(), 5);
         assert!(filtered.iter().all(|d| mask.selected(d.row_id)));
         assert!(filtered[0].score < got[0].score);
+        // The order of completed reads must not select the winner of a cutoff tie.
+        Arc::get_mut(&mut index).unwrap().partitions.reverse();
+        let reversed = SingleTermRows::try_new(&index, "spruce", &NoOpMetricsCollector, size)
+            .await?
+            .unwrap();
+        for limit in [1, 5, 16] {
+            let mask = RowAddrMask::default();
+            let expected = rows.score("spruce", &global, &mask, limit)?;
+            let actual = reversed.score("spruce", &global, &mask, limit)?;
+            assert_eq!(actual, expected);
+            if limit == 1 {
+                assert_eq!(actual[0].row_id, 7);
+            }
+        }
         Ok(())
     }
 }
