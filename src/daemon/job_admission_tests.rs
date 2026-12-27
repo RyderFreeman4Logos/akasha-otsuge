@@ -36,7 +36,7 @@ async fn admission_reuses_queued_heads_until_claim() {
     assert_eq!(submit("second").await.unwrap_err().0, "RESOURCE_BUSY");
     let hits = service.storage.head_hits().await;
     assert_eq!(submit("second").await.unwrap_err().0, "RESOURCE_BUSY");
-    assert_eq!(service.storage.head_hits().await, hits + 1);
+    assert_eq!(service.storage.head_hits().await, hits + 2);
     assert!(service.claim("first", 0).await.unwrap());
     assert_eq!(submit("second").await.unwrap()["state"], "queued");
     service.storage.close().await.unwrap();

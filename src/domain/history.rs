@@ -222,7 +222,7 @@ impl Domain<'_> {
         let _ = GRANT_READS.try_with(|n| n.set(n.get() + 1));
         let revision = self
             .storage
-            .current(&grant_key(&context.principal))?
+            .current_for_poll(&grant_key(&context.principal))?
             .ok_or_else(|| error("READ_DENIED"))?;
         if !self.storage.locally_written(revision.commit_seq)? {
             return Err(error("READ_DENIED"));
