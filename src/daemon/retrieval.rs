@@ -151,6 +151,8 @@ impl Service {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
         if index.is_pending() {
+            // Publication can commit before reporting an error. Reopen the durable winner.
+            owned.published = None;
             Index::publish_rebuild(
                 &index.owner,
                 &self.storage,
@@ -160,7 +162,6 @@ impl Service {
                 &authorize,
             )
             .await?;
-            owned.published = None;
         }
         index
             .owner
@@ -492,13 +493,14 @@ impl Service {
                     authorize()?;
                     self.authorize_index_work(id, workflow)
                 };
+                let vector = vector.as_deref();
                 index
-                    .maintain_tables(vector.as_deref(), bulk, &authorize_native)
+                    .maintain_tables(vector, bulk, &authorize_native)
                     .await?;
                 windows_since_maintenance = 0;
                 if index.is_pending() {
                     index
-                        .prune_versions(&mut pruned_versions, complete, &authorize_native)
+                        .prune_versions(vector, &mut pruned_versions, complete, &authorize_native)
                         .await?;
                 } else if let Ok(owned) = self.search_index.try_lock()
                     && owned.published.as_ref().is_some_and(|cached| {
@@ -507,7 +509,7 @@ impl Service {
                 {
                     // New readers wait for native pruning behind this cache lock.
                     index
-                        .prune_versions(&mut pruned_versions, complete, &authorize_native)
+                        .prune_versions(vector, &mut pruned_versions, complete, &authorize_native)
                         .await?;
                 }
             }
@@ -707,6 +709,53 @@ mod tests {
             );
             assert_eq!(store.sequence()?, before);
         }
+        service.close(Ok(())).await
+    }
+
+    #[tokio::test]
+    async fn failed_publication_drops_the_cached_generation_before_retry() -> Result<()> {
+        let (_fixture, service, _) = fixture("retry-publication", "").await;
+        let id = "publish";
+        service
+            .submit_retrieval(id.into(), RetrievalRequest::Rebuild)
+            .await?;
+        assert!(service.claim(id, 0).await?);
+        let workflow = Deadline::start(
+            crate::config::deadline::Layer::Workflow,
+            Duration::from_secs(30),
+            None,
+        )
+        .unwrap();
+        let generation = service.config.pin().generation();
+        let owner = service.retrieval_index(id, &workflow).await?.owner.clone();
+        let pending = Index::start_rebuild(&service.storage, id, generation, &|| Ok(())).await?;
+        let candidate = Arc::new(Index::open_generation(owner, pending.clone(), true).await?);
+        assert!(service.search_index.lock().await.published.is_some());
+        // A failed attempt must force a fresh lookup even if the durable winner changes.
+        let result = service
+            .finish_rebuild(id, &workflow, &candidate, &pending, generation, 1)
+            .await;
+        assert_eq!(result.unwrap_err().0, "INDEX_NOT_READY");
+        assert!(service.search_index.lock().await.published.is_none());
+        Index::publish_rebuild(
+            &candidate.owner,
+            &service.storage,
+            &pending,
+            generation,
+            0,
+            &|| Ok(()),
+        )
+        .await?;
+        drop(candidate);
+        let reopened = service.retrieval_index(id, &workflow).await?;
+        assert_eq!(
+            reopened
+                .sync_batch(&service.storage, 0, generation, &|| Ok(()))
+                .await?
+                .generation,
+            pending.generation
+        );
+        drop(reopened);
         service.close(Ok(())).await
     }
 

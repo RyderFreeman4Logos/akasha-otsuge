@@ -155,7 +155,11 @@ The State key `search/completion-range/<generation>/<first>` contains inclusive
 `first` and `last` sequences. Entry `i` of `outcomes_by_outbox_memory_order`
 corresponds to outbox sequence `first + i`. Its values follow that transaction's
 Memory revision references in their stored order. An empty array means
-`not_required`. Ordinary incremental syncs retain the individual completion keys.
+`not_required`. Each full 32-sequence incremental window uses this same
+range format. Short incremental windows keep individual completion keys.
+Existing records stay in place across upgrades. For the benchmark seed corpus,
+use `corpus_index_audit` in `mixed` mode to verify both formats. Its strict
+`incremental` mode checks the historical all-single baseline.
 
 The bulk writer appends first revisions in bounded native batches. After reopen,
 each table checks for unpublished rows before it can append or skip deletion of
@@ -179,6 +183,15 @@ It can include smaller existing segments within the same row and fragment
 limits, so repeated small writes can share a segment. It preserves the
 index's tokenizer and postings format. Tables with ambiguous coverage or
 unsupported index metadata use Lance's native maintenance path.
+For a segmented tail, the writer validates each affected column and publishes
+the key, scope and text segments together in one Lance version. If publication
+stops, a reader can still search the unindexed rows. A retry also handles gaps
+left by older writers that published one column at a time.
+
+For a bounded single-token query, the search cache can reuse document counts
+from unchanged segments without deleted fragments. The scorer still resolves
+term IDs and applies the current visibility mask and corpus statistics.
+
 The product creates address-based tables. If an externally created table uses
 stable row IDs and lacks coverage for multiple indexed columns, an explicit
 `index rebuild` reconstructs the candidate from authoritative records.
@@ -198,6 +211,11 @@ keeps single-file fragments covered by the vector index when they have no
 deletions or overlays. This avoids remapping an unchanged IVF segment on
 restart. Unindexed rows still go through tail indexing. After a vector write,
 normal compaction applies again.
+
+Maintenance and version cleanup use the same writer table. Switching back
+to a vector generation reuses its live handle, so readers see updates even
+when cleanup must wait. Only the current handle stays cached after its
+last user leaves. Lexical-only synchronization leaves the vector table alone.
 
 `index status` reports requested-generation progress, its model identity and
 dimension, any explicit `embedding_scopes`, the active vector

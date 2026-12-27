@@ -274,9 +274,8 @@ impl VectorIndex {
         if before >= target {
             return Ok(progress);
         }
-        let end = mode.end(before, target);
+        let (end, mut completions) = mode.window(before, target);
         let mut changed = false;
-        let mut completions = CompletionLedger::new(mode.bulk());
         let mut pending = NativeBatch::new(config.config().runtime.memory_budget_mib);
         let lookahead = if mode.bulk() {
             let bytes = config.config().runtime.memory_budget_mib as usize * 1024 * 1024 / 64;

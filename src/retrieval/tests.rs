@@ -526,6 +526,61 @@ async fn contiguous_prefix_records_superseded_and_not_required_completions() {
 }
 
 #[tokio::test]
+async fn incremental_completion_ranges_reopen_between_single_records() {
+    let fixture = Fixture::new();
+    let config = fixture.config();
+    let store = Storage::open(&config).await.unwrap();
+    let index = Index::open(&config, &store).await.unwrap();
+    let first = memory(&store, "setting", "original", None).await;
+    sync(&index, &store, first).await;
+    // The preceding checkpoint and 16 source/memory pairs span 32 entries plus one.
+    let mut last = first;
+    for i in 0..16 {
+        last = memory(&store, "setting", &format!("revision {i}"), Some(last)).await;
+    }
+    assert_eq!(last, first + 33);
+    let full = index.sync_batch(&store, last, 1, &|| Ok(())).await.unwrap();
+    assert_eq!(full.lexical_watermark, last - 1);
+    drop(index);
+    store.close().await.unwrap();
+
+    let store = Storage::open(&config).await.unwrap();
+    let index = Index::open(&config, &store).await.unwrap();
+    assert_eq!(sync(&index, &store, last).await.lexical_watermark, last);
+    let committed = store.sequence().unwrap();
+    sync(&index, &store, last).await;
+    assert_eq!(store.sequence().unwrap(), committed);
+    let read = |suffix: &str, seq: u64| {
+        store
+            .current(&RecordKey {
+                kind: RecordKind::State,
+                id: format!("search/completion{suffix}/{GENERATION}/{seq:020}"),
+            })
+            .unwrap()
+    };
+    let range = read("-range", first + 1).unwrap();
+    let value: serde_json::Value = serde_json::from_str(&range.content).unwrap();
+    assert_eq!(value["first"], first + 1);
+    assert_eq!(value["last"], last - 1);
+    let rows = value["outcomes_by_outbox_memory_order"].as_array().unwrap();
+    assert_eq!(rows.len(), 32);
+    for seq in first..=last {
+        assert_eq!(read("", seq).is_some(), seq == first || seq == last);
+        assert_eq!(read("-range", seq).is_some(), seq == first + 1);
+    }
+    for (i, row) in rows.iter().enumerate() {
+        let expected = if i > 0 && i % 2 == 0 {
+            serde_json::json!(["superseded"])
+        } else {
+            serde_json::json!([])
+        };
+        assert_eq!(*row, expected);
+    }
+    drop(index);
+    store.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn appended_index_retains_mixed_language_symbols_and_versions_after_reopen() {
     let fixture = Fixture::new();
     let config = fixture.config();
@@ -1803,7 +1858,7 @@ async fn maintenance_keeps_the_writer_generation_when_a_reader_replaces_the_cach
     let mut pruned = [None, None];
     let checks = std::sync::atomic::AtomicUsize::new(0);
     let denied = index
-        .prune_versions(&mut pruned, false, &|| {
+        .prune_versions(None, &mut pruned, false, &|| {
             if checks.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0 {
                 Ok(())
             } else {
@@ -1814,27 +1869,35 @@ async fn maintenance_keeps_the_writer_generation_when_a_reader_replaces_the_cach
     assert!(matches!(denied, Err(e) if e.code == "LEASE_LOST"));
     assert_eq!(pruned, [None, None]);
 
-    // Both generations reached the same table version. An idle sweep must cover each one.
-    let mut first_version = None;
-    for config in &configs {
-        let vector = index.vector_index(&store, config).await.unwrap();
-        let version = vector.table.version().await.unwrap();
-        assert_eq!(*first_version.get_or_insert(version), version);
-        assert!(vector.table.list_versions().await.unwrap().len() > 1);
-        index
-            .prune_versions(&mut pruned, false, &|| Ok(()))
-            .await
-            .unwrap();
-        assert_eq!(vector.table.list_versions().await.unwrap().len(), 1);
-    }
     let writer = index.vector_index(&store, &configs[1]).await.unwrap();
     let reader = index.vector_index(&store, &configs[0]).await.unwrap();
     assert_ne!(writer.generation, reader.generation);
     assert!(Arc::ptr_eq(
-        index.vector.lock().await.as_ref().unwrap(),
+        index.vector.lock().await.current.as_ref().unwrap(),
         &reader
     ));
     let reader_version = reader.table.version().await.unwrap();
+    assert_eq!(writer.table.version().await.unwrap(), reader_version);
+    index
+        .prune_versions(None, &mut pruned, true, &|| Ok(()))
+        .await
+        .unwrap();
+    assert_eq!(pruned[1], None);
+    // The cached reader must retain its history until its own sweep at the same version.
+    for vector in [&writer, &reader] {
+        assert!(vector.table.list_versions().await.unwrap().len() > 1);
+        index
+            .prune_versions(Some(vector), &mut pruned, false, &|| Ok(()))
+            .await
+            .unwrap();
+        assert_eq!(vector.table.list_versions().await.unwrap().len(), 1);
+        assert!(Arc::ptr_eq(
+            index.vector.lock().await.current.as_ref().unwrap(),
+            &reader
+        ));
+    }
+    let returning = index.vector_index(&store, &configs[1]).await.unwrap();
+    assert_eq!(returning.table.version().await.unwrap(), reader_version);
     let native_index = writer.table.list_indices().await.unwrap()[0].name.clone();
     let before = writer
         .table
@@ -1847,6 +1910,21 @@ async fn maintenance_keeps_the_writer_generation_when_a_reader_replaces_the_cach
         .maintain_tables(Some(writer.as_ref()), false, &|| Ok(()))
         .await
         .unwrap();
+    let live_version = writer.table.version().await.unwrap();
+    assert!(live_version > reader_version);
+    // Readers can delay a sweep, so the new version must already be visible.
+    assert_eq!(returning.table.version().await.unwrap(), live_version);
+    assert!(Arc::ptr_eq(&writer, &returning));
+    drop(returning);
+    assert!(writer.table.list_versions().await.unwrap().len() > 1);
+    index
+        .prune_versions(Some(&writer), &mut pruned, true, &|| Ok(()))
+        .await
+        .unwrap();
+    let current = index.vector_index(&store, &configs[1]).await.unwrap();
+    assert!(Arc::ptr_eq(&writer, &current));
+    assert_eq!(current.table.version().await.unwrap(), live_version);
+    assert_eq!(current.table.list_versions().await.unwrap().len(), 1);
     let after = writer
         .table
         .index_stats(&native_index)
@@ -1859,14 +1937,17 @@ async fn maintenance_keeps_the_writer_generation_when_a_reader_replaces_the_cach
         .await
         .unwrap()
         .len();
-    let writer_rows = writer
+    let writer_rows = current
         .search(&[1.0, 0.0], &scope(), 64, || Ok(()))
         .await
         .unwrap()
         .len();
     let sequence = store.sequence().unwrap();
+    drop(current);
     drop(writer);
+    let displaced = Arc::downgrade(&reader);
     drop(reader);
+    assert!(displaced.upgrade().is_none());
     drop(index);
     store.close().await.unwrap();
     assert_eq!(
@@ -2004,7 +2085,7 @@ async fn excluded_vector_revisions_preserve_only_unchanged_rankings() {
             .await
             .unwrap();
         owner
-            .prune_versions(&mut [None, None], true, &|| Ok(()))
+            .prune_versions(Some(&index), &mut [None, None], true, &|| Ok(()))
             .await
             .unwrap();
         status.indexed_rows
@@ -2976,17 +3057,17 @@ async fn segmented_lexical_tail_does_not_read_unrelated_postings() {
         sync(&index, &store, revision).await.lexical_watermark,
         revision
     );
-    // The first column commits; lose the lease before the second can publish.
+    // Lose the lease after training all three columns, just before publication.
+    let version = index.table.version().await.unwrap();
     let checks = std::sync::atomic::AtomicUsize::new(0);
-    let stop_before_scope_commit = || {
-        if checks.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 5 {
+    let stop = || {
+        if checks.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 3 {
             return Err(error("CANCELLED"));
         }
         Ok(())
     };
     assert_eq!(
-        index
-            .maintain_tables(None, false, &stop_before_scope_commit)
+        lexical::extend_segmented_tail(&index.table, 4, &stop)
             .await
             .unwrap_err()
             .code,
@@ -2995,7 +3076,8 @@ async fn segmented_lexical_tail_does_not_read_unrelated_postings() {
     assert_eq!(status(&store).unwrap().lexical_watermark, revision);
     drop(index);
     let index = Index::open(&config, &store).await.unwrap();
-    for (name, missing) in [("key_idx", 0), ("scope_idx", 1), ("body_idx", 1)] {
+    assert_eq!(index.table.version().await.unwrap(), version);
+    for name in ["key_idx", "scope_idx", "body_idx"] {
         assert_eq!(
             index
                 .table
@@ -3004,13 +3086,21 @@ async fn segmented_lexical_tail_does_not_read_unrelated_postings() {
                 .unwrap()
                 .unwrap()
                 .num_unindexed_rows,
-            missing
+            1
         );
     }
+    assert_eq!(
+        index
+            .keyword("distinctword1536", &scope(), 5)
+            .await
+            .unwrap(),
+        vec![("new-authority".into(), revision)]
+    );
     index
         .maintain_tables(None, false, &|| Ok(()))
         .await
         .unwrap();
+    assert_eq!(index.table.version().await.unwrap(), version + 1);
     drop(index);
     let index = Index::open(&config, &store).await.unwrap();
     for name in ["key_idx", "scope_idx", "body_idx"] {
@@ -3040,12 +3130,60 @@ async fn segmented_lexical_tail_does_not_read_unrelated_postings() {
         .await
         .unwrap();
     append_lexical_fragment(&index, 3074, &scope()).await;
+    // Older writers could stop after publishing only the key column.
+    {
+        use lance::index::DatasetIndexInternalExt;
+        use lance_index::scalar::{BuiltinIndexType, ScalarIndexParams};
+        let mut dataset = (*index.table.dataset().unwrap().get().await.unwrap()).clone();
+        let tail = dataset.unindexed_fragments("key_idx").await.unwrap();
+        assert_eq!(tail.len(), 1);
+        let id = u32::try_from(tail[0].id).unwrap();
+        let params = ScalarIndexParams::for_builtin(BuiltinIndexType::BTree);
+        let segment = dataset
+            .create_index_builder(&["key"], lance_index::IndexType::BTree, &params)
+            .name("key_idx".to_owned())
+            .replace(true)
+            .fragments(vec![id])
+            .execute_uncommitted()
+            .await
+            .unwrap();
+        dataset
+            .commit_existing_index_segments("key_idx", "key", vec![segment])
+            .await
+            .unwrap();
+    }
+    drop(index);
+    let index = Index::open(&config, &store).await.unwrap();
+    for (name, missing) in [("key_idx", 0), ("scope_idx", 1), ("body_idx", 1)] {
+        assert_eq!(
+            index
+                .table
+                .index_stats(name)
+                .await
+                .unwrap()
+                .unwrap()
+                .num_unindexed_rows,
+            missing
+        );
+    }
     index
         .maintain_tables(None, false, &|| Ok(()))
         .await
         .unwrap();
     drop(index);
     let index = Index::open(&config, &store).await.unwrap();
+    for name in ["key_idx", "scope_idx", "body_idx"] {
+        assert_eq!(
+            index
+                .table
+                .index_stats(name)
+                .await
+                .unwrap()
+                .unwrap()
+                .num_unindexed_rows,
+            0
+        );
+    }
     for (term, id) in [("distinctword0", 1), ("distinctword1537", 3074)] {
         assert_eq!(
             index.keyword(term, &scope(), 5).await.unwrap(),
@@ -3498,6 +3636,23 @@ async fn cold_scoped_keyword_matches_native_global_bm25_across_segments() {
     assert_eq!(index.keyword(query, &own, 2).await.unwrap().len(), 2);
     assert_eq!(got.len(), 20);
     assert_native_bm25(&index, query, &key, &got).await;
+    // A different limit misses the ranking cache. Reuse counts, not scored rows.
+    let single = index.keyword("spruce", &own, 20).await.unwrap();
+    assert_eq!(single.len(), 20);
+    #[cfg(target_os = "linux")]
+    let counted = body_reader_counts(&index, &fixture.0, b"_invert.lance").await;
+    let wider = index.keyword("spruce", &own, 21).await.unwrap();
+    #[cfg(target_os = "linux")]
+    assert_eq!(
+        counted(),
+        (5, 5, 6),
+        "one scoring reader per matching segment"
+    );
+    assert_eq!(wider.len(), 21);
+    assert_native_bm25(&index, "spruce", &key, &wider).await;
+    let other = index.keyword("spruce", &foreign, 20).await.unwrap();
+    assert_eq!(other.len(), 10);
+    assert!(other.iter().all(|(_, rev)| rev / 512 == 2));
     assert!(
         index
             .keyword("unknownword", &own, 20)
@@ -3641,6 +3796,16 @@ async fn cold_scoped_keyword_matches_native_global_bm25_across_segments() {
     let current = index.keyword(query, &own, 20).await.unwrap();
     assert!(!current.contains(retracted));
     assert_native_bm25(&index, query, &key, &current).await;
+    let warm = index.keyword("spruce", &own, 20).await.unwrap();
+    index
+        .table
+        .delete(&format!("revision = {}", warm[0].1))
+        .await
+        .unwrap();
+    let rescored = index.keyword("spruce", &own, 20).await.unwrap();
+    assert_eq!(rescored.len(), 20);
+    assert!(!rescored.contains(&warm[0]));
+    assert_native_bm25(&index, "spruce", &key, &rescored).await;
     // A legacy table without scope index details keeps the normal native query path.
     index.table.drop_index("scope_idx").await.unwrap();
     assert!(

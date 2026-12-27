@@ -17,7 +17,7 @@ sha2 = "0.11.1"
 crc32fast = "1.5.3"
 rustix = { version = "1.1.6", features = ["process", "fs", "net"] }
 # SurrealKV 1.0.0 with upstream #519 and a dedicated level merge worker.
-surrealkv = { git = "https://github.com/RyderFreeman4Logos/akasha-otsuge.git", rev = "1f8ed2f7d89a9edd57876aaf98d5d7de15e938e2" }
+surrealkv = { git = "https://github.com/RyderFreeman4Logos/akasha-otsuge.git", rev = "a543ffc8e966158b91dc1b616eb0706b5926850a" }
 tokio = { version = "1.54.1", features = ["rt", "sync", "time", "net", "io-util", "signal", "macros", "process"] }
 toml = "1.1.8"
 url = { version = "2.5.8", features = ["serde"] }
@@ -42,9 +42,9 @@ tokio = { version = "1.54.1", features = ["macros", "rt", "test-util"] }
 
 [patch.crates-io]
 # Read scoped wide IVF FLAT vectors after applying the native row mask.
-lance = { git = "https://github.com/RyderFreeman4Logos/akasha-otsuge.git", rev = "34cfb73c058a22b21fe091eeba6ba154ba19bd17" }
+lance = { git = "https://github.com/RyderFreeman4Logos/akasha-otsuge.git", rev = "9ba7f45af5d5f5937eb9bdea997f04260d2042bf" }
 # Lance 13.0.0 with verified dictionary pages and bounded exact-term BM25 plans.
-lance-index = { git = "https://github.com/RyderFreeman4Logos/akasha-otsuge.git", rev = "b18c6276a11efb604f2a01acda6376b41660fe6b" }
+lance-index = { git = "https://github.com/RyderFreeman4Logos/akasha-otsuge.git", rev = "039e3c343342f2dbf9cb3bc654ea83d652e5144b" }
 
 [workspace]
 members = ["."]

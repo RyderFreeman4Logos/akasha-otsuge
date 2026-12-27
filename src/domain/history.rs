@@ -530,8 +530,8 @@ impl Domain<'_> {
                 };
                 let remember_members = remember_members && cached.is_none();
                 let keys = match cached {
-                    Some(keys) => keys,
-                    None => self.storage.head_keys(
+                    Some(keys) => keys.into_iter().map(|key| (key, true)).collect(),
+                    None => point.head_keys_at(
                         &start,
                         &end,
                         empty.through(&query, after).or(after),
@@ -542,8 +542,10 @@ impl Domain<'_> {
                 let mut items = Vec::new();
                 let mut examined = 0;
                 let mut bytes = 0;
-                for key in keys.iter().take(budget.limit) {
-                    if let Some(timed) = self.scoped_memory_at(key, scope, &point)?
+                // Future heads still spend the page budget and advance the cursor.
+                for (key, possible) in keys.iter().take(budget.limit) {
+                    if *possible
+                        && let Some(timed) = self.scoped_memory_at(key, scope, &point)?
                         && timed.memory.record.lifecycle == Lifecycle::Active
                     {
                         let size = serde_json::to_vec(&timed)?.len();
@@ -561,9 +563,9 @@ impl Domain<'_> {
                     }
                     examined += 1;
                 }
-                let next = (examined < keys.len()).then(|| keys[examined - 1].id.as_str());
+                let next = (examined < keys.len()).then(|| keys[examined - 1].0.id.as_str());
                 if items.is_empty() && examined > 0 {
-                    empty.record(&query, after, &keys[examined - 1].id);
+                    empty.record(&query, after, &keys[examined - 1].0.id);
                 }
                 if remember_members {
                     members.record(&query, after, &active, next);

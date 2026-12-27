@@ -725,38 +725,46 @@ fn vector_sync_batch(wide: bool, alternating: bool) {
         .block_on(async {
             if alternating {
                 use akasha_otsuge::storage::{RecordKey, RecordKind};
-                use sha2::{Digest, Sha256};
                 let config = super::extraction_tests::storage_config(&daemon);
                 let store = Storage::open(&config).await.unwrap();
                 assert!(built["result"]["vector"]["watermark"].as_u64().unwrap() >= 32);
-                for seq in 1..=32_u64 {
-                    let record = store
+                let completion = |kind: &str, seq: u64| {
+                    store
                         .current(&RecordKey {
                             kind: RecordKind::State,
-                            id: format!("search/completion/{generation}/{seq:020}"),
+                            id: format!("search/{kind}/{generation}/{seq:020}"),
                         })
                         .unwrap()
-                        .unwrap();
-                    let completion: Value = serde_json::from_str(&record.content).unwrap();
-                    assert_eq!(completion["seq"], seq);
-                    assert_eq!(completion["generation"], generation);
-                    if seq % 2 == 0 {
-                        let id = &names[(seq / 2 - 1) as usize];
-                        let key: String = Sha256::digest(id.as_bytes())
-                            .iter()
-                            .map(|byte| format!("{byte:02x}"))
-                            .collect();
-                        assert_eq!(completion["reason"], "processed");
-                        assert_eq!(
-                            completion["records"],
-                            serde_json::json!([
-                                {"key_hash": key, "revision": seq, "outcome": "indexed"}
-                            ])
-                        );
-                    } else {
-                        assert_eq!(completion["reason"], "not_required");
-                        assert_eq!(completion["records"], serde_json::json!([]));
+                };
+                let record = completion("completion-range", 1).unwrap();
+                let range: Value = serde_json::from_str(&record.content).unwrap();
+                assert_eq!(range["generation"], generation);
+                assert_eq!(range["first"], 1);
+                assert_eq!(range["last"], 32);
+                assert_eq!(range["empty"], "not_required");
+                let outcomes = range["outcomes_by_outbox_memory_order"].as_array().unwrap();
+                assert_eq!(outcomes.len(), 32);
+                for (offset, outcome) in outcomes.iter().enumerate() {
+                    let seq = offset as u64 + 1;
+                    assert!(completion("completion", seq).is_none());
+                    if seq > 1 {
+                        assert!(completion("completion-range", seq).is_none());
                     }
+                    let entry = store.outbox(seq).unwrap().unwrap();
+                    assert_eq!(entry.commit_seq, seq);
+                    let mut memories = entry
+                        .revisions
+                        .iter()
+                        .filter(|r| r.key.kind == RecordKind::Memory);
+                    if seq.is_multiple_of(2) {
+                        let revision = memories.next().unwrap();
+                        assert_eq!(revision.key.id, names[offset / 2]);
+                        assert_eq!(revision.commit_seq, seq);
+                        assert_eq!(outcome, &json!(["indexed"]));
+                    } else {
+                        assert_eq!(outcome, &json!([]));
+                    }
+                    assert!(memories.next().is_none());
                 }
                 store.close().await.unwrap();
             }

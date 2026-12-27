@@ -284,6 +284,7 @@ pub(super) async fn extend_segmented_tail(
         return Ok(());
     }
     let btree = ScalarIndexParams::for_builtin(BuiltinIndexType::BTree);
+    let mut groups = Vec::new();
     for (column, kind) in [
         ("key", IndexType::BTree),
         ("scope", IndexType::BTree),
@@ -341,9 +342,13 @@ pub(super) async fn extend_segmented_tail(
             &btree
         };
         let segment = build_segment(&mut dataset, column, kind, params, &name, ids).await?;
+        groups.push((name, column.to_owned(), vec![segment]));
+    }
+    // Publish the affected columns together so one tail writes one manifest.
+    if !groups.is_empty() {
         authorize()?;
         dataset
-            .commit_existing_index_segments(&name, column, vec![segment])
+            .commit_index_segment_groups(groups)
             .await
             .map_err(index_error)?;
         wrapper.update(dataset.clone());

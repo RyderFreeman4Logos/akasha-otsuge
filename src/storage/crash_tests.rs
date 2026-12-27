@@ -879,6 +879,20 @@ fn import_batches_disjoint_heads_without_splitting_a_commit() {
         Storage::import_archive(&target, &archive).await.unwrap();
         let restored = Storage::open(&target).await.unwrap();
         assert_eq!(restored.sequence().unwrap(), 3);
+        {
+            // Compare imported keys at the commit boundary, including the lookahead slot.
+            let point = restored.read_point(2).unwrap();
+            assert_eq!(
+                point.head_keys_at(&key(62), &key(65), None, 2).unwrap(),
+                [(key(62), true), (key(63), false), (key(64), true)]
+            );
+            assert_eq!(
+                point
+                    .head_keys_at(&key(62), &key(65), Some("63"), 2)
+                    .unwrap(),
+                [(key(64), false)]
+            );
+        }
         for (n, seq) in [(0, 1), (62, 2), (63, 3), (64, 3)] {
             assert!(restored.at(&key(n), seq - 1).unwrap().is_none());
             assert_eq!(restored.at(&key(n), seq).unwrap().unwrap().commit_seq, seq);

@@ -36,8 +36,11 @@ impl<'a> SyncMode<'a> {
         }
     }
 
-    pub(super) fn end(&self, before: u64, target: u64) -> u64 {
-        target.min(before.saturating_add(if self.bulk() { 2048 } else { 32 }))
+    pub(super) fn window(&self, before: u64, target: u64) -> (u64, CompletionLedger) {
+        let limit = if self.bulk() { 2048 } else { 32 };
+        let end = target.min(before.saturating_add(limit));
+        let range = self.bulk() || end - before == limit;
+        (end, CompletionLedger::new(range))
     }
 
     pub(super) async fn prepare_batch(

@@ -2988,7 +2988,7 @@ dependencies = [
 [[package]]
 name = "lance"
 version = "13.0.0"
-source = "git+https://github.com/RyderFreeman4Logos/akasha-otsuge.git?rev=34cfb73c058a22b21fe091eeba6ba154ba19bd17#34cfb73c058a22b21fe091eeba6ba154ba19bd17"
+source = "git+https://github.com/RyderFreeman4Logos/akasha-otsuge.git?rev=9ba7f45af5d5f5937eb9bdea997f04260d2042bf#9ba7f45af5d5f5937eb9bdea997f04260d2042bf"
 dependencies = [
  "arc-swap",
  "arrow",
@@ -3293,7 +3293,7 @@ dependencies = [
 [[package]]
 name = "lance-index"
 version = "13.0.0"
-source = "git+https://github.com/RyderFreeman4Logos/akasha-otsuge.git?rev=b18c6276a11efb604f2a01acda6376b41660fe6b#b18c6276a11efb604f2a01acda6376b41660fe6b"
+source = "git+https://github.com/RyderFreeman4Logos/akasha-otsuge.git?rev=039e3c343342f2dbf9cb3bc654ea83d652e5144b#039e3c343342f2dbf9cb3bc654ea83d652e5144b"
 dependencies = [
  "arc-swap",
  "arrow",
@@ -5563,7 +5563,7 @@ checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
 [[package]]
 name = "surrealkv"
 version = "1.0.0"
-source = "git+https://github.com/RyderFreeman4Logos/akasha-otsuge.git?rev=1f8ed2f7d89a9edd57876aaf98d5d7de15e938e2#1f8ed2f7d89a9edd57876aaf98d5d7de15e938e2"
+source = "git+https://github.com/RyderFreeman4Logos/akasha-otsuge.git?rev=a543ffc8e966158b91dc1b616eb0706b5926850a#a543ffc8e966158b91dc1b616eb0706b5926850a"
 dependencies = [
  "aes-gcm",
  "affinitypool",
@@ -5601,7 +5601,7 @@ dependencies = [
 [[package]]
 name = "surrealkv-compat-indxdb"
 version = "0.1.0"
-source = "git+https://github.com/RyderFreeman4Logos/akasha-otsuge.git?rev=1f8ed2f7d89a9edd57876aaf98d5d7de15e938e2#1f8ed2f7d89a9edd57876aaf98d5d7de15e938e2"
+source = "git+https://github.com/RyderFreeman4Logos/akasha-otsuge.git?rev=a543ffc8e966158b91dc1b616eb0706b5926850a#a543ffc8e966158b91dc1b616eb0706b5926850a"
 dependencies = [
  "js-sys",
  "thiserror 2.0.21",
@@ -5613,7 +5613,7 @@ dependencies = [
 [[package]]
 name = "surrealkv-compat-rocksdb"
 version = "0.1.0"
-source = "git+https://github.com/RyderFreeman4Logos/akasha-otsuge.git?rev=1f8ed2f7d89a9edd57876aaf98d5d7de15e938e2#1f8ed2f7d89a9edd57876aaf98d5d7de15e938e2"
+source = "git+https://github.com/RyderFreeman4Logos/akasha-otsuge.git?rev=a543ffc8e966158b91dc1b616eb0706b5926850a#a543ffc8e966158b91dc1b616eb0706b5926850a"
 dependencies = [
  "lz4_flex 0.12.2",
  "rustix",
@@ -5626,7 +5626,7 @@ dependencies = [
 [[package]]
 name = "surrealkv-compat-v1"
 version = "0.1.0"
-source = "git+https://github.com/RyderFreeman4Logos/akasha-otsuge.git?rev=1f8ed2f7d89a9edd57876aaf98d5d7de15e938e2#1f8ed2f7d89a9edd57876aaf98d5d7de15e938e2"
+source = "git+https://github.com/RyderFreeman4Logos/akasha-otsuge.git?rev=a543ffc8e966158b91dc1b616eb0706b5926850a#a543ffc8e966158b91dc1b616eb0706b5926850a"
 dependencies = [
  "crc32fast",
  "lz4_flex 0.12.2",
