@@ -5,13 +5,12 @@ import json
 import os
 import pathlib
 import selectors
-import subprocess
 import sys
-import tempfile
 import time
 
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / 'helix'))
-from run_case import digest, process_identity, publish
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2]))
+from spikes.helix.check_generation_workload import diagnostic_database, direct_child
+from spikes.helix.run_case import digest, process_identity, publish
 
 
 def main():
@@ -22,14 +21,14 @@ def main():
     output.mkdir(mode=0o700)
     (output / 'OWNER').write_text('akasha-otsuge MVP-003 fallback search receipts\n')
     records, started = [], time.monotonic()
-    with tempfile.TemporaryDirectory(prefix='akasha-fallback-search-') as temporary:
-        root = pathlib.Path(temporary)
+    units = []
+    with diagnostic_database(output, units, prefix='akasha-fallback-search-') as root:
         (root / 'OWNER').write_text('akasha-otsuge MVP-003 owned corpus import and database\n')
         database, source, manifest, request = [root / n for n in ('database', 'source.jsonl', 'manifest.json', 'request.json')]
         publish(output / 'admission.json', dict(binary_sha256=digest(binary),
             harness_sha256=digest(pathlib.Path(__file__)), controller=process_identity(os.getpid()),
             legacy_binary_sha256=digest(legacy) if legacy else None,
-            temporary_root=temporary, scope='1057 synthetic corpus records; excluded from full-scale accounting'))
+            temporary_root=str(root), scope='1057 synthetic corpus records; excluded from full-scale accounting'))
         sha, size, body_size = hashlib.sha256(), 0, 0
         with source.open('xb') as stream:
             for i in range(1057):
@@ -51,15 +50,13 @@ def main():
             env.pop('AKASHA_SPIKE_DISK_RESERVE_BYTES', None)
             env.update(overrides or {})
             with (output / (name + '.stdout')).open('xb') as stdout:
-                child = subprocess.Popen(command, stdout=stdout, stderr=subprocess.PIPE,
-                    env=env)
-                identity, prefix = process_identity(child.pid), b''
-                record = dict(command=command, child=identity, phase='running',
-                    request=json.loads(request.read_text()) if arguments[0] == '--generation' else None,
-                    kill=kill, expected_error=error, config_overrides=overrides)
-                records.append(record)
-                publish(output / 'commands.json', records)
-                try:
+                with direct_child(units, command, stdout=stdout, env=env) as child:
+                    identity, prefix = process_identity(child.pid), b''
+                    record = dict(command=command, child=identity, phase='running',
+                        request=json.loads(request.read_text()) if arguments[0] == '--generation' else None,
+                        kill=kill, expected_error=error, config_overrides=overrides)
+                    records.append(record)
+                    publish(output / 'commands.json', records)
                     if kill:
                         with selectors.DefaultSelector() as selector:
                             selector.register(child.stderr, selectors.EVENT_READ)
@@ -81,10 +78,6 @@ def main():
                     assert child.returncode == (-9 if kill else 1 if error else 0), (name, tail[-2000:])
                     if error:
                         assert error.encode() in tail, (name, tail[-2000:])
-                finally:
-                    if child.poll() is None:
-                        child.kill()
-                    child.communicate(timeout=10)
             assert process_identity(child.pid) is None
             elapsed = time.monotonic() - started
             publish(output / 'progress.json', dict(phase=name, completed=len(records), total=total,
@@ -194,7 +187,7 @@ def main():
     publish(output / 'progress.json', dict(phase='completed', completed=total, total=total,
         elapsed_s=elapsed, rate_per_s=total/elapsed, eta_s=0))
     publish(output / 'result.json', dict(status='passed', checks=total, seconds=elapsed, records=records,
-        temporary_root_removed=not pathlib.Path(temporary).exists(),
+        temporary_root_removed=not root.exists(),
         artifact_sha256={str(p.relative_to(output)):digest(p) for p in output.iterdir() if p.is_file()},
         not_tested=['full corpus', 'ordinary concurrent changes', 'active generation switch', 'automatic quarantine in product', 'power loss']))
     print(json.dumps(dict(status='passed', checks=total, seconds=elapsed)))

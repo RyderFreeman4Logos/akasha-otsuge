@@ -5,13 +5,12 @@ import json
 import os
 import pathlib
 import sys
-import tempfile
 import time
 
-from check_real_search import run_native
-
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / 'helix'))
-from run_case import digest, process_identity, publish
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2]))
+from spikes.fallback.check_real_search import run_native
+from spikes.helix.check_generation_workload import diagnostic_database
+from spikes.helix.run_case import digest, process_identity, publish
 
 
 def main():
@@ -19,8 +18,8 @@ def main():
     output.mkdir(mode=0o700)
     (output / 'OWNER').write_text('akasha-otsuge MVP-003 legacy binding receipts\n')
     records, started, total = [], time.monotonic(), 15
-    with tempfile.TemporaryDirectory(prefix='akasha-legacy-binding-') as temporary:
-        root = pathlib.Path(temporary)
+    units = []
+    with diagnostic_database(output, units, prefix='akasha-legacy-binding-') as root:
         (root / 'OWNER').write_text('akasha-otsuge MVP-003 owned corpus import and database\n')
         database, source, manifest = [root / name for name in ['database', 'input.jsonl', 'manifest.json']]
         raw = (json.dumps(dict(key='original', body='original astronomy', partition='p0')) + '\n').encode()
@@ -32,14 +31,15 @@ def main():
             indexed_body_utf8_bytes=len('original astronomy'))))
         publish(output / 'admission.json', dict(binary_sha256=digest(binary), legacy_binary_sha256=digest(legacy),
             harness_sha256=digest(pathlib.Path(__file__)), helper_sha256=digest(pathlib.Path(__file__).with_name('check_real_search.py')),
-            controller=process_identity(os.getpid()), temporary_root=temporary, planned_commands=total))
+            controller=process_identity(os.getpid()), temporary_root=str(root), planned_commands=total))
 
         def invoke(executable, *args, error=None, reserve=False):
             previous = os.environ.pop('AKASHA_SPIKE_DISK_RESERVE_BYTES', None)
             try:
                 if reserve:
                     os.environ['AKASHA_SPIKE_DISK_RESERVE_BYTES'] = str(2**64 - 1)
-                stdout, stderr = run_native([str(executable), str(database), *map(str, args)], output, records)
+                stdout, stderr = run_native([str(executable), str(database), *map(str, args)], output, records,
+                                            units=units)
             finally:
                 os.environ.pop('AKASHA_SPIKE_DISK_RESERVE_BYTES', None)
                 if previous is not None:
@@ -78,7 +78,7 @@ def main():
         assert len(records) == total
     publish(output / 'result.json', dict(status='passed', commands=total, seconds=time.monotonic()-started,
         original_state_and_deadlines_preserved=True, rejected_binding_left_metadata_absent=True,
-        existing_read_and_reuse_allowed=True, temporary_root_removed=not pathlib.Path(temporary).exists(),
+        existing_read_and_reuse_allowed=True, temporary_root_removed=not root.exists(),
         artifact_sha256={p.name:digest(p) for p in output.iterdir() if p.is_file()}))
     print(json.dumps(dict(status='passed', commands=total, seconds=time.monotonic()-started)))
 

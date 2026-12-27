@@ -6,18 +6,35 @@ import signal
 import subprocess
 import time
 
+from spikes.helix.check_generation_workload import direct_child
 from spikes.helix.run_case import process_identity
 
 
-def run_command(units, command, expected, **options):
+def run_probe(units, command, *, timeout=180):
+    # A direct native failure is safe to clean up once the probe is reaped.
+    with direct_child(units, command, stdout=subprocess.PIPE, text=True) as child:
+        stdout, stderr = child.communicate(timeout=timeout)
+        return subprocess.CompletedProcess(command, child.returncode, stdout, stderr)
+
+
+def run_command(units, command, expected, *, timeout=180, refused_output=None, **options):
     # A lost controller may have left a service using this database.
     units.append(None)
     try:
-        result = subprocess.run(command, timeout=180, **options)
+        result = subprocess.run(command, timeout=timeout, **options)
     except (FileNotFoundError, PermissionError):
         units.pop()
         raise
     if result.returncode == expected:
+        # A failed generation can return the same code as a preflight refusal.
+        # The runner creates its output before it can start a service.
+        if refused_output is not None:
+            try:
+                refused_output.lstat()
+            except FileNotFoundError:
+                pass
+            else:
+                return result
         units.pop()
     return result
 
