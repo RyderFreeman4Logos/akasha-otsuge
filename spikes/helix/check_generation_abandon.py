@@ -26,9 +26,9 @@ def main():
         publish(output/'admission.json', dict(binary_sha256=digest(binary), temporary_root=str(root),
             source_sha256={str(p):digest(p) for p in [runner,reconcile,pathlib.Path(__file__),pathlib.Path(interruption.__file__)]}))
 
-        def run(name, args, success=True):
+        def run(name, args, success=True, *, direct=False):
             expected = 0 if success else 1
-            result = interruption.run_command(units, args, expected, capture_output=True, text=True)
+            result = interruption.run_command(units, args, expected, direct=direct, capture_output=True, text=True)
             (output/(name+'.log')).write_text(result.stdout+result.stderr)
             records.append(dict(name=name, command=args, exit=result.returncode))
             publish(output/'progress.json', dict(completed=len(records), total=12, phase=name, elapsed_s=time.monotonic()-started))
@@ -55,7 +55,8 @@ max_attempts = 1
 ''')
             return c
 
-        run('load', [str(binary), str(database), '--load', str(source/'input.jsonl'), str(source/'manifest.json')])
+        run('load', [str(binary), str(database), '--load', str(source/'input.jsonl'), str(source/'manifest.json')],
+            direct=True)
         begin = json.loads((source/'begin.json').read_text());begin['manifest'] = str(source/'manifest.json')
         run('begin', [sys.executable, str(runner), str(config('begin-run', begin))])
         conf = config('interrupted', dict(op='backfill', generation=1, waves=1, hold='after-backfill-commit'))
@@ -102,7 +103,8 @@ max_attempts = 1
         run('successor', [sys.executable,str(runner),str(successor)])
         run('completed-refused', [sys.executable,str(reconcile),str(output/'successor'),'--abandon','successor'], False)
         run('old-owner-refused', command, False)
-        count = json.loads(run('coverage', [str(binary),str(database),'MATCH (d:Derived1Text) RETURN count(d)']).splitlines()[-1])
+        result = run('coverage', [str(binary),str(database),'MATCH (d:Derived1Text) RETURN count(d)'], direct=True)
+        count = json.loads(result.splitlines()[-1])
         assert count['rows'] == [[8]] and len(records) == 12
     publish(output/'result.json', dict(status='passed', records=records, seconds=time.monotonic()-started,
         retained_artifacts_unchanged=True, native_effect_rows=8, temporary_database_removed=True, not_tested=['full corpus','power loss']))

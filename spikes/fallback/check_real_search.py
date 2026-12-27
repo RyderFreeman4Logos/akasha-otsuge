@@ -11,8 +11,9 @@ import subprocess
 import sys
 import time
 
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / 'helix'))
-from run_case import digest, process_identity, publish
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2]))
+from spikes.helix.check_generation_workload import direct_child
+from spikes.helix.run_case import digest, process_identity, publish
 
 
 def selected_queries(population, documents):
@@ -38,25 +39,23 @@ def selected_queries(population, documents):
     return selected
 
 
-def run_native(command, output, records, timeout=180, retain_stdout=True):
+def run_native(command, output, records, timeout=180, retain_stdout=True, *, units=None, owner=None):
     name = f'{len(records):03d}'
-    child = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-        env={**os.environ, 'AKASHA_SPIKE_PROFILE':'low', 'LANCE_CPU_THREADS':'2'})
-    record = dict(command=command, child=process_identity(child.pid), phase='running')
-    records.append(record)
-    publish(output / 'commands.json', records)
-    started, timed_out = time.monotonic(), False
-    try:
+    # Real corpus probes must retain the owner's flock if their controller exits first.
+    inherited = () if owner is None else (owner.fileno(),)
+    env = {**os.environ, 'AKASHA_SPIKE_PROFILE':'low', 'LANCE_CPU_THREADS':'2'}
+    with direct_child([] if units is None else units, command, stdout=subprocess.PIPE,
+                      env=env, pass_fds=inherited) as child:
+        record = dict(command=command, child=process_identity(child.pid), phase='running')
+        records.append(record)
+        publish(output / 'commands.json', records)
+        started, timed_out = time.monotonic(), False
         try:
             stdout, stderr = child.communicate(timeout=timeout)
         except subprocess.TimeoutExpired:
             timed_out = True
             child.kill()
             stdout, stderr = child.communicate(timeout=10)
-    finally:
-        if child.poll() is None:
-            child.kill()
-            child.communicate(timeout=10)
     (output / (name + '.stderr')).write_bytes(stderr)
     if retain_stdout:
         (output / (name + '.stdout')).write_bytes(stdout)
@@ -98,7 +97,7 @@ def main():
     def invoke(*args):
         command = [str(binary), str(database), *map(str, args)]
         # Source bodies stay in authority; compact replies and failures retain raw output.
-        stdout, stderr = run_native(command, output, records, retain_stdout=args[0] != 'corpus-get')
+        stdout, stderr = run_native(command, output, records, retain_stdout=args[0] != 'corpus-get', owner=owner)
         record = records[-1]
         assert not record['timed_out'] and record['exit'] == 0, record
         assert process_identity(record['child']['pid']) is None, record

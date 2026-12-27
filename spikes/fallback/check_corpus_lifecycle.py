@@ -10,8 +10,9 @@ import struct
 import sys
 import time
 
-from check_real_search import run_native
-from run_case import digest, generation_id, process_identity, publish
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2]))
+from spikes.fallback.check_real_search import run_native
+from spikes.helix.run_case import digest, generation_id, process_identity, publish
 
 
 def body_hash(body):
@@ -122,7 +123,7 @@ def main():
             return json.loads(reply_path.read_text())
         if channel != 'corpus-get':
             publish(request_path, request)
-        stdout, stderr = run_native([str(binary), str(database), *command_args], output, records)
+        stdout, stderr = run_native([str(binary), str(database), *command_args], output, records, owner=lock)
         assert records[-1]['exit'] == 0 and not records[-1]['timed_out'], (label, stderr[-2000:])
         result = json.loads(stdout)
         publish(reply_path, result)

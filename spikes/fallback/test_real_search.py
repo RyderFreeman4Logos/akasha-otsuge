@@ -6,7 +6,8 @@ import sys
 import tempfile
 import unittest
 
-from check_real_search import selected_queries, run_native
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2]))
+from spikes.fallback.check_real_search import selected_queries, run_native
 
 
 class ExactPopulation(unittest.TestCase):

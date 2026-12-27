@@ -5,11 +5,13 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from spikes.helix import check_generation_abandon as abandon
 from spikes.helix import check_generation_runner as runner
 from spikes.helix import check_generation_workload as workload
+from spikes.helix import check_index_abort as abort
+from spikes.helix import check_oracle_runner as oracle
 from spikes.helix import generation_interruption as interruption
 
 
@@ -115,6 +117,142 @@ class GenerationInterruption(unittest.TestCase):
                 self.assertTrue(root.is_dir())
                 self.assertFalse(receipt['removed'])
 
+    def test_reaped_load_error_preserves_logs_and_releases_partial_import(self):
+        source = self.samples.parent
+        self.enterContext(patch.dict(os.environ, AKASHA_SCRATCH_ROOT=str(source / 'scratch')))
+        guard = self.enterContext(patch.object(workload.scratch, 'guard_consumers', return_value=set()))
+        for driver in (runner, abandon):
+            output = source / driver.__name__
+            argv = [driver.__file__, __file__, str(source), str(output)]
+
+            def fail_load(command, **options):
+                self.assertEqual(command[2], '--load')
+                self.assertEqual(options['timeout'], 180)
+                database = Path(command[1])
+                database.mkdir()
+                (database / 'partial').write_text('partial import')
+                if driver is runner:
+                    self.assertEqual(options['stderr'], subprocess.STDOUT)
+                    options['stdout'].write('progress\nfailed\n')
+                    return subprocess.CompletedProcess(command, 1)
+                return subprocess.CompletedProcess(command, 1, 'progress\n', 'failed\n')
+
+            guard.reset_mock()
+            self.show.side_effect = fail_load
+            with self.subTest(driver=driver.__name__), patch.object(sys, 'argv', argv):
+                with self.assertRaises(AssertionError) as raised:
+                    driver.main()
+                self.assertEqual(raised.exception.args, ('load',) if driver is runner else (('load', 'failed\n'),))
+                self.assertEqual((output / 'load.log').read_text(), 'progress\nfailed\n')
+                receipt = json.loads((output / 'cleanup.json').read_text())
+                self.assertTrue(receipt['removed'] and receipt['removal_persistence_confirmed'])
+                self.assertFalse(Path(receipt['path']).exists())
+                self.assertFalse((output / 'result.json').exists())
+                guard.assert_called_once()
+
+    def test_oracle_and_abort_require_confirmed_controller_exit(self):
+        source = self.samples.parent
+        self.write(self.worker)
+        self.enterContext(patch.dict(os.environ, AKASHA_SCRATCH_ROOT=str(source / 'scratch')))
+        guard = self.enterContext(patch.object(workload.scratch, 'guard_consumers', return_value=set()))
+        probe = self.enterContext(patch.object(subprocess, 'Popen'))
+        # Probe and interpreter paths may coincide. The call site decides which can launch a service.
+        self.enterContext(patch.object(sys, 'executable', str(Path(__file__).resolve())))
+        self.enterContext(patch('builtins.print'))
+        for driver, backend, timeout in [(oracle, 'helix', 300), (oracle, 'fallback', 300), (abort, 'abort', 180)]:
+            for case in ['load-failed', 'timeout', 'failed', 'admitted-invalid', 'signaled-invalid', 'passed']:
+                output = source / (backend + '-' + case)
+                argv = [driver.__file__, __file__, str(source), str(output)]
+                if driver is abort:
+                    argv.insert(2, runner.__file__)
+                else:
+                    argv.append(backend)
+
+                def spawn(command, **options):
+                    self.assertNotEqual(Path(command[1]).name, 'run_generation.py')
+
+                    def reply(code=0, data=None, error=''):
+                        child = Mock(returncode=code)
+                        child.poll.return_value = code
+                        child.communicate.return_value = json.dumps(data), error
+                        return child
+
+                    if command[2] == '--load':
+                        Path(command[1]).mkdir()
+                        if case == 'load-failed':
+                            (Path(command[1]) / 'partial').write_text('partial import')
+                            return reply(1, error='native load failed')
+                    if command[2] == '--generation':
+                        blocked = dict(operation=dict(status='blocked', operation_id='11111111-1111-1111-1111-111111111111'))
+                        return reply(1, error='INDEX_PROGRESS:' + json.dumps(blocked))
+                    if command[2] == '--abort-index':
+                        return reply(1)
+                    if command[2] == '--oracle-verify-text':
+                        if command[-1] != 'post-index-r1':
+                            return reply(1, error='invalid verification identity')
+                        return reply(data=dict(operation='--oracle-verify-text-post-index-r1', deadline_unix_ms=1))
+                    return reply(data=dict(rows=[[8 if driver is abort else 2048]], commit_seq=2048))
+
+                def run(command, **options):
+                    self.assertEqual(Path(command[1]).name, 'run_generation.py')
+                    self.assertEqual(options['timeout'], timeout)
+
+                    def reply(code=0, error=''):
+                        return subprocess.CompletedProcess(command, code, '', error)
+
+                    name = Path(command[2]).stem
+                    request = json.loads((output / (name + '.json')).read_text())
+                    target = output / name
+                    if name.startswith('invalid-') or request.get('operation_id') == 'invalid':
+                        if case == 'admitted-invalid':
+                            target.mkdir()
+                        return reply(-9 if case == 'signaled-invalid' else 1, error='invalid verification identity')
+                    if '--resume' in command:
+                        return reply()
+                    target.mkdir()
+                    if case == 'timeout':
+                        raise subprocess.TimeoutExpired(command, timeout)
+                    if case == 'failed':
+                        return reply(1, error='failed after admission')
+                    database = Path(json.loads((output / 'admission.json').read_text())['temporary_root']) / 'database'
+                    (target / 'state.json').write_text(json.dumps(dict(attempts=[self.attempt])))
+                    if name == 'seed':
+                        checkpoint = dict(completed=2048, total=2048, pid=42, start_ticks='111')
+                        (database / 'oracle-seed-text-2048.json').write_text(json.dumps(checkpoint))
+                    if name in {'verify', 'identified-controller'}:
+                        identity = '-' + request['verification_id'] if 'verification_id' in request else ''
+                        (database / f'oracle-verify-text{identity}-2048.json').write_text('{"completed":4096,"total":4096}')
+                    if name == 'abort':
+                        (database / 'index-abort-progress.json').write_text('{"status":{"operation":{"status":"aborted"}}}')
+                    return reply()
+
+                guard.reset_mock()
+                probe.side_effect = spawn
+                self.show.side_effect = run
+                with self.subTest(backend=backend, case=case), patch.object(sys, 'argv', argv):
+                    passed = case == 'passed'
+                    if passed:
+                        driver.main()
+                        guard.assert_called_once()
+                    elif case == 'load-failed':
+                        with self.assertRaisesRegex(AssertionError, 'native load failed') as raised:
+                            driver.main()
+                        self.assertEqual(raised.exception.args, (('load', 'native load failed'),))
+                        self.assertIn('native load failed', (output / 'load.log').read_text())
+                        guard.assert_called_once()
+                    else:
+                        with self.assertRaises(subprocess.TimeoutExpired if case == 'timeout' else AssertionError) as raised:
+                            driver.main()
+                        self.assertIn('launcher exit unknown', raised.exception.__notes__[-1])
+                        guard.assert_not_called()
+                    receipt = json.loads((output / 'cleanup.json').read_text())
+                    removed = passed or case == 'load-failed'
+                    self.assertEqual(receipt['removed'], removed)
+                    self.assertEqual(receipt['removal_persistence_confirmed'], removed)
+                    self.assertEqual(Path(receipt['path']).exists(), not removed)
+                    self.assertEqual((Path(receipt['path']) / 'database').exists(), not removed)
+                    self.assertEqual((output / 'result.json').exists(), passed)
+
     def test_abandonment_cleanup_requires_a_confirmed_interruption(self):
         source = self.samples.parent
         (source / 'begin.json').write_text('{}')
@@ -124,11 +262,12 @@ class GenerationInterruption(unittest.TestCase):
         self.enterContext(patch('builtins.print'))
         process = self.enterContext(patch.object(subprocess, 'Popen')).return_value
         process.wait.return_value = process.poll.return_value = -9
-        for passed in [False, True]:
-            output = source / str(passed)
+        for case in ['interrupted', 'coverage-failed', 'passed']:
+            confirmed = case != 'interrupted'
+            output = source / case
             argv = [abandon.__file__, __file__, str(source), str(output)]
-            self.write(self.start, self.worker, self.native, *([self.exit] if passed else []))
-            codes = iter([0, 0, 1, 1, 1, 0, 0, 1, 0, 1, 1, 0])
+            self.write(self.start, self.worker, self.native, *([self.exit] if confirmed else []))
+            codes = iter([0, 0, 1, 1, 1, 0, 0, 1, 0, 1, 1, int(case == 'coverage-failed')])
 
             def run(command, **options):
                 if command[0] == 'systemctl':
@@ -143,14 +282,18 @@ class GenerationInterruption(unittest.TestCase):
                 return subprocess.CompletedProcess(command, next(codes), reply, '')
 
             self.show.side_effect = run
-            with self.subTest(passed=passed), patch.object(sys, 'argv', argv):
-                if passed:
+            with self.subTest(case=case), patch.object(sys, 'argv', argv):
+                if case == 'passed':
                     abandon.main()
+                elif case == 'coverage-failed':
+                    with self.assertRaisesRegex(AssertionError, 'coverage'):
+                        abandon.main()
                 else:
                     with self.assertRaisesRegex(ValueError, 'receipt') as raised:
                         abandon.main()
                     self.assertIn('generation service stop failed', raised.exception.__notes__[0])
                 receipt = json.loads((output / 'cleanup.json').read_text())
-                self.assertEqual(receipt['removed'], passed)
-                self.assertEqual((Path(receipt['path']) / 'database').exists(), not passed)
-                self.assertEqual((output / 'result.json').exists(), passed)
+                self.assertEqual(receipt['removed'], confirmed)
+                self.assertEqual(receipt['removal_persistence_confirmed'], confirmed)
+                self.assertEqual((Path(receipt['path']) / 'database').exists(), not confirmed)
+                self.assertEqual((output / 'result.json').exists(), case == 'passed')

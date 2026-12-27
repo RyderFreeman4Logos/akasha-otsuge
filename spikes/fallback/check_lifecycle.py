@@ -7,11 +7,11 @@ import pathlib
 import selectors
 import subprocess
 import sys
-import tempfile
 import time
 
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / 'helix'))
-from run_case import digest, process_identity, publish
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2]))
+from spikes.helix.check_generation_workload import diagnostic_database, direct_child
+from spikes.helix.run_case import digest, process_identity, publish
 
 
 def main():
@@ -212,8 +212,9 @@ def main():
         query(lambda r:r==snapshots['text'],generation=2,text=True)
         query(lambda r:r==snapshots['vector'],generation=2,row=1)
     records, started = [], time.monotonic()
-    with tempfile.TemporaryDirectory(prefix='akasha-fallback-lifecycle-') as temporary:
-        root=pathlib.Path(temporary);database=root/'database';request=root/'request.json'
+    units=[]
+    with diagnostic_database(output, units, prefix='akasha-fallback-lifecycle-') as root:
+        database=root/'database';request=root/'request.json'
         (root/'OWNER').write_text('akasha-otsuge MVP-003 owned corpus import and database\n')
         documents=[dict(key='baseline',body='baseline content',partition='p7'),*rows]
         raw=b''.join((json.dumps(row,separators=(',',':'))+'\n').encode() for row in documents)
@@ -223,7 +224,7 @@ def main():
             corpus=dict(documents=len(documents),vectors=len(rows),prepared_bytes=len(raw),
                 prepared_sha256=hashlib.sha256(raw).hexdigest(),indexed_body_utf8_bytes=sum(len(row['body'].encode()) for row in documents),
                 inputs=[dict(file='vectors-00000.parquet',repository='Qdrant/dbpedia-entities-openai3-text-embedding-3-large-1536-1M',revision='4a9731217921bc476a0f03544f11f22ae4903fa5')])))
-        publish(output/'admission.json',dict(binary_sha256=digest(binary),source_sha256=digest(source),harness_sha256=digest(__file__),temporary_root=temporary,controller=process_identity(os.getpid()),planned_commands=len(steps)))
+        publish(output/'admission.json',dict(binary_sha256=digest(binary),source_sha256=digest(source),harness_sha256=digest(__file__),temporary_root=str(root),controller=process_identity(os.getpid()),planned_commands=len(steps)))
         for channel, value, check, error, kill, overrides in steps:
             name=f'{len(records):03d}';publish(request,value)
             args=['--load',str(root/'input.jsonl'),str(root/'manifest.json')] if channel=='load' else ['--'+channel,str(request)]
@@ -232,9 +233,8 @@ def main():
             env.update(overrides or {})
             protected={str(p.relative_to(database)):digest(p) for p in (database/'derived').rglob('*') if p.is_file()} if error and value.get('op') in {'prune_versions','retire_generation'} else None
             retained={str(p.relative_to(database)):digest(p) for p in (database/'derived').rglob('*') if p.is_file() and not p.relative_to(database/'derived').parts[0].startswith(f"g{value['generation']}_")} if value.get('op')=='retire_generation' else None
-            child=subprocess.Popen(command,stdout=subprocess.PIPE,stderr=subprocess.PIPE,env=env)
-            identity,prefix=process_identity(child.pid),b''
-            try:
+            with direct_child(units, command, stdout=subprocess.PIPE, env=env) as child:
+                identity,prefix=process_identity(child.pid),b''
                 if kill:
                     with selectors.DefaultSelector() as selector:
                         selector.register(child.stderr,selectors.EVENT_READ);until=time.monotonic()+180
@@ -246,12 +246,9 @@ def main():
                         else:raise TimeoutError(kill)
                     if kill in {'before-prune','before-retire'}:
                         before={str(p.relative_to(database)):digest(p) for p in (database/'derived').rglob('*') if p.is_file()}
-                        contender=subprocess.Popen(command,stdout=subprocess.PIPE,stderr=subprocess.PIPE,env=env)
-                        contender_identity=process_identity(contender.pid)
-                        try:
+                        with direct_child(units, command, stdout=subprocess.PIPE, env=env) as contender:
+                            contender_identity=process_identity(contender.pid)
                             other_out,other_err=contender.communicate(timeout=30)
-                        finally:
-                            if contender.poll() is None:contender.kill();contender.communicate(timeout=10)
                         (output/(kill+'-contender.stdout')).write_bytes(other_out)
                         (output/(kill+'-contender.stderr')).write_bytes(other_err)
                         assert contender.returncode==1 and b'already locked by another process' in other_err
@@ -283,15 +280,12 @@ def main():
                     progress=json.loads((database/f"generation-{value['generation']}-catch-up.json").read_text())
                     assert progress['completed']>progress['completed_at_start']
                     assert abs(progress['rate_per_s']-(progress['completed']-progress['completed_at_start'])/progress['elapsed_s'])<1e-6
-            finally:
-                if child.poll() is None:child.kill()
-                child.communicate(timeout=10)
             assert process_identity(child.pid) is None
             records.append(dict(command=command,request=value,child=identity,exit=child.returncode,error=error,kill=kill,
                 fts_environment={key:env[key] for key in ['LANCE_FTS_NUM_SHARDS','LANCE_FTS_PARTITION_SIZE']}))
             elapsed=time.monotonic()-started
             publish(output/'progress.json',dict(completed=len(records),total=len(steps),elapsed_s=elapsed,rate_per_s=len(records)/elapsed,eta_s=(len(steps)-len(records))*elapsed/len(records)))
-    publish(output/'result.json',dict(status='passed',records=records,contenders=contenders,checks=len(records),seconds=time.monotonic()-started,temporary_root_removed=not pathlib.Path(temporary).exists(),artifact_sha256={p.name:digest(p) for p in output.iterdir() if p.is_file()},not_proven=['full corpus','concurrent reindex workload','power loss']))
+    publish(output/'result.json',dict(status='passed',records=records,contenders=contenders,checks=len(records),seconds=time.monotonic()-started,temporary_root_removed=not root.exists(),artifact_sha256={p.name:digest(p) for p in output.iterdir() if p.is_file()},not_proven=['full corpus','concurrent reindex workload','power loss']))
     print(json.dumps(dict(status='passed',checks=len(records),seconds=time.monotonic()-started)))
 
 
