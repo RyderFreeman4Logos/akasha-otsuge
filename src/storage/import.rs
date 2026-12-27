@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Read};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
@@ -5,7 +6,7 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use surrealkv::Durability;
+use surrealkv::{Durability, Transaction};
 
 use super::archive::{ArchiveCommit, ArchiveFile, ArchiveManifest};
 use super::import_publish::{Replacement, Root};
@@ -385,6 +386,8 @@ impl Storage {
         let mut previous_request = None;
         let mut count = 0_u64;
         let mut revision_count = 0_u64;
+        let mut tx = self.tree.begin()?;
+        let (mut staged, mut bytes) = (0, 0);
         loop {
             let mut line = Vec::new();
             (&mut commits.file)
@@ -465,17 +468,26 @@ impl Storage {
             if let Some((old, boundary)) = common
                 && seq <= boundary
             {
-                old.stage_import(&entry, &request, true)
-                    .await
-                    .map_err(|e| {
+                Self::stage_import(&mut old.tree.begin()?, &entry, &request, true).map_err(
+                    |e| {
                         if e.code == "INVALID_ARCHIVE" {
                             StorageError::new("IMPORT_CONFLICT")
                         } else {
                             e
                         }
-                    })?;
+                    },
+                )?;
             }
-            self.stage_import(&entry, &request, existing).await?;
+            // Bound uncommitted writes by the same limits as a single request.
+            if staged + references.len() > 64 || bytes + total > super::MIB as u64 {
+                Self::flush_import(tx).await?;
+                tx = self.tree.begin()?;
+                (staged, bytes) = (0, 0);
+            }
+            if Self::stage_import(&mut tx, &entry, &request, existing)? {
+                staged += references.len();
+                bytes += total;
+            }
             count = count.checked_add(1).ok_or_else(invalid)?;
             revision_count = revision_count
                 .checked_add(references.len() as u64)
@@ -486,17 +498,27 @@ impl Storage {
         }
         commits.finish(&manifest.files["commits.jsonl"])?;
         blobs.finish(&manifest.files["blobs.bin"])?;
+        if staged != 0 {
+            Self::flush_import(tx).await?;
+        }
         Ok(())
     }
 
-    async fn stage_import(
-        &self,
+    async fn flush_import(mut tx: Transaction) -> Result<()> {
+        tx.set_durability(Durability::Immediate);
+        tx.commit().await?;
+        #[cfg(test)]
+        super::crash_tests::checkpoint("import-staged");
+        Ok(())
+    }
+
+    fn stage_import(
+        tx: &mut Transaction,
         entry: &ArchiveCommit,
         request: &CommitRequest,
         existing: bool,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let seq = entry.receipt.commit_seq;
-        let mut tx = self.tree.begin()?;
         let receipt_key = format!("receipt/{}", request.request_id);
         let receipt = serde_json::to_vec(&entry.receipt)?;
         let stored = tx.get(receipt_key.as_bytes())?;
@@ -527,7 +549,7 @@ impl Storage {
                 content_sha256: hash(change.content.as_bytes()),
             };
             if resumed {
-                if read_revision(&tx, &change.key, seq)? != Some(revision) {
+                if read_revision(tx, &change.key, seq)? != Some(revision) {
                     return Err(invalid());
                 }
             } else {
@@ -538,36 +560,52 @@ impl Storage {
             }
         }
         if !resumed {
-            tx.set_durability(Durability::Immediate);
             tx.set(receipt_key.as_bytes(), &receipt)?;
             tx.set(outbox_key.as_bytes(), &outbox)?;
             tx.set(clock_key.as_bytes(), &clock)?;
-            tx.commit().await?;
-            #[cfg(test)]
-            super::crash_tests::checkpoint("import-staged");
         }
-        Ok(())
+        Ok(!resumed)
     }
 
     async fn import_heads(&self, last: u64) -> Result<()> {
-        // Request-key order differs from commit order; rebuild timestamped heads in sequence.
-        for seq in self.sequence()?.checked_add(1).ok_or_else(invalid)?..=last {
-            let entry = self.outbox(seq)?.ok_or_else(invalid)?;
-            let mut tx = self.tree.begin()?;
+        async fn flush(mut tx: Transaction, through: u64) -> Result<()> {
             tx.set_durability(Durability::Immediate);
-            for reference in entry.revisions {
-                let revision = read_revision(&tx, &reference.key, seq)?.ok_or_else(invalid)?;
-                let previous = number(tx.get(reference.key.head().as_bytes())?)?;
-                if revision.previous != (previous != 0).then_some(previous) {
-                    return Err(invalid());
-                }
-                tx.set_at(reference.key.head().as_bytes(), &seq.to_be_bytes(), seq + 1)?;
-            }
-            tx.replace(super::SEQUENCE, &seq.to_be_bytes())?;
+            tx.replace(super::SEQUENCE, &through.to_be_bytes())?;
             tx.commit().await?;
             #[cfg(test)]
             super::crash_tests::checkpoint("import-head");
+            Ok(())
         }
-        Ok(())
+
+        // Request-key order differs from commit order; rebuild timestamped heads in sequence.
+        let first = self.sequence()?.checked_add(1).ok_or_else(invalid)?;
+        if first > last {
+            return Ok(());
+        }
+        let mut tx = self.tree.begin()?;
+        let mut keys = BTreeSet::new();
+        for seq in first..=last {
+            let entry = self.outbox(seq)?.ok_or_else(invalid)?;
+            // Keep each validated commit whole and never stage two versions of one head
+            // in a transaction. Its durable sequence advances with all heads in the batch.
+            if keys.len() + entry.revisions.len() > 64
+                || entry.revisions.iter().any(|r| keys.contains(&r.key))
+            {
+                flush(tx, seq - 1).await?;
+                tx = self.tree.begin()?;
+                keys.clear();
+            }
+            for reference in entry.revisions {
+                let revision = read_revision(&tx, &reference.key, seq)?.ok_or_else(invalid)?;
+                let head = reference.key.head();
+                let previous = number(tx.get(head.as_bytes())?)?;
+                if revision.previous != (previous != 0).then_some(previous) {
+                    return Err(invalid());
+                }
+                tx.set_at(head.as_bytes(), &seq.to_be_bytes(), seq + 1)?;
+                keys.insert(reference.key);
+            }
+        }
+        flush(tx, last).await
     }
 }
