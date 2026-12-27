@@ -485,8 +485,11 @@ scanner. Compile with `rustc --edition 2024 -O -C target-cpu=native` and run
 The preparation selects four queries per partition by a frozen hash order,
 verifies every source shard and scans all one million float32 vectors. It uses
 float64 accumulation, filters by the same partition and resolves ties by key.
-Per-shard conversion and exact-scan checkpoints support explicit reconciliation;
-temporary vector streams are deleted after the complete result is durable.
+Use `--resume` with the same inputs, code and configuration. Inspect any
+`.ann-unit-*` staging directory or unregistered file at the next shard's
+path before retrying. Preparation stops and preserves these files. Once
+the result is durable, cleanup removes only registered vector streams
+whose digests still match.
 The resulting `queries.json` can be passed to `--search-corpus`, which reports
 recall@20 separately from exact scope checks. On the 38,462-vector diagnostic,
 32 exact-reference ANN queries achieved recall@20 of 1.0; full-corpus measured

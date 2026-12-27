@@ -145,7 +145,7 @@ class PrepareAnnOracleTests(unittest.TestCase):
         self.table.iter_batches.assert_called_once()
         self.native.assert_not_called()
 
-    def test_completed_resume_preserves_staging_link_and_registered_units(self):
+    def test_completed_resume_removes_only_registered_units_after_staging_is_resolved(self):
         with self.assertRaisesRegex(RuntimeError, "exact cosine process failed"):
             oracle.main()
         state = json.loads(self.state.read_text())
@@ -159,6 +159,18 @@ class PrepareAnnOracleTests(unittest.TestCase):
         self.assertTrue(linked.samefile(self.second))
         self.assertEqual(self.first.read_bytes(), self.data)
         self.assertEqual(self.second.read_bytes(), self.data)
+        linked.unlink()
+        staging.rmdir()
+        foreign = self.output / "unit-2.bin"
+        foreign.write_bytes(self.data)
+        with patch("builtins.print"):
+            oracle.main()
+            oracle.main()
+        self.assertTrue(json.loads(self.state.read_text())["result"]["temporary_corpus_removed"])
+        self.assertFalse(self.first.exists())
+        self.assertFalse(self.second.exists())
+        self.assertEqual(foreign.read_bytes(), self.data)
+        self.native.assert_called_once()
 
     def test_racing_and_preexisting_unit_are_preserved(self):
         link = os.link
