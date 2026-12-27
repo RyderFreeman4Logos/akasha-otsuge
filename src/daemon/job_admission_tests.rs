@@ -38,7 +38,11 @@ async fn admission_reuses_queued_heads_until_claim() {
     assert_eq!(submit("second").await.unwrap_err().0, "RESOURCE_BUSY");
     assert_eq!(service.storage.head_hits().await, hits + 2);
     assert!(service.claim("first", 0).await.unwrap());
+    assert_eq!(service.storage.head_hits().await, hits + 3);
+    assert_eq!(service.job("first").unwrap().1.state, "running");
     assert_eq!(submit("second").await.unwrap()["state"], "queued");
+    service.cancel_job("first".into()).await.unwrap();
+    assert!(service.job("first").unwrap().1.cancel_requested);
     service.storage.close().await.unwrap();
 }
 
