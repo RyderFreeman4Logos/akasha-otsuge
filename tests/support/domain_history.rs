@@ -1059,6 +1059,7 @@ async fn recall_replays_known_format_two_engines_only() {
     for (revision, known) in [
         ("4338a790c8edc56ef5ea1e46157427af4815be3c", true),
         ("44b0e6c7e864866ce97714283abf1d4fdabb6c01", true),
+        ("1f8ed2f7d89a9edd57876aaf98d5d7de15e938e2", true),
         ("44b0e6c7e864866ce97714283abf1d4fdabb6c00", false),
     ] {
         // Recreate a prepared pair using the historical writer's engine stamp.

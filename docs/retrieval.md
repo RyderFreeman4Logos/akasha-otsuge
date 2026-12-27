@@ -179,6 +179,15 @@ It can include smaller existing segments within the same row and fragment
 limits, so repeated small writes can share a segment. It preserves the
 index's tokenizer and postings format. Tables with ambiguous coverage or
 unsupported index metadata use Lance's native maintenance path.
+For a segmented tail, the writer validates each affected column and publishes
+the key, scope and text segments together in one Lance version. If publication
+stops, a reader can still search the unindexed rows. A retry also handles gaps
+left by older writers that published one column at a time.
+
+For a bounded single-token query, the search cache can reuse document counts
+from unchanged segments without deleted fragments. The scorer still resolves
+term IDs and applies the current visibility mask and corpus statistics.
+
 The product creates address-based tables. If an externally created table uses
 stable row IDs and lacks coverage for multiple indexed columns, an explicit
 `index rebuild` reconstructs the candidate from authoritative records.
@@ -198,6 +207,11 @@ keeps single-file fragments covered by the vector index when they have no
 deletions or overlays. This avoids remapping an unchanged IVF segment on
 restart. Unindexed rows still go through tail indexing. After a vector write,
 normal compaction applies again.
+
+Maintenance and version cleanup use the same writer table. When a reader
+has reopened the same vector generation, cleanup refreshes that cached
+handle before removing older versions. A different model keeps its own
+handle. Lexical-only synchronization leaves the vector table alone.
 
 `index status` reports requested-generation progress, its model identity and
 dimension, any explicit `embedding_scopes`, the active vector

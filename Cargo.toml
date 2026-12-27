@@ -17,7 +17,7 @@ sha2 = "0.11.1"
 crc32fast = "1.5.3"
 rustix = { version = "1.1.6", features = ["process", "fs", "net"] }
 # SurrealKV 1.0.0 with upstream #519 and a dedicated level merge worker.
-surrealkv = { git = "https://github.com/RyderFreeman4Logos/akasha-otsuge.git", rev = "1f8ed2f7d89a9edd57876aaf98d5d7de15e938e2" }
+surrealkv = { git = "https://github.com/RyderFreeman4Logos/akasha-otsuge.git", rev = "a543ffc8e966158b91dc1b616eb0706b5926850a" }
 tokio = { version = "1.54.1", features = ["rt", "sync", "time", "net", "io-util", "signal", "macros", "process"] }
 toml = "1.1.8"
 url = { version = "2.5.8", features = ["serde"] }

@@ -2923,15 +2923,13 @@ impl Service {
             state: &'a str,
         }
 
-        let (_, ids) = Self::decode_active(self.storage.at(&active_key(), at)?)?;
+        let point = self.storage.read_point(at)?;
+        let (_, ids) = Self::decode_active(point.get(&active_key())?)?;
         let mut queued = 0;
         let mut queued_bytes = 0;
         let mut running = 0;
         for id in ids {
-            let row = self
-                .storage
-                .at(&job_key(&id), at)?
-                .ok_or(Error("JOB_CORRUPT"))?;
+            let row = point.get(&job_key(&id))?.ok_or(Error("JOB_CORRUPT"))?;
             let job: State = serde_json::from_str(&row.content)?;
             if job.id != id {
                 return Err(Error("JOB_CORRUPT"));

@@ -36,6 +36,9 @@ State's limit bounds examined memberships, not just emitted active rows. Future
 or retired memberships can produce an empty page **with a next cursor**; only a
 missing next cursor indicates the end of that range. Oversized first items return
 `RESULT_TOO_LARGE`, and callers needing a complete result must consume all pages.
+With the default key ordering, a page can skip an individual lookup when
+the only stored version of a head has a timestamp after the read point.
+The head still counts toward the page limit and advances the cursor.
 The store can skip contiguous membership keys that an earlier page already
 proved have no active members at the same scope and commit point. It retains
 up to 128 such ranges in memory for one query. Overlapping scans of the same

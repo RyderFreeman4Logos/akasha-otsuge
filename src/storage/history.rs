@@ -206,6 +206,42 @@ impl EmptyStateRanges {
 }
 
 impl RecordKey {
+    fn head_range(&self, end: &Self, after: Option<&str>) -> Result<(Vec<u8>, Vec<u8>)> {
+        check_id(&self.id)?;
+        check_id(&end.id)?;
+        if self.kind != end.kind || self.id.len() != end.id.len() || self.id >= end.id {
+            return Err(StorageError::new("INVALID_PAGE"));
+        }
+        let lower = if let Some(after) = after {
+            self.check_head_cursor(end, after)?;
+            let mut bytes = RecordKey {
+                kind: self.kind.clone(),
+                id: after.into(),
+            }
+            .head()
+            .into_bytes();
+            bytes.push(0);
+            bytes
+        } else {
+            self.head().into_bytes()
+        };
+        Ok((lower, end.head().into_bytes()))
+    }
+
+    fn decode_head(&self, key: &[u8], prefix_len: usize) -> Result<Self> {
+        let suffix = key
+            .get(prefix_len..)
+            .ok_or_else(|| StorageError::new("STORAGE_CORRUPT"))?;
+        let id = std::str::from_utf8(suffix).map_err(|_| StorageError::new("STORAGE_CORRUPT"))?;
+        if id.len() != self.id.len() {
+            return Err(StorageError::new("STORAGE_CORRUPT"));
+        }
+        Ok(Self {
+            kind: self.kind.clone(),
+            id: id.into(),
+        })
+    }
+
     pub(crate) fn check_head_cursor(&self, end: &Self, after: &str) -> Result<()> {
         if after.len() != self.id.len() || after < self.id.as_str() || after >= end.id.as_str() {
             return Err(StorageError::new("INVALID_CURSOR"));
@@ -314,41 +350,11 @@ impl Storage {
         after: Option<&str>,
         limit: usize,
     ) -> Result<Vec<RecordKey>> {
-        check_id(&start.id)?;
-        check_id(&end.id)?;
-        if start.kind != end.kind || start.id.len() != end.id.len() || start.id >= end.id {
-            return Err(StorageError::new("INVALID_PAGE"));
-        }
-        let lower = if let Some(after) = after {
-            start.check_head_cursor(end, after)?;
-            let mut bytes = RecordKey {
-                kind: start.kind.clone(),
-                id: after.into(),
-            }
-            .head()
-            .into_bytes();
-            bytes.push(0);
-            bytes
-        } else {
-            start.head().into_bytes()
-        };
+        let (lower, upper) = start.head_range(end, after)?;
         let prefix_len = start.head().len() - start.id.len();
-        self.keys(lower, end.head().into_bytes(), limit)?
+        self.keys(lower, upper, limit)?
             .into_iter()
-            .map(|key| {
-                let suffix = key
-                    .get(prefix_len..)
-                    .ok_or_else(|| StorageError::new("STORAGE_CORRUPT"))?;
-                let id = std::str::from_utf8(suffix)
-                    .map_err(|_| StorageError::new("STORAGE_CORRUPT"))?;
-                if id.len() != start.id.len() {
-                    return Err(StorageError::new("STORAGE_CORRUPT"));
-                }
-                Ok(RecordKey {
-                    kind: start.kind.clone(),
-                    id: id.into(),
-                })
-            })
+            .map(|key| start.decode_head(&key, prefix_len))
             .collect()
     }
 
@@ -406,13 +412,32 @@ impl Storage {
     }
 }
 
-/// One validated snapshot for a single page under the writer lease.
+/// One validated snapshot for a bounded read at a fixed commit point.
 pub(crate) struct ReadPoint {
     tx: Transaction,
     at: u64,
 }
 
 impl ReadPoint {
+    pub(crate) fn head_keys_at(
+        &self,
+        start: &RecordKey,
+        end: &RecordKey,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<(RecordKey, bool)>> {
+        let (lower, upper) = start.head_range(end, after)?;
+        if !(1..=64).contains(&limit) {
+            return Err(StorageError::new("INVALID_PAGE"));
+        }
+        let prefix_len = start.head().len() - start.id.len();
+        self.tx
+            .range_key_hints_at(lower, upper, self.at + 1, limit + 1)?
+            .into_iter()
+            .map(|(key, possible)| Ok((start.decode_head(&key, prefix_len)?, possible)))
+            .collect()
+    }
+
     pub(crate) fn get(&self, key: &RecordKey) -> Result<Option<Revision>> {
         check_id(&key.id)?;
         self.lookup(key)
