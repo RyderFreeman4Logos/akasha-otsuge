@@ -42,7 +42,7 @@ tokio = { version = "1.54.1", features = ["macros", "rt", "test-util"] }
 
 [patch.crates-io]
 # Read scoped wide IVF FLAT vectors after applying the native row mask.
-lance = { git = "https://github.com/RyderFreeman4Logos/akasha-otsuge.git", rev = "06baac605e540acb39955a7d6781838f1ce4af70" }
+lance = { git = "https://github.com/RyderFreeman4Logos/akasha-otsuge.git", rev = "34cfb73c058a22b21fe091eeba6ba154ba19bd17" }
 # Lance 13.0.0 with verified dictionary pages and bounded exact-term BM25 plans.
 lance-index = { git = "https://github.com/RyderFreeman4Logos/akasha-otsuge.git", rev = "b18c6276a11efb604f2a01acda6376b41660fe6b" }
 

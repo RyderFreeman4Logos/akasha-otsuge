@@ -240,7 +240,7 @@ mod tests {
                 .await
                 .unwrap();
             if running < cap && !pressure {
-                assert_eq!(claimed.as_deref(), Some("waiting"));
+                assert_eq!(claimed, Some(("waiting".into(), false)));
                 assert!(service.admission.lock().await.turns.is_empty());
                 service.storage.close().await.unwrap();
                 continue;
@@ -262,9 +262,8 @@ mod tests {
                 service
                     .claim_next(&mut ids, 1, &owned, &mut ScanWait::Clear)
                     .await
-                    .unwrap()
-                    .as_deref(),
-                Some("waiting")
+                    .unwrap(),
+                Some(("waiting".into(), false))
             );
             assert!(service.job("later").unwrap().1.started_at_ms.is_none());
             service.storage.close().await.unwrap();
@@ -351,9 +350,8 @@ mod tests {
                 service
                     .claim_next(&mut ids, 1, &owned, &mut ScanWait::Clear)
                     .await
-                    .unwrap()
-                    .as_deref(),
-                Some("successor")
+                    .unwrap(),
+                Some(("successor".into(), false))
             );
             assert!(service.job("later").unwrap().1.started_at_ms.is_none());
             service.storage.close().await.unwrap();
@@ -410,10 +408,10 @@ mod tests {
                 .await
                 .unwrap();
             if maintenance {
-                assert_eq!(first.as_deref(), Some("waiting"));
+                assert_eq!(first, Some(("waiting".into(), false)));
                 assert!(service.job("fresh").unwrap().1.started_at_ms.is_none());
             } else {
-                assert_eq!(first.as_deref(), Some("fresh"));
+                assert_eq!(first, Some(("fresh".into(), false)));
                 {
                     let _guard = service.admission.lock().await;
                     let (revision, job) = service.job("fresh").unwrap();
@@ -431,9 +429,8 @@ mod tests {
                     service
                         .claim_next(&mut scan, 1, &owned, &mut ScanWait::Clear)
                         .await
-                        .unwrap()
-                        .as_deref(),
-                    Some("waiting")
+                        .unwrap(),
+                    Some(("waiting".into(), false))
                 );
             }
             assert!(service.job("later").unwrap().1.started_at_ms.is_none());
@@ -526,9 +523,8 @@ mod tests {
                 service
                     .claim_next(&mut ids, 1, &owned, &mut earlier)
                     .await
-                    .unwrap()
-                    .as_deref(),
-                Some("ready")
+                    .unwrap(),
+                Some(("ready".into(), false))
             );
             assert!(service.job("waiting").unwrap().1.started_at_ms.is_none());
             let unready = service.job("unready").unwrap().1;
@@ -580,7 +576,7 @@ mod tests {
             .await
             .unwrap();
         drop(guard);
-        assert_eq!(claimant.await.unwrap().as_deref(), Some("waiting"));
+        assert_eq!(claimant.await.unwrap(), Some(("waiting".into(), false)));
         assert!(service.job("capture").unwrap().1.started_at_ms.is_none());
         service.storage.close().await.unwrap();
     }
@@ -641,9 +637,8 @@ mod tests {
                 service
                     .claim_next(&mut ids, 1, &one, &mut ScanWait::Clear)
                     .await
-                    .unwrap()
-                    .as_deref(),
-                Some("ready")
+                    .unwrap(),
+                Some(("ready".into(), false))
             );
             assert!(service.job("waiting").unwrap().1.started_at_ms.is_none());
             assert_eq!(service.job("removed").unwrap().1.state, "cancelled");
@@ -757,9 +752,8 @@ mod tests {
             service
                 .claim_next(&mut fresh, 1, &owned, &mut ScanWait::Clear)
                 .await
-                .unwrap()
-                .as_deref(),
-            Some("maintenance")
+                .unwrap(),
+            Some(("maintenance".into(), true))
         );
         service.storage.close().await.unwrap();
     }
@@ -816,9 +810,8 @@ mod tests {
                 service
                     .claim_next(&mut ids, 2, &owned, &mut earlier)
                     .await
-                    .unwrap()
-                    .as_deref(),
-                Some(expected)
+                    .unwrap(),
+                Some((expected.into(), false))
             );
             service.storage.close().await.unwrap();
         }
@@ -3022,7 +3015,7 @@ impl Service {
         index: usize,
         owned: &BTreeSet<String>,
         earlier_waiter: &mut ScanWait,
-    ) -> Result<Option<String>> {
+    ) -> Result<Option<(String, bool)>> {
         if owned.contains(&ids[index]) {
             return Ok(None);
         }
@@ -3076,6 +3069,7 @@ impl Service {
         if ids[index] != row.1.id {
             row = self.local_job(&ids[index])?;
         }
+        let maintenance = row.1.retrieval_target_seq.is_some();
         let started = self
             .claim_locked(
                 row,
@@ -3087,7 +3081,7 @@ impl Service {
             )
             .await?;
         // Keep an unclaimed id in the scan so a later promotion still sees it.
-        Ok(started.then(|| std::mem::take(&mut ids[index])))
+        Ok(started.then(|| (std::mem::take(&mut ids[index]), maintenance)))
     }
 
     async fn claim_locked(
@@ -3429,12 +3423,15 @@ impl Service {
                 };
                 let idle = ids.is_empty() && running.is_empty() && notifications.is_empty() && memory_available;
                 pause_retirement.store(!idle, std::sync::atomic::Ordering::Release);
-                let epoch = self.index_epoch.load(std::sync::atomic::Ordering::Acquire);
-                if idle && retirement.is_empty() && checked_retirement_epoch != Some(epoch)
-                    && tokio::time::Instant::now() >= retirement_retry {
-                    let service = self.clone();
-                    let pause = pause_retirement.clone();
-                    retirement.spawn(async move { (epoch, service.resume_index_retirement(&pause).await) });
+                if idle && retirement.is_empty() && tokio::time::Instant::now() >= retirement_retry {
+                    let epoch = (self.index_epoch.load(std::sync::atomic::Ordering::Acquire), self.config.pin().generation());
+                    if checked_retirement_epoch != Some(epoch) {
+                        // Register before dispatch so completion cannot undo a later invalidation.
+                        checked_retirement_epoch = Some(epoch);
+                        let service = self.clone();
+                        let pause = pause_retirement.clone();
+                        retirement.spawn(async move { service.resume_index_retirement(&pause).await });
+                    }
                 }
                 let mut earlier_waiter = ScanWait::Clear;
                 let check_deadlines = std::mem::take(&mut sweep);
@@ -3450,7 +3447,11 @@ impl Service {
                     if !self.should_scan_jobs(owned.len(), check_deadlines) {
                         break;
                     }
-                    if let Some(id) = self.claim_next(&mut ids, index, &owned, &mut earlier_waiter).await? {
+                    if let Some((id, maintenance)) = self.claim_next(&mut ids, index, &owned, &mut earlier_waiter).await? {
+                        // Opening a candidate may record a discard before the first build window.
+                        if maintenance {
+                            checked_retirement_epoch = None;
+                        }
                         owned.insert(id.clone());
                         let service = self.clone();
                         running.spawn(async move {
@@ -3468,11 +3469,11 @@ impl Service {
             }
             tokio::select! {
                 Some(result)=retirement.join_next(),if !retirement.is_empty()=>{
-                    let (epoch, result) = result.map_err(|_| Error("JOB_ERROR"))?;
-                    match result {
-                        Ok(()) => checked_retirement_epoch = Some(epoch),
-                        Err(Error("RESOURCE_BUSY")) => retirement_retry = tokio::time::Instant::now() + Duration::from_secs(1),
-                        Err(error) => {
+                    if let Err(error) = result.map_err(|_| Error("JOB_ERROR"))? {
+                        checked_retirement_epoch = None;
+                        if error.0 == "RESOURCE_BUSY" {
+                            retirement_retry = tokio::time::Instant::now() + Duration::from_secs(1);
+                        } else {
                             eprintln!("index retirement deferred: {}", error.0);
                             retirement_retry = tokio::time::Instant::now() + Duration::from_secs(60);
                         }

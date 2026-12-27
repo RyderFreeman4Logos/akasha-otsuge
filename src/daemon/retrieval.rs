@@ -176,8 +176,9 @@ impl Service {
         let Some(pending) = crate::retrieval::pending_rebuild(&self.storage)? else {
             return Ok(());
         };
-        if pending.generation != crate::retrieval::status(&self.storage)?.generation
-            || crate::retrieval::publication(&self.storage, &pending.generation)?.is_none()
+        if !pending.discarding
+            && (pending.generation != crate::retrieval::status(&self.storage)?.generation
+                || crate::retrieval::publication(&self.storage, &pending.generation)?.is_none())
         {
             return Ok(());
         }
@@ -190,7 +191,9 @@ impl Service {
             if self.stopping.load(Ordering::Acquire) || self.storage_reopen_required() {
                 return Err(crate::storage::StorageError::new("INDEX_INTERRUPTED"));
             }
-            if pause.load(Ordering::Acquire) {
+            if pause.load(Ordering::Acquire)
+                || (pending.discarding && self.config.pin().generation() != config.generation())
+            {
                 return Err(crate::storage::StorageError::new("RESOURCE_BUSY"));
             }
             Ok(())
@@ -216,6 +219,10 @@ impl Service {
                 .clone()
                 .try_acquire_many_owned(MAX_RUNNING as u32)
                 .map_err(|_| Error("RESOURCE_BUSY"))?;
+            if pending.discarding {
+                Index::resume_discard(&self.storage, &owner, &config, &authorize).await?;
+                return Ok(());
+            }
             cache.published = None;
             owner
         };
@@ -581,6 +588,127 @@ impl Service {
 mod tests {
     use super::super::tests::{fixture, service_at};
     use super::*;
+
+    #[tokio::test]
+    async fn idle_discard_retries_after_reloading_the_original_embedding() -> Result<()> {
+        let embedding = "[retrieval]\nembedding='e'\n[models.e]\nkind='embedding'\nmodel='fixture'\nendpoint='http://127.0.0.1:1/v1'\ndimension=2\nlocal=true";
+        let (fixture, service, _) = fixture("discard-reload", embedding).await;
+        let config = service.config.pin();
+        let store = &service.storage;
+        let owner = service
+            .search_index
+            .lock()
+            .await
+            .owner(config.resolved())
+            .await?;
+        let active =
+            Index::open_generation(owner.clone(), crate::retrieval::status(store)?, false).await?;
+        active
+            .sync_batch(store, store.sequence()?, config.generation(), &|| Ok(()))
+            .await?;
+        drop(active);
+        let pending = Index::start_rebuild(store, "bad", config.generation(), &|| Ok(())).await?;
+        let path = fixture.0.join("data/search").join(format!(
+            "memory_lexical_v1_{}.lance",
+            hash(pending.generation.as_bytes())
+        ));
+        let candidate =
+            Index::open_candidate(store, &owner, &config, pending, "bad", false, &|| Ok(()))
+                .await?;
+        assert!(
+            candidate
+                .mark_damaged_candidate(store, config.generation(), &|| Ok(()))
+                .await?
+        );
+        drop(candidate);
+        let input = std::fs::read_to_string(&service.config_path)?;
+        std::fs::write(&service.config_path, input.replace("embedding='e'", ""))?;
+        assert_eq!(service.reload().await?["status"], "applied");
+        let epoch = service.index_epoch.load(Ordering::Acquire);
+        // Let the idle scheduler cache the disabled configuration before restoring it.
+        tokio::time::pause();
+        let scheduler = tokio::spawn(service.clone().jobs());
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        tokio::time::resume();
+        assert!(path.is_dir());
+        std::fs::write(&service.config_path, input)?;
+        assert_eq!(service.reload().await?["status"], "applied");
+        let retired = tokio::time::timeout(Duration::from_secs(5), async {
+            while path.exists() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+        service.stopping.store(true, Ordering::Release);
+        service.wake_jobs();
+        scheduler.await.unwrap()?;
+        assert!(retired.is_ok());
+        assert_eq!(service.index_epoch.load(Ordering::Acquire), epoch);
+        service.close(Ok(())).await
+    }
+
+    #[tokio::test]
+    async fn idle_discard_requires_published_state_and_no_readers_and_keeps_intent() -> Result<()> {
+        let (fixture, service, _) = fixture("idle-discard", "").await;
+        let config = service.config.pin();
+        let store = &service.storage;
+        let owner = service
+            .search_index
+            .lock()
+            .await
+            .owner(config.resolved())
+            .await?;
+        let active =
+            Index::open_generation(owner.clone(), crate::retrieval::status(store)?, false).await?;
+        let pending =
+            Index::start_rebuild(store, "damaged", config.generation(), &|| Ok(())).await?;
+        let search = fixture.0.join("data/search");
+        let path = search.join(format!(
+            "memory_lexical_v1_{}.lance",
+            hash(pending.generation.as_bytes())
+        ));
+        let candidate = Index::open_generation(owner, pending, true).await?;
+        assert!(
+            candidate
+                .mark_damaged_candidate(store, config.generation(), &|| Ok(()))
+                .await?
+        );
+        drop(candidate);
+        let pause = std::sync::atomic::AtomicBool::new(false);
+        // The synthetic default returned for a missing state is not proof of publication.
+        service.resume_index_retirement(&pause).await?;
+        assert!(path.is_dir());
+        active
+            .sync_batch(store, store.sequence()?, config.generation(), &|| Ok(()))
+            .await?;
+        drop(active);
+        let before = store.sequence()?;
+        let reader = service.native_index_slots.acquire().await.unwrap();
+        assert_eq!(
+            service.resume_index_retirement(&pause).await.unwrap_err().0,
+            "RESOURCE_BUSY"
+        );
+        drop(reader);
+        pause.store(true, Ordering::Release);
+        assert_eq!(
+            service.resume_index_retirement(&pause).await.unwrap_err().0,
+            "RESOURCE_BUSY"
+        );
+        assert!(path.is_dir());
+        pause.store(false, Ordering::Release);
+        for _ in 0..2 {
+            service.resume_index_retirement(&pause).await?;
+            assert!(!path.exists());
+            assert!(search.join("memory_lexical_v1.lance").is_dir());
+            assert!(
+                crate::retrieval::pending_rebuild(store)?
+                    .unwrap()
+                    .discarding
+            );
+            assert_eq!(store.sequence()?, before);
+        }
+        service.close(Ok(())).await
+    }
 
     #[tokio::test]
     async fn idle_daemon_retires_an_activated_generation_after_reopen() {
