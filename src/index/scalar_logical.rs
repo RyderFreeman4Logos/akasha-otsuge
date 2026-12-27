@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use futures::future::try_join_all;
+use futures::{StreamExt, TryStreamExt, stream};
 use lance_core::deepsize::{Context, DeepSizeOf};
 use lance_core::{Error, Result};
 use lance_index::metrics::MetricsCollector;
@@ -23,7 +24,32 @@ use serde_json::json;
 
 use crate::dataset::Dataset;
 use crate::index::scalar::fetch_index_details;
-use crate::index::{DatasetIndexExt, DatasetIndexInternalExt};
+use crate::index::{DatasetIndexExt, DatasetIndexInternalExt, segment_has_btree_details};
+
+// Each segment can schedule its own local reads, both on open and during lookup.
+const LOCAL_BTREE_CONCURRENCY: usize = 8;
+
+fn limit_local_btree_segments(scheme: &str, indices: &[IndexMetadata]) -> bool {
+    indices.len() > LOCAL_BTREE_CONCURRENCY
+        && scheme == "file"
+        && indices
+            .iter()
+            .all(|index| index.base_id.is_none() && segment_has_btree_details(index))
+}
+
+async fn join_segments<T, F: Future<Output = Result<T>>>(
+    limited: bool,
+    jobs: impl Iterator<Item = F>,
+) -> Result<Vec<T>> {
+    if limited {
+        stream::iter(jobs)
+            .buffered(LOCAL_BTREE_CONCURRENCY)
+            .try_collect()
+            .await
+    } else {
+        try_join_all(jobs).await
+    }
+}
 
 /// Query-time view that exposes several physical scalar index segments as a single [`ScalarIndex`].
 ///
@@ -46,6 +72,7 @@ pub struct LogicalScalarIndex {
     column: String,
     index_type: IndexType,
     segments: Vec<Arc<dyn ScalarIndex>>,
+    limit_concurrency: bool,
 }
 
 impl LogicalScalarIndex {
@@ -82,6 +109,7 @@ impl LogicalScalarIndex {
             column,
             index_type,
             segments,
+            limit_concurrency: false,
         })
     }
 }
@@ -154,10 +182,10 @@ impl ScalarIndex for LogicalScalarIndex {
         options: SearchOptions,
         metrics: &dyn MetricsCollector,
     ) -> Result<SearchResult> {
-        let results = try_join_all(
-            self.segments
-                .iter()
-                .map(|segment| segment.search_with_options(query, options, metrics)),
+        let results = join_segments(
+            self.limit_concurrency,
+            (0..self.segments.len())
+                .map(|i| self.segments[i].search_with_options(query, options, metrics)),
         )
         .await?;
         combine_search_results(results)
@@ -374,18 +402,19 @@ pub async fn open_scalar_index_segments(
                 .await
         }
         _ => {
-            let segments = try_join_all(indices.iter().map(|index| async move {
-                dataset
-                    .open_scalar_index(column, &index.uuid, metrics)
-                    .await
-            }))
+            let limit_concurrency =
+                limit_local_btree_segments(dataset.object_store.scheme(), &indices);
+            let segments = join_segments(
+                limit_concurrency,
+                (0..indices.len())
+                    .map(|i| dataset.open_scalar_index(column, &indices[i].uuid, metrics)),
+            )
             .await?;
 
-            Ok(Arc::new(LogicalScalarIndex::try_new(
-                index_name.to_string(),
-                column.to_string(),
-                segments,
-            )?) as Arc<dyn ScalarIndex>)
+            let mut logical =
+                LogicalScalarIndex::try_new(index_name.to_string(), column.to_string(), segments)?;
+            logical.limit_concurrency = limit_concurrency;
+            Ok(Arc::new(logical))
         }
     }
 }
@@ -416,6 +445,30 @@ mod tests {
     use crate::utils::test::{DatagenExt, FragmentCount, FragmentRowCount};
 
     use super::*;
+
+    #[tokio::test]
+    async fn test_join_segments_limits_in_flight_work_and_preserves_order() {
+        for (limited, expected) in [(true, 8), (false, 9)] {
+            let started = &std::cell::Cell::new(0);
+            let release = &tokio::sync::Notify::new();
+            let created = std::cell::Cell::new(0);
+            let jobs = (0..9)
+                .inspect(|_| created.set(created.get() + 1))
+                .map(|i| async move {
+                    started.set(started.get() + 1);
+                    if i == 0 {
+                        release.notified().await;
+                    }
+                    Ok(i)
+                });
+            let mut results = std::pin::pin!(join_segments(limited, jobs));
+            assert!(futures::poll!(results.as_mut()).is_pending());
+            assert_eq!(created.get(), expected);
+            assert_eq!(started.get(), expected);
+            release.notify_one();
+            assert_eq!(results.await.unwrap(), (0..9).collect::<Vec<_>>());
+        }
+    }
 
     #[tokio::test]
     async fn test_open_named_scalar_index_uses_all_zonemap_segments() {
@@ -474,7 +527,7 @@ mod tests {
             )
             .into_dataset(
                 test_dir.as_str(),
-                FragmentCount::from(4),
+                FragmentCount::from(9),
                 FragmentRowCount::from(16),
             )
             .await
@@ -500,8 +553,19 @@ mod tests {
             .await
             .unwrap();
 
-        let committed = dataset.load_indices_by_name("value_btree").await.unwrap();
+        let mut committed = dataset.load_indices_by_name("value_btree").await.unwrap();
         assert_eq!(committed.len(), fragments.len());
+        assert!(limit_local_btree_segments("file", &committed));
+        assert!(!limit_local_btree_segments("file", &committed[..8]));
+        assert!(!limit_local_btree_segments("memory", &committed));
+        let last = committed.len() - 1;
+        committed[last].base_id = Some(1);
+        assert!(!limit_local_btree_segments("file", &committed));
+        committed[last].base_id = None;
+        committed[last].index_details = Some(Arc::new(
+            prost_types::Any::from_msg(&lance_index::pbold::BitmapIndexDetails::default()).unwrap(),
+        ));
+        assert!(!limit_local_btree_segments("file", &committed));
 
         let target_fragment = fragments[1].id() as u32;
         let scope = RoaringBitmap::from_iter([target_fragment]);
@@ -521,6 +585,18 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(logical.index_type(), IndexType::BTree);
+        let logical = logical
+            .as_any()
+            .downcast_ref::<LogicalScalarIndex>()
+            .unwrap();
+        assert!(logical.limit_concurrency);
+        let explicit = LogicalScalarIndex::try_new(
+            logical.name.clone(),
+            logical.column.clone(),
+            logical.segments.clone(),
+        )
+        .unwrap();
+        assert!(!explicit.limit_concurrency);
         assert_eq!(
             logical.calculate_included_frags().await.unwrap(),
             dataset.fragment_bitmap.as_ref().clone()
@@ -528,6 +604,13 @@ mod tests {
 
         let query = SargableQuery::Equals(ScalarValue::Int32(Some(99)));
         let tracked = logical.search(&query, &NoOpMetricsCollector).await.unwrap();
+        assert_eq!(
+            tracked,
+            explicit
+                .search(&query, &NoOpMetricsCollector)
+                .await
+                .unwrap()
+        );
         let SearchResult::Exact(tracked) = tracked else {
             panic!("BTree search should be exact");
         };
