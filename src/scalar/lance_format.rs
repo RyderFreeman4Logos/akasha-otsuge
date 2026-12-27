@@ -63,6 +63,12 @@ impl CacheKey for IndexFileMetadataKey<'_> {
     }
 }
 
+pub(crate) enum NativeRead {
+    Standard,
+    InspectFst,
+    SinglePosting,
+}
+
 /// An index store that serializes scalar indices using the lance format
 ///
 /// Scalar indices are made up of named collections of record batches.  This
@@ -132,10 +138,10 @@ impl LanceIndexStore {
     pub(crate) async fn open_native_file(
         &self,
         name: &str,
-        inspect_fst: bool,
+        mode: NativeRead,
     ) -> Result<(Arc<dyn IndexReader>, Option<FstScalarBuffer>)> {
         let wrap_current = |reader: CurrentFileReader| {
-            let layout = if inspect_fst {
+            let layout = if matches!(mode, NativeRead::InspectFst) {
                 Self::fst_scalar_buffer(reader.metadata())
             } else {
                 None
@@ -156,7 +162,11 @@ impl LanceIndexStore {
             .scheduler
             .open_file_with_priority(&path, self.io_priority, &cached_size)
             .await?;
-        let options = FileReaderOptions::default();
+        let mut options = FileReaderOptions::default();
+        if matches!(mode, NativeRead::SinglePosting) {
+            // Read two offsets instead of retaining the whole page's repetition index.
+            options.decoder_config.cache_repetition_index = false;
+        }
         let metadata_key = IndexFileMetadataKey { path: &path };
 
         // Fast path: the file's metadata was decoded by an earlier open of this
@@ -763,7 +773,7 @@ impl IndexStore for LanceIndexStore {
     }
 
     async fn open_index_file(&self, name: &str) -> Result<Arc<dyn IndexReader>> {
-        Ok(self.open_native_file(name, false).await?.0)
+        Ok(self.open_native_file(name, NativeRead::Standard).await?.0)
     }
 
     async fn copy_index_file(&self, name: &str, dest_store: &dyn IndexStore) -> Result<IndexFile> {
@@ -874,15 +884,7 @@ mod tests {
     use lance_select::{RowAddrTreeMap, RowSetOps};
 
     fn test_store(tempdir: &TempDir) -> Arc<dyn IndexStore> {
-        let test_path = tempdir.obj_path();
-        let (object_store, test_path) = ObjectStore::from_uri(test_path.as_ref())
-            .now_or_never()
-            .unwrap()
-            .unwrap();
-        let cache = Arc::new(lance_core::cache::LanceCache::with_capacity(
-            128 * 1024 * 1024,
-        ));
-        Arc::new(LanceIndexStore::new(object_store, test_path, cache))
+        Arc::new(concrete_test_store(tempdir).1)
     }
 
     #[tokio::test]
@@ -910,8 +912,7 @@ mod tests {
         }
 
         let index_dir = TempDir::default();
-        let test_path = index_dir.obj_path();
-        let (object_store, test_path) = ObjectStore::from_uri(test_path.as_ref())
+        let (object_store, test_path) = ObjectStore::from_uri(&index_dir.path_str())
             .now_or_never()
             .unwrap()
             .unwrap();
@@ -937,8 +938,7 @@ mod tests {
     /// Build a concrete store over `tempdir` so tests can reach the object store's
     /// IO counters and the store's scheduler.
     fn concrete_test_store(tempdir: &TempDir) -> (Arc<ObjectStore>, LanceIndexStore) {
-        let test_path = tempdir.obj_path();
-        let (object_store, test_path) = ObjectStore::from_uri(test_path.as_ref())
+        let (object_store, test_path) = ObjectStore::from_uri(&tempdir.path_str())
             .now_or_never()
             .unwrap()
             .unwrap();
@@ -964,6 +964,70 @@ mod tests {
         writer.write_record_batch(batch.clone()).await.unwrap();
         writer.finish().await.unwrap();
         batch
+    }
+
+    #[tokio::test]
+    async fn single_posting_and_normal_reads_share_metadata() -> Result<()> {
+        use lance_encoding::constants::{
+            STRUCTURAL_ENCODING_FULLZIP, STRUCTURAL_ENCODING_META_KEY,
+        };
+        let temp = TempDir::default();
+        let (_, mut store) = concrete_test_store(&temp);
+        store.format_version = ConcreteFileVersion::V2_2;
+        let field =
+            Field::new("postings", DataType::LargeBinary, false).with_metadata(HashMap::from([(
+                STRUCTURAL_ENCODING_META_KEY.into(),
+                STRUCTURAL_ENCODING_FULLZIP.into(),
+            )]));
+        let values = arrow_array::LargeBinaryArray::from_iter_values(
+            (0..16384).map(|i| format!("posting-{i}").into_bytes()),
+        );
+        let expected = RecordBatch::try_new(
+            Arc::new(ArrowSchema::new(vec![field])),
+            vec![Arc::new(values)],
+        )?;
+        let mut cold = [0; 2];
+        for (name, sparse_first) in [("a.lance", true), ("b.lance", false)] {
+            let mut writer = store.new_index_file(name, expected.schema()).await?;
+            writer.write_record_batch(expected.clone()).await?;
+            writer.finish().await?;
+            assert!(temp.std_path().join(name).is_file());
+            for (turn, sparse) in [sparse_first, !sparse_first, sparse_first]
+                .into_iter()
+                .enumerate()
+            {
+                let mode = if sparse {
+                    NativeRead::SinglePosting
+                } else {
+                    NativeRead::Standard
+                };
+                let before = store.scheduler.stats();
+                let (reader, layout) = store.open_native_file(name, mode).await?;
+                let opened = store.scheduler.stats();
+                if turn != 0 {
+                    assert_eq!(before.bytes_read, opened.bytes_read);
+                }
+                assert!(layout.is_none());
+                for start in [0, 8911, 16383] {
+                    let got = reader.read_range(start..start + 1, None).await?;
+                    assert_eq!(got, expected.slice(start, 1));
+                }
+                if turn == 0 {
+                    cold[usize::from(sparse)] =
+                        store.scheduler.stats().bytes_read - opened.bytes_read;
+                }
+            }
+        }
+        if FileReaderOptions::default()
+            .decoder_config
+            .cache_repetition_index
+        {
+            assert!(
+                cold[1] < cold[0],
+                "normal and single posting read bytes {cold:?}"
+            );
+        }
+        Ok(())
     }
 
     #[tokio::test]

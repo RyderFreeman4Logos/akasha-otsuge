@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::scalar::inverted::document_tokenizer::DocType;
+use crate::scalar::lance_format::{LanceIndexStore, NativeRead};
 use smallvec::SmallVec;
 use std::collections::VecDeque;
 
@@ -865,6 +866,7 @@ impl InvertedPartition {
             index_cache,
             token_set_format,
             tokens,
+            false,
         )
         .await
     }
@@ -876,8 +878,18 @@ impl InvertedPartition {
         index_cache: &LanceCache,
         token_set_format: TokenSetFormat,
         tokens: TokenSet,
+        single_term: bool,
     ) -> Result<Self> {
-        let invert_list_file = store.open_index_file(&posting_file_path(id)).await?;
+        let name = posting_file_path(id);
+        let invert_list_file =
+            if single_term && let Some(native) = store.as_any().downcast_ref::<LanceIndexStore>() {
+                native
+                    .open_native_file(&name, NativeRead::SinglePosting)
+                    .await?
+                    .0
+            } else {
+                store.open_index_file(&name).await?
+            };
         let mut inverted_list = PostingListReader::try_new(invert_list_file, index_cache).await?;
         let docs_path = doc_file_path(id);
         let docs_reader = store.open_index_file(&docs_path).await?;

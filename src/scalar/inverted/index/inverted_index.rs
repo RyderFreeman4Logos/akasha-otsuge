@@ -508,6 +508,7 @@ impl InvertedIndex {
                                 &index_cache_for_part,
                                 token_set_format,
                                 plan.partition_terms(id)?,
+                                plan.single_posting(),
                             )
                             .await?
                         } else if let Some((terms, witnesses)) =
@@ -527,6 +528,7 @@ impl InvertedIndex {
                                 &index_cache_for_part,
                                 format,
                                 tokens,
+                                terms.len() == 1,
                             )
                             .await?
                         } else {

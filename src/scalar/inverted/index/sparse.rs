@@ -8,7 +8,9 @@ use lance_core::cache::{CacheKey, CacheKeySchema, KeyBuilder};
 use lance_io::scheduler::FileScheduler;
 use std::hash::{BuildHasher, RandomState};
 
-use crate::scalar::lance_format::{DetachedIndexBinding, FstScalarBuffer, LanceIndexStore};
+use crate::scalar::lance_format::{
+    DetachedIndexBinding, FstScalarBuffer, LanceIndexStore, NativeRead,
+};
 
 const PAGE: usize = 8192;
 // For sub-MiB scalars the native decoded-page cache and complete read are
@@ -247,7 +249,9 @@ pub(super) async fn load_terms(
     }
 
     let (reader, layout) = if let Some(lance) = lance {
-        lance.open_native_file(&name, true).await?
+        lance
+            .open_native_file(&name, NativeRead::InspectFst)
+            .await?
     } else {
         (store.open_index_file(&name).await?, None)
     };
