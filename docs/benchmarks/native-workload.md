@@ -102,6 +102,13 @@ the watermark for each named lexical, configured vector and active vector
 generation. Sampler calls have their own request IDs and throughput excludes
 them. A missing queue or generation measurement leaves a coverage gap.
 
+The runner syncs the preflight record to disk before dispatch. It checks each
+new observation immediately while one writer saves samples in order, syncing
+each journal entry before publishing its progress snapshot. Up to four samples
+can be in flight, including the active write. If all four slots are occupied,
+sampling waits for a slot. Missed seconds remain coverage gaps. A write failure
+stops the interval.
+
 Before creating the output directory, the runner checks for 30 GiB of free
 space on the output volume and the effective daemon storage volumes. It reads
 the authority and search write paths from the daemon's mount namespace,
