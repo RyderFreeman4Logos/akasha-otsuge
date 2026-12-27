@@ -1818,7 +1818,7 @@ async fn maintenance_keeps_the_writer_generation_when_a_reader_replaces_the_cach
     let reader = index.vector_index(&store, &configs[0]).await.unwrap();
     assert_ne!(writer.generation, reader.generation);
     assert!(Arc::ptr_eq(
-        index.vector.lock().await.as_ref().unwrap(),
+        index.vector.lock().await.current.as_ref().unwrap(),
         &reader
     ));
     let reader_version = reader.table.version().await.unwrap();
@@ -1837,14 +1837,12 @@ async fn maintenance_keeps_the_writer_generation_when_a_reader_replaces_the_cach
             .unwrap();
         assert_eq!(vector.table.list_versions().await.unwrap().len(), 1);
         assert!(Arc::ptr_eq(
-            index.vector.lock().await.as_ref().unwrap(),
+            index.vector.lock().await.current.as_ref().unwrap(),
             &reader
         ));
     }
-    let duplicate = index.vector_index(&store, &configs[1]).await.unwrap();
-    assert!(!Arc::ptr_eq(&writer, &duplicate));
-    assert_eq!(duplicate.table.version().await.unwrap(), reader_version);
-    drop(duplicate);
+    let returning = index.vector_index(&store, &configs[1]).await.unwrap();
+    assert_eq!(returning.table.version().await.unwrap(), reader_version);
     let native_index = writer.table.list_indices().await.unwrap()[0].name.clone();
     let before = writer
         .table
@@ -1859,6 +1857,10 @@ async fn maintenance_keeps_the_writer_generation_when_a_reader_replaces_the_cach
         .unwrap();
     let live_version = writer.table.version().await.unwrap();
     assert!(live_version > reader_version);
+    // Readers can delay a sweep, so the new version must already be visible.
+    assert_eq!(returning.table.version().await.unwrap(), live_version);
+    assert!(Arc::ptr_eq(&writer, &returning));
+    drop(returning);
     assert!(writer.table.list_versions().await.unwrap().len() > 1);
     index
         .prune_versions(Some(&writer), &mut pruned, true, &|| Ok(()))
@@ -1888,7 +1890,9 @@ async fn maintenance_keeps_the_writer_generation_when_a_reader_replaces_the_cach
     let sequence = store.sequence().unwrap();
     drop(current);
     drop(writer);
+    let displaced = Arc::downgrade(&reader);
     drop(reader);
+    assert!(displaced.upgrade().is_none());
     drop(index);
     store.close().await.unwrap();
     assert_eq!(

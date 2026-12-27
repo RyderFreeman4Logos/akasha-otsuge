@@ -208,10 +208,10 @@ deletions or overlays. This avoids remapping an unchanged IVF segment on
 restart. Unindexed rows still go through tail indexing. After a vector write,
 normal compaction applies again.
 
-Maintenance and version cleanup use the same writer table. When a reader
-has reopened the same vector generation, cleanup refreshes that cached
-handle before removing older versions. A different model keeps its own
-handle. Lexical-only synchronization leaves the vector table alone.
+Maintenance and version cleanup use the same writer table. Switching back
+to a vector generation reuses its live handle, so readers see updates even
+when cleanup must wait. Only the current handle stays cached after its
+last user leaves. Lexical-only synchronization leaves the vector table alone.
 
 `index status` reports requested-generation progress, its model identity and
 dimension, any explicit `embedding_scopes`, the active vector

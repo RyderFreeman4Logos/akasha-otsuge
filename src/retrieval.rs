@@ -337,8 +337,16 @@ pub struct Index {
     table: Table,
     schema: Arc<Schema>,
     maintained_version: std::sync::atomic::AtomicU64,
-    vector: tokio::sync::Mutex<Option<Arc<vector::VectorIndex>>>,
+    vector: tokio::sync::Mutex<VectorHandles>,
 }
+
+#[derive(Default)]
+struct VectorHandles {
+    current: Option<Arc<vector::VectorIndex>>,
+    // Switching models must not fork a live writer's snapshot or pin unused tables.
+    live: Vec<std::sync::Weak<vector::VectorIndex>>,
+}
+
 impl IndexOwner {
     async fn manifest(
         table: &Table,
@@ -513,7 +521,7 @@ impl Index {
         &self,
         authorize: &(impl Fn() -> Result<()> + Sync),
     ) -> Result<()> {
-        let vector = self.vector.lock().await.clone();
+        let vector = self.vector.lock().await.current.clone();
         for table in std::iter::once(&self.table).chain(vector.as_ref().map(|v| &v.table)) {
             Self::check_table_files(table, authorize).await?;
         }
@@ -645,7 +653,7 @@ impl Index {
             table,
             schema,
             maintained_version: std::sync::atomic::AtomicU64::new(0),
-            vector: tokio::sync::Mutex::new(None),
+            vector: Default::default(),
         })
     }
 
@@ -1019,19 +1027,11 @@ impl Index {
     // The daemon holds the cache lock and proves no query owns this index before pruning.
     pub(crate) async fn prune_versions(
         &self,
-        vector: Option<&Arc<vector::VectorIndex>>,
+        vector: Option<&vector::VectorIndex>,
         pruned_versions: &mut [Option<(String, u64)>; 2],
         complete: bool,
         authorize: &(impl Fn() -> Result<()> + Sync),
     ) -> Result<()> {
-        // A reader may have reopened this generation before the writer advanced its snapshot.
-        if let Some(writer) = vector
-            && let Some(cached) = self.vector.lock().await.as_mut()
-            && cached.generation == writer.generation
-            && !Arc::ptr_eq(cached, writer)
-        {
-            *cached = writer.clone();
-        }
         let tables = std::iter::once(&self.table).chain(vector.map(|v| &v.table));
         for (table, previous) in tables.zip(pruned_versions) {
             authorize()?;
@@ -1066,16 +1066,29 @@ impl Index {
     ) -> Result<Arc<vector::VectorIndex>> {
         let progress = vector::status(storage, config, &self.generation)?
             .ok_or_else(|| error("MODEL_NOT_CONFIGURED"))?;
-        let mut vector = self.vector.lock().await;
-        if vector
-            .as_ref()
-            .is_none_or(|v| v.generation != progress.generation)
+        let mut handles = self.vector.lock().await;
+        if let Some(current) = &handles.current
+            && current.generation == progress.generation
         {
-            *vector = Some(Arc::new(
-                vector::VectorIndex::open(&self.owner, &progress, &self.generation).await?,
-            ));
+            return Ok(current.clone());
         }
-        Ok(vector.as_ref().unwrap().clone())
+        handles.live.retain(|v| v.strong_count() != 0);
+        let index = if let Some(live) = handles
+            .live
+            .iter()
+            .filter_map(std::sync::Weak::upgrade)
+            .find(|v| v.generation == progress.generation)
+        {
+            live
+        } else {
+            let opened = Arc::new(
+                vector::VectorIndex::open(&self.owner, &progress, &self.generation).await?,
+            );
+            handles.live.push(Arc::downgrade(&opened));
+            opened
+        };
+        handles.current = Some(index.clone());
+        Ok(index)
     }
 
     pub fn status(storage: &Storage, config: &ResolvedConfig) -> Result<Status> {

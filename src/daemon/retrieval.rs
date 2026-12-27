@@ -492,11 +492,11 @@ impl Service {
                     authorize()?;
                     self.authorize_index_work(id, workflow)
                 };
+                let vector = vector.as_deref();
                 index
-                    .maintain_tables(vector.as_deref(), bulk, &authorize_native)
+                    .maintain_tables(vector, bulk, &authorize_native)
                     .await?;
                 windows_since_maintenance = 0;
-                let vector = vector.as_ref();
                 if index.is_pending() {
                     index
                         .prune_versions(vector, &mut pruned_versions, complete, &authorize_native)
