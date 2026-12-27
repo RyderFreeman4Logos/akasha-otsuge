@@ -333,6 +333,18 @@ fn published_sequence_clears_intent_before_reads_and_receipt_reuse() {
     runtime().block_on(async {
         let store = Storage::open(&config(&root)).await.unwrap();
         let first = store.commit(&request("first")).await.unwrap();
+        let job = first
+            .revisions
+            .iter()
+            .find(|r| r.key.kind == RecordKind::Job)
+            .unwrap();
+        let poll = || {
+            store
+                .current_for_poll(&job.key)
+                .unwrap()
+                .unwrap()
+                .commit_seq
+        };
         for seq in 2u64..=3 {
             // The native transaction publishes, but the original caller has
             // not disarmed its intent. Both observation paths must do so.
@@ -346,6 +358,7 @@ fn published_sequence_clears_intent_before_reads_and_receipt_reuse() {
                 store.read_current(|_| Ok(())).await.unwrap_err().code,
                 "COMMIT_RESULT_UNKNOWN"
             );
+            assert_eq!(poll(), first.commit_seq);
             assert_eq!(marker.metadata().unwrap().len(), 64);
             tx.commit().await.unwrap();
             if seq == 2 {
@@ -359,6 +372,8 @@ fn published_sequence_clears_intent_before_reads_and_receipt_reuse() {
             assert_eq!(marker.metadata().unwrap().len(), 0);
             store.tree.finish_commit().unwrap();
         }
+        assert_eq!(poll(), first.commit_seq);
+        assert_eq!(store.head_hits().await, 0);
         assert_eq!(store.commit(&request("next")).await.unwrap().commit_seq, 4);
         store.close().await.unwrap();
     });
@@ -610,6 +625,95 @@ fn commit_replaces_legacy_counter_history_and_preserves_active_readers() {
         assert_eq!(store.commit(&original).await.unwrap(), first);
         store.close().await.unwrap();
     });
+}
+
+fn chunks() -> [Change; 2] {
+    ["raw", "source"].map(|id| request(id).changes.remove(0))
+}
+
+#[test]
+#[ignore = "crash supervisor child"]
+fn chunk_child() {
+    let root = PathBuf::from(std::env::var_os("AKASHA_TEST_CRASH_ROOT").unwrap());
+    runtime().block_on(async {
+        let store = Storage::open(&config(&root)).await.unwrap();
+        store.commit_evidence(&chunks(), 1).await.unwrap();
+        panic!("requested crash checkpoint was not reached");
+    });
+}
+
+#[test]
+fn evidence_group_recovers_and_exports_individual_commit_points() {
+    for phase in ["before-commit", "commit-pending", "after-commit"] {
+        let root =
+            std::env::temp_dir().join(format!("akasha-chunks-{}-{phase}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let _fixture = OwnedFixture(root.clone());
+        kill_at(&root, phase, "storage::crash_tests::chunk_child");
+        runtime().block_on(async {
+            let source = config(&root);
+            let store = Storage::open(&source).await.unwrap();
+            let n = store.sequence().unwrap();
+            assert!(n == 0 || n == 2);
+            if phase != "commit-pending" {
+                assert_eq!(n == 2, phase == "after-commit");
+            }
+            let changes = chunks();
+            for c in &changes {
+                assert_eq!(store.receipt(&c.key.id).unwrap().is_some(), n == 2);
+                assert_eq!(store.current(&c.key).unwrap().is_some(), n == 2);
+            }
+            assert_eq!(store.commit_evidence(&changes, 1).await.unwrap(), [1, 2]);
+            store.close().await.unwrap();
+            let archive = root.join("archive");
+            let target = config(&root.join("restored"));
+            Storage::export_archive(&source, &archive).await.unwrap();
+            Storage::import_archive(&target, &archive).await.unwrap();
+            let store = Storage::open(&target).await.unwrap();
+            assert_eq!(store.commit_evidence(&changes, 2).await.unwrap(), [1, 2]);
+            for (seq, c) in (1..).zip(changes) {
+                assert!(store.at(&c.key, seq - 1).unwrap().is_none());
+                assert_eq!(store.at(&c.key, seq).unwrap().unwrap().content, c.content);
+                assert_eq!(store.receipt(&c.key.id).unwrap().unwrap().commit_seq, seq);
+            }
+            store.close().await.unwrap();
+        });
+    }
+}
+
+#[tokio::test]
+async fn evidence_conflict_rolls_back_every_staged_chunk() {
+    let root = std::env::temp_dir().join(format!("akasha-chunk-conflict-{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    let _fixture = OwnedFixture(root.clone());
+    let store = Storage::open(&config(&root)).await.unwrap();
+    let [a, b] = chunks();
+    let mut bad = b.clone();
+    bad.content.push('!');
+    for batch in [
+        vec![a.clone(), b.clone(), bad.clone()],
+        vec![a.clone(), bad],
+    ] {
+        let before = store.sequence().unwrap();
+        assert_eq!(
+            store.commit_evidence(&batch, 1).await.unwrap_err().code,
+            "IMMUTABLE_EVIDENCE"
+        );
+        assert_eq!(store.sequence().unwrap(), before);
+        assert!(store.receipt(&a.key.id).unwrap().is_none());
+        assert!(store.current(&a.key).unwrap().is_none());
+        assert!(store.outbox(before + 1).unwrap().is_none());
+        // An existing chunk can belong to a multi-key commit under its own ID.
+        assert_eq!(
+            store.commit(&request("source")).await.unwrap().commit_seq,
+            1
+        );
+    }
+    assert_eq!(
+        store.commit_evidence(&[a.clone(), b, a], 2).await.unwrap(),
+        [2, 1, 2]
+    );
+    store.close().await.unwrap();
 }
 
 #[tokio::test]

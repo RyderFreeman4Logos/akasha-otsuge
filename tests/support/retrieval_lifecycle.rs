@@ -222,6 +222,44 @@ fn reranking_long_claims_respects_wire_budget_and_reports_truncation() {
 }
 
 #[test]
+fn search_drops_whole_items_until_the_output_fits_the_byte_limit() {
+    let mut daemon = Daemon::new();
+    seed_records_with(
+        &daemon,
+        &[
+            ("one", Some("alpha"), "offline"),
+            ("two", Some("alpha"), "offline"),
+            ("three", Some("alpha"), "offline"),
+        ],
+        1,
+        |draft| draft.conditions = vec!["x".repeat(4096); 17],
+    );
+    // All three hits fit the character budget, but even two exceed 128 KiB.
+    daemon.configure("[retrieval]\nmax_original_chars=256000");
+    daemon.start();
+    daemon.cli(&["index", "sync", "--idempotency-key", "bytes-build"]);
+    assert_eq!(finished(&daemon, "bytes-build")["state"], "succeeded");
+    let output = super::coverage::search(&daemon, "alpha", "bytes-search");
+    assert_eq!(output["items"].as_array().unwrap().len(), 1);
+    assert_eq!(output["status"], "incomplete");
+    assert_eq!(output["coverage"]["gaps"], json!(["output_bytes"]));
+    let job = finished(&daemon, "bytes-search");
+    let id = job["result"]["receipt_id"].as_str().unwrap();
+    let receipt = daemon.cli(&["receipt", "show", id]);
+    let saved = &receipt["data"]["data"];
+    assert_eq!(saved["output"], job["result"]["output"]);
+    assert!(saved["output"].as_str().unwrap().len() <= 128 * 1024);
+    let record = &saved["record"];
+    assert_eq!(
+        record["selected"],
+        json!([output["items"][0]["memory"]["revision"]])
+    );
+    assert!(record["truncation"]["original_bytes"].as_u64().unwrap() >= 3 * 17 * 4096);
+    daemon.cli(&["daemon", "stop"]);
+    daemon.wait();
+}
+
+#[test]
 fn source_union_budget_returns_partial_output_instead_of_failing_the_job() {
     let mut daemon = Daemon::new();
     let ids: Vec<_> = (0..20).map(|n| format!("span-{n:02}")).collect();
@@ -229,7 +267,19 @@ fn source_union_budget_returns_partial_output_instead_of_failing_the_job() {
         .iter()
         .map(|id| (id.as_str(), Some("alpha"), "offline source evidence"))
         .collect();
-    seed_records(&daemon, &records, 4);
+    // Reject the highest-ranked hit by character count. After twelve five-span
+    // hits, reject further five-span hits but keep the final four-span hit.
+    seed_records_with(&daemon, &records, 5, |draft| {
+        match draft.source_spans[0].event_id.as_str() {
+            "span-00" => draft.rationale = "offline ".repeat(128),
+            "span-19" => {
+                draft.rationale = "padding ".repeat(10);
+                draft.source_spans.truncate(4);
+            }
+            _ => {}
+        }
+    });
+    daemon.configure("[retrieval]\nmax_original_chars=1000");
     let scope_file = daemon.root.join("scope.json");
     std::fs::write(&scope_file, serde_json::to_vec(&scope("alpha")).unwrap()).unwrap();
     daemon.start();
@@ -247,13 +297,14 @@ fn source_union_budget_returns_partial_output_instead_of_failing_the_job() {
     assert_eq!(job["state"], "succeeded", "{job}");
     let output: Value = serde_json::from_str(job["result"]["output"].as_str().unwrap()).unwrap();
     assert_eq!(output["status"], "incomplete");
-    assert_eq!(output["items"].as_array().unwrap().len(), 16);
-    assert!(
-        output["coverage"]["gaps"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|g| g == "source_budget")
+    assert_eq!(output["items"].as_array().unwrap().len(), 13);
+    assert_eq!(
+        output["items"][12]["memory"]["revision"]["key"]["id"],
+        "span-19"
+    );
+    assert_eq!(
+        output["coverage"]["gaps"],
+        json!(["character_budget", "source_budget"])
     );
     let receipt = daemon.cli(&[
         "receipt",

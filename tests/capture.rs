@@ -270,10 +270,17 @@ async fn out_of_order_backfill_and_concurrent_replay_keep_originals_and_missing_
             .missing,
         Some(reference("late"))
     );
-    assert!(one.event.raw.len() > 1 && one.event.normalized.len() > 1);
+    let sources = &one.event.normalized;
+    assert!(one.event.raw.len() > 1 && sources.len() > 1);
+    // Identical raw chunks share a blob. Equal text at different offsets has distinct sources.
+    assert_eq!(one.event.raw[0], one.event.raw[1]);
+    assert_eq!(sources[0].content_sha256, sources[1].content_sha256);
+    for pair in sources.windows(2) {
+        assert_eq!(pair[1].revision, pair[0].revision + 1);
+    }
     assert_eq!(c.raw(&one).unwrap(), raw);
     assert_eq!(c.text(&one).unwrap(), child.text);
-    let source = &one.event.normalized[0];
+    let source = &sources[0];
     assert!(matches!(
         Domain::new(&store)
             .source(&source.event_id, source.revision)
@@ -478,15 +485,34 @@ async fn duplicate_final_delivery_has_one_logical_final_and_a_conflict_cannot_ov
 
 #[tokio::test]
 async fn replay_preserves_first_observation_and_equal_text_events_remain_distinct() {
+    use akasha_otsuge::storage::{Change, CommitRequest};
+
     let f = Fixture::new();
     let store = f.open().await;
     let c = Capture::new(&store);
     let b = binding("stream");
+    let evidence = |seq, generation: u64| {
+        let entry = store.outbox(seq).unwrap().unwrap();
+        let [part] = entry.revisions.as_slice() else {
+            panic!("expected one revision per evidence receipt");
+        };
+        assert_eq!((entry.commit_seq, part.commit_seq), (seq, seq));
+        let receipt = store.receipt(&part.key.id).unwrap().unwrap();
+        assert_eq!(receipt.request_id, part.key.id);
+        assert_eq!(receipt.commit_seq, seq);
+        assert_eq!(receipt.config_generation, generation);
+        assert_eq!(receipt.revisions, entry.revisions);
+        (receipt, store.recorded_at_ms(seq).unwrap())
+    };
     let mut draft = event("a", "same words\n末尾 \0");
     let original = c
         .ingest(&b, &draft, b"\0raw\xff", &ingress(), None, 1)
         .await
         .unwrap();
+    let raw = original.event.raw[0].revision.commit_seq;
+    let source = original.event.normalized[0].revision;
+    assert_eq!((source, original.revision), (raw + 1, raw + 2));
+    let first = [evidence(raw, 1), evidence(source, 1)];
     draft.observed_time_ms = 900;
     draft.source_version = "2.0".into();
     assert_eq!(
@@ -504,7 +530,13 @@ async fn replay_preserves_first_observation_and_equal_text_events_remain_distinc
         .ingest(&b, &draft, b"\0raw\xff", &ingress(), None, 2)
         .await
         .unwrap();
-    assert_ne!(original.revision, second.revision);
+    assert_eq!(second.event.raw, original.event.raw);
+    // Only a fresh intent, source and publication are needed for the second event.
+    let next = second.event.normalized[0].revision;
+    assert_eq!(next, original.revision + 2);
+    assert_eq!(second.revision, next + 1);
+    let new_source = evidence(next, 2);
+    assert_eq!(c.text(&second).unwrap(), draft.text);
     assert_eq!(c.raw(&original).unwrap(), b"\0raw\xff");
     assert_eq!(c.text(&original).unwrap(), "same words\n末尾 \0");
     draft.event_id = "a".into();
@@ -519,15 +551,46 @@ async fn replay_preserves_first_observation_and_equal_text_events_remain_distinc
             .code,
         "CAPTURE_IDENTITY_CONFLICT"
     );
+    let last = store.sequence().unwrap();
     store.close().await.unwrap();
     let store = f.open().await;
     let c = Capture::new(&store);
+    assert!(c.event(&b, &reference("a"), source).unwrap().is_none());
     assert_eq!(
-        c.event(&b, &reference("a"), store.sequence().unwrap())
+        c.event(&b, &reference("a"), original.revision)
             .unwrap()
             .unwrap(),
         original
     );
+    assert_eq!(
+        c.ingest(&b, &draft, b"\0raw\xff", &ingress(), None, 3)
+            .await
+            .unwrap(),
+        original
+    );
+    for (receipt, clock) in first.into_iter().chain([new_source]) {
+        let seq = receipt.commit_seq;
+        let key = &receipt.revisions[0].key;
+        assert!(store.at(key, seq - 1).unwrap().is_none());
+        let row = store.at(key, seq).unwrap().unwrap();
+        assert_eq!(row.commit_seq, seq);
+        assert_eq!(store.recorded_at_ms(seq).unwrap(), clock);
+        let entry = store.outbox(seq).unwrap().unwrap();
+        assert_eq!(entry.revisions, receipt.revisions);
+        // A retry of the original single-change request must still match its digest.
+        let request = CommitRequest {
+            request_id: key.id.clone(),
+            config_generation: receipt.config_generation,
+            policy_revision: None,
+            changes: vec![Change {
+                key: row.key,
+                expected_revision: None,
+                content: row.content,
+            }],
+        };
+        assert_eq!(store.commit(&request).await.unwrap(), receipt);
+    }
+    assert_eq!(store.sequence().unwrap(), last);
     assert_eq!(c.raw(&original).unwrap(), b"\0raw\xff");
     store.close().await.unwrap();
 }
