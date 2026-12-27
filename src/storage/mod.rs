@@ -489,20 +489,33 @@ impl Storage {
             });
         }
         let receipt = CommitReceipt {
-            request_id: request.request_id.clone(),
+            request_id: request.request_id,
             request_sha256: request_hash,
             commit_seq: seq,
             revisions,
             config_generation: request.config_generation,
-            policy_revision: request.policy_revision.clone(),
+            policy_revision: request.policy_revision,
         };
-        tx.set(receipt_key.as_bytes(), serde_json::to_vec(&receipt)?)?;
+        // Format 2 sequences follow struct field order. Import resumes compare named objects byte-for-byte.
+        let refs: Vec<_> = receipt
+            .revisions
+            .iter()
+            .map(|r| ((&r.key.kind, &r.key.id), r.commit_seq))
+            .collect();
+        tx.set(
+            receipt_key.as_bytes(),
+            serde_json::to_vec(&(
+                &receipt.request_id,
+                &receipt.request_sha256,
+                seq,
+                &refs,
+                receipt.config_generation,
+                &receipt.policy_revision,
+            ))?,
+        )?;
         tx.set(
             format!("outbox/{seq:020}").as_bytes(),
-            serde_json::to_vec(&OutboxEntry {
-                commit_seq: seq,
-                revisions: receipt.revisions.clone(),
-            })?,
+            serde_json::to_vec(&(seq, refs))?,
         )?;
         // Only live snapshots need older counter values. Historical reads use timestamped record heads.
         tx.replace(SEQUENCE, seq.to_be_bytes().as_slice())?;

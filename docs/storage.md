@@ -53,7 +53,10 @@ Format 2 stores each revision as Zstd-compressed JSON. Readers accept both the
 original object and the compact sequence
 `[[kind, id], commit_seq, previous, content, content_sha256]`. The field order
 is fixed and the first revision has a null predecessor. Both forms can coexist
-in one store. Public JSON and archive records keep their named fields.
+in one store. Online commits also encode receipts, outbox entries and their
+nested references and keys as arrays in declaration order. Imports retain
+named objects for byte-for-byte resume checks. Public JSON and archive records
+keep their named fields.
 
 `CommitRequest` contains a stable request ID, positive configuration generation,
 optional policy revision and a nonempty batch of `Change`s. Every change names
