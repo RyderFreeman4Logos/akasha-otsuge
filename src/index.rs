@@ -1813,6 +1813,311 @@ impl Dataset {
         )?;
         Ok(catchup_of(&speculative)? != catchup_of(indices)?)
     }
+
+    /// Publish distinct (index name, column, uncommitted segments) groups in one version.
+    /// Each group is validated against the same snapshot before any is published.
+    pub async fn commit_index_segment_groups<T: IntoIndexSegment + Send>(
+        &mut self,
+        groups: Vec<(String, String, Vec<T>)>,
+    ) -> Result<()> {
+        if groups.is_empty() {
+            return Err(Error::invalid_input(
+                "CreateIndex: at least one index segment group is required".to_string(),
+            ));
+        }
+        let mut names = HashSet::new();
+        let mut fields = HashSet::new();
+        for (name, column, _) in &groups {
+            if name.is_empty() || column.is_empty() {
+                return Err(Error::invalid_input(
+                    "CreateIndex: empty index name or column".to_string(),
+                ));
+            }
+            if matches!(name.as_str(), FRAG_REUSE_INDEX_NAME | MEM_WAL_INDEX_NAME) {
+                return Err(Error::invalid_input(format!(
+                    "CreateIndex: reserved index name '{name}'"
+                )));
+            }
+            if !names.insert(name) {
+                return Err(Error::invalid_input(format!(
+                    "CreateIndex: duplicate index name '{name}'"
+                )));
+            }
+            if !fields.insert(self.schema().field_id(column)?) {
+                return Err(Error::invalid_input(format!(
+                    "CreateIndex: duplicate column '{column}'"
+                )));
+            }
+        }
+        // A CreateIndex transaction replaces existing segments by UUID across all names.
+        let mut ids: HashSet<_> = load_all_indices(self)
+            .await?
+            .iter()
+            .map(|idx| idx.uuid)
+            .collect();
+        let mut new_indices = Vec::new();
+        let mut removed_indices = Vec::new();
+        for (name, column, segments) in groups {
+            let (new, removed) = self
+                .prepare_index_segments(&name, &column, segments, Some(&mut ids))
+                .await?;
+            new_indices.extend(new);
+            removed_indices.extend(removed);
+        }
+        self.commit_prepared_index_segments(new_indices, removed_indices)
+            .await
+    }
+
+    async fn prepare_index_segments(
+        &self,
+        index_name: &str,
+        column: &str,
+        segments: Vec<impl IntoIndexSegment + Send>,
+        reserved_ids: Option<&mut HashSet<Uuid>>,
+    ) -> Result<(Vec<IndexMetadata>, Vec<IndexMetadata>)> {
+        let Some(field) = self.schema().field(column) else {
+            return Err(Error::index(format!(
+                "CreateIndex: column '{column}' does not exist"
+            )));
+        };
+
+        let segments = segments
+            .into_iter()
+            .map(IntoIndexSegment::into_index_segment)
+            .collect::<Result<Vec<_>>>()?;
+        if let Some(ids) = reserved_ids {
+            for segment in &segments {
+                if !ids.insert(segment.uuid()) {
+                    return Err(Error::invalid_input(format!(
+                        "CreateIndex: duplicate segment uuid {}",
+                        segment.uuid()
+                    )));
+                }
+            }
+        }
+        let dataset_fragments = self.fragment_bitmap.as_ref().clone();
+        if segments.first().is_some_and(|segment| {
+            segment
+                .index_details()
+                .type_url
+                .ends_with("NGramIndexDetails")
+        }) {
+            let has_retired_coverage = segments
+                .iter()
+                .any(|segment| !(segment.fragment_bitmap() - &dataset_fragments).is_empty());
+            let frag_reuse_index = self.open_frag_reuse_index(&NoOpMetricsCollector).await?;
+            let requires_rebuild = frag_reuse_index.as_ref().is_some_and(|frag_reuse_index| {
+                segments.iter().any(|segment| {
+                    append::fragment_reuse_affects_segment(
+                        frag_reuse_index,
+                        segment.fragment_bitmap(),
+                        segment.dataset_version(),
+                    )
+                })
+            });
+            if has_retired_coverage || requires_rebuild {
+                return Err(Error::invalid_input(
+                    "CreateIndex: NGram segments built before compaction must be rebuilt or merged \
+                     with merge_existing_index_segments before commit"
+                        .to_string(),
+                ));
+            }
+        }
+        let new_indices =
+            build_index_metadata_from_segments(self, index_name, field.id, segments).await?;
+        validate_segment_metadata(index_name, &new_indices)?;
+        validate_segment_index_details(index_name, &new_indices)?;
+
+        let incoming_type_url = new_indices[0]
+            .index_details
+            .as_ref()
+            .map(|details| details.type_url.clone());
+        let mut incoming_fragments = RoaringBitmap::new();
+        for segment in &new_indices {
+            // Mirrors `build_index_metadata_from_segments`'s guard, which
+            // already validated these exact segments. Kept in the same shape
+            // so this second look does not silently re-reject what that guard
+            // just accepted.
+            if segment.keyed_field() != Some(field.id) {
+                return Err(Error::invalid_input(format!(
+                    "CreateIndex: segment {} was built for fields {:?} (carried {:?}), \
+                     expected keyed field [{}]",
+                    segment.uuid, segment.fields, segment.covering_fields, field.id
+                )));
+            }
+            segment.validate_covering_fields()?;
+            if let Some(fragment_bitmap) = &segment.fragment_bitmap {
+                incoming_fragments |= fragment_bitmap.clone();
+            }
+        }
+
+        let existing_named_indices = load_all_indices_by_name(self, index_name).await?;
+        if existing_named_indices.iter().any(|idx| {
+            // Same name-collision rule as `CreateIndexBuilder`'s default-name
+            // loop in create.rs.
+            idx.keyed_field() != Some(field.id)
+        }) {
+            return Err(Error::index(format!(
+                "Index name '{index_name}' already exists with different fields, \
+                please specify a different name"
+            )));
+        }
+        let existing_different_type_url = existing_named_indices.iter().find_map(|idx| {
+            // Legacy metadata may omit index details. Its type cannot be proven
+            // compatible, so only a full replacement is safe.
+            let Some(existing_details) = idx.index_details.as_ref() else {
+                return Some("<unknown>".to_owned());
+            };
+            let existing_type_url = existing_details.type_url.as_str();
+            (Some(existing_type_url) != incoming_type_url.as_deref())
+                .then(|| existing_type_url.to_owned())
+        });
+        let missing_fragments = &dataset_fragments - &incoming_fragments;
+        if let Some(existing_type_url) = &existing_different_type_url
+            && !missing_fragments.is_empty()
+        {
+            return Err(Error::invalid_input(format!(
+                "CreateIndex: cannot change index '{}' from type '{}' to type '{}' with partial fragment coverage; incoming segments are missing current fragments {:?}",
+                index_name,
+                existing_type_url,
+                incoming_type_url.as_deref().unwrap_or("<missing>"),
+                missing_fragments.iter().collect::<Vec<_>>()
+            )));
+        }
+
+        let is_index_type_change = existing_different_type_url.is_some();
+        let existing_snapshot = existing_named_indices.clone();
+        // What a retained sibling has to agree with. Every incoming segment
+        // already carries the same pair: `build_index_metadata_from_segments`
+        // compares them against each other before this point.
+        let expected_fields = new_indices[0].fields.clone();
+        let expected_covering_fields = new_indices[0].covering_fields.clone();
+        let removed_indices = existing_named_indices
+            .into_iter()
+            .map(|idx| -> Result<Option<IndexMetadata>> {
+                // A logical index cannot combine segment types. Full current-fragment
+                // coverage was verified above, so a type change replaces every segment.
+                if is_index_type_change {
+                    return Ok(Some(idx));
+                }
+
+                let Some(existing_fragments) = idx.effective_fragment_bitmap(&dataset_fragments)
+                else {
+                    if incoming_fragments != dataset_fragments {
+                        return Err(Error::invalid_input(format!(
+                            "CreateIndex: cannot replace legacy index segment {} for '{}' with partial fragment coverage; rebuild all fragments in one commit",
+                            idx.uuid, index_name
+                        )));
+                    }
+                    return Ok(Some(idx));
+                };
+
+                // A zero-fragment segment can be used to create an index while
+                // deferring the actual build. Such a segment is disjoint from every
+                // other segment but should still be removed.
+                if existing_fragments.is_empty() {
+                    return Ok(Some(idx));
+                }
+
+                if existing_fragments.is_disjoint(&incoming_fragments) {
+                    // Retained, so its declaration outlives this commit and has
+                    // to match what is being written: `IndexDescriptionImpl::try_new`
+                    // requires `fields` to be identical across the segments of one
+                    // logical index. Nothing above catches a disagreement, because
+                    // `keyed_fields` is the prefix left after the carried ones -- a
+                    // segment carrying columns keys on exactly what a plain one
+                    // keys on, and both pass the keyed-field guard.
+                    if idx.fields != expected_fields
+                        || idx.covering_fields != expected_covering_fields
+                    {
+                        return Err(Error::invalid_input(format!(
+                            "CreateIndex: incoming segments for '{}' declare fields {:?} and covering_fields {:?}, \
+                             but retained segment {} declares fields {:?} and covering_fields {:?}; \
+                             a logical index cannot mix declarations - rebuild every segment in one commit",
+                            index_name,
+                            expected_fields,
+                            expected_covering_fields,
+                            idx.uuid,
+                            idx.fields,
+                            idx.covering_fields
+                        )));
+                    }
+                    return Ok(None);
+                }
+
+                let uncovered = existing_fragments - &incoming_fragments;
+                if !uncovered.is_empty() {
+                    return Err(Error::invalid_input(format!(
+                        "CreateIndex: incoming segments for '{}' would orphan fragments {:?} from existing segment {}",
+                        index_name,
+                        uncovered.iter().collect::<Vec<_>>(),
+                        idx.uuid
+                    )));
+                }
+
+                Ok(Some(idx))
+            })
+            .collect::<Result<Vec<_>>>()?
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>();
+        // Segments that stay together must be compatible under the plugin's
+        // rules (for example identical hash parameters). Segments this commit
+        // removes are not consulted, so a full rebuild may change parameters.
+        let retained_indices: Vec<IndexMetadata> = existing_snapshot
+            .into_iter()
+            .filter(|idx| {
+                !removed_indices
+                    .iter()
+                    .any(|removed| removed.uuid == idx.uuid)
+            })
+            .collect();
+        validate_segment_params_compatible(&retained_indices, &new_indices)?;
+
+        // The query planner ranks coexisting vector segments under one contract.
+        // Validate after replacement selection so a full rebuild may change it.
+        let coexisting_indices = new_indices.iter().chain(retained_indices.iter());
+        let vector_segment_count = coexisting_indices
+            .clone()
+            .filter(|segment| segment_has_vector_details(segment))
+            .count();
+        if vector_segment_count > 1 {
+            let mut vector_indices = Vec::with_capacity(vector_segment_count);
+            for segment in coexisting_indices {
+                let index = self
+                    .open_vector_index_from_metadata(column, segment, &NoOpMetricsCollector)
+                    .await?;
+                vector_indices.push(index);
+            }
+            vector::ivf::validate_vector_query_compatibility(
+                &vector_indices,
+                &format!("CreateIndex: index '{index_name}'"),
+            )
+            .map_err(|error| Error::invalid_input(error.to_string()))?;
+        }
+
+        Ok((new_indices, removed_indices))
+    }
+
+    async fn commit_prepared_index_segments(
+        &mut self,
+        new_indices: Vec<IndexMetadata>,
+        removed_indices: Vec<IndexMetadata>,
+    ) -> Result<()> {
+        let transaction = Transaction::new(
+            self.manifest.version,
+            Operation::CreateIndex {
+                new_indices,
+                removed_indices,
+            },
+            None,
+        );
+
+        self.apply_commit(transaction, &Default::default(), &Default::default())
+            .await?;
+
+        Ok(())
+    }
 }
 
 #[async_trait]
@@ -2282,230 +2587,10 @@ impl DatasetIndexExt for Dataset {
         column: &str,
         segments: Vec<impl IntoIndexSegment + Send>,
     ) -> Result<()> {
-        let Some(field) = self.schema().field(column) else {
-            return Err(Error::index(format!(
-                "CreateIndex: column '{column}' does not exist"
-            )));
-        };
-
-        let segments = segments
-            .into_iter()
-            .map(IntoIndexSegment::into_index_segment)
-            .collect::<Result<Vec<_>>>()?;
-        let dataset_fragments = self.fragment_bitmap.as_ref().clone();
-        if segments.first().is_some_and(|segment| {
-            segment
-                .index_details()
-                .type_url
-                .ends_with("NGramIndexDetails")
-        }) {
-            let has_retired_coverage = segments
-                .iter()
-                .any(|segment| !(segment.fragment_bitmap() - &dataset_fragments).is_empty());
-            let frag_reuse_index = self.open_frag_reuse_index(&NoOpMetricsCollector).await?;
-            let requires_rebuild = frag_reuse_index.as_ref().is_some_and(|frag_reuse_index| {
-                segments.iter().any(|segment| {
-                    append::fragment_reuse_affects_segment(
-                        frag_reuse_index,
-                        segment.fragment_bitmap(),
-                        segment.dataset_version(),
-                    )
-                })
-            });
-            if has_retired_coverage || requires_rebuild {
-                return Err(Error::invalid_input(
-                    "CreateIndex: NGram segments built before compaction must be rebuilt or merged \
-                     with merge_existing_index_segments before commit"
-                        .to_string(),
-                ));
-            }
-        }
-        let new_indices =
-            build_index_metadata_from_segments(self, index_name, field.id, segments).await?;
-        validate_segment_metadata(index_name, &new_indices)?;
-        validate_segment_index_details(index_name, &new_indices)?;
-
-        let incoming_type_url = new_indices[0]
-            .index_details
-            .as_ref()
-            .map(|details| details.type_url.clone());
-        let mut incoming_fragments = RoaringBitmap::new();
-        for segment in &new_indices {
-            // Mirrors `build_index_metadata_from_segments`'s guard, which
-            // already validated these exact segments. Kept in the same shape
-            // so this second look does not silently re-reject what that guard
-            // just accepted.
-            if segment.keyed_field() != Some(field.id) {
-                return Err(Error::invalid_input(format!(
-                    "CreateIndex: segment {} was built for fields {:?} (carried {:?}), \
-                     expected keyed field [{}]",
-                    segment.uuid, segment.fields, segment.covering_fields, field.id
-                )));
-            }
-            segment.validate_covering_fields()?;
-            if let Some(fragment_bitmap) = &segment.fragment_bitmap {
-                incoming_fragments |= fragment_bitmap.clone();
-            }
-        }
-
-        let existing_named_indices = load_all_indices_by_name(self, index_name).await?;
-        if existing_named_indices.iter().any(|idx| {
-            // Same name-collision rule as `CreateIndexBuilder`'s default-name
-            // loop in create.rs.
-            idx.keyed_field() != Some(field.id)
-        }) {
-            return Err(Error::index(format!(
-                "Index name '{index_name}' already exists with different fields, \
-                please specify a different name"
-            )));
-        }
-        let existing_different_type_url = existing_named_indices.iter().find_map(|idx| {
-            // Legacy metadata may omit index details. Its type cannot be proven
-            // compatible, so only a full replacement is safe.
-            let Some(existing_details) = idx.index_details.as_ref() else {
-                return Some("<unknown>".to_owned());
-            };
-            let existing_type_url = existing_details.type_url.as_str();
-            (Some(existing_type_url) != incoming_type_url.as_deref())
-                .then(|| existing_type_url.to_owned())
-        });
-        let missing_fragments = &dataset_fragments - &incoming_fragments;
-        if let Some(existing_type_url) = &existing_different_type_url
-            && !missing_fragments.is_empty()
-        {
-            return Err(Error::invalid_input(format!(
-                "CreateIndex: cannot change index '{}' from type '{}' to type '{}' with partial fragment coverage; incoming segments are missing current fragments {:?}",
-                index_name,
-                existing_type_url,
-                incoming_type_url.as_deref().unwrap_or("<missing>"),
-                missing_fragments.iter().collect::<Vec<_>>()
-            )));
-        }
-
-        let is_index_type_change = existing_different_type_url.is_some();
-        let existing_snapshot = existing_named_indices.clone();
-        // What a retained sibling has to agree with. Every incoming segment
-        // already carries the same pair: `build_index_metadata_from_segments`
-        // compares them against each other before this point.
-        let expected_fields = new_indices[0].fields.clone();
-        let expected_covering_fields = new_indices[0].covering_fields.clone();
-        let removed_indices = existing_named_indices
-            .into_iter()
-            .map(|idx| -> Result<Option<IndexMetadata>> {
-                // A logical index cannot combine segment types. Full current-fragment
-                // coverage was verified above, so a type change replaces every segment.
-                if is_index_type_change {
-                    return Ok(Some(idx));
-                }
-
-                let Some(existing_fragments) = idx.effective_fragment_bitmap(&dataset_fragments)
-                else {
-                    if incoming_fragments != dataset_fragments {
-                        return Err(Error::invalid_input(format!(
-                            "CreateIndex: cannot replace legacy index segment {} for '{}' with partial fragment coverage; rebuild all fragments in one commit",
-                            idx.uuid, index_name
-                        )));
-                    }
-                    return Ok(Some(idx));
-                };
-
-                // A zero-fragment segment can be used to create an index while
-                // deferring the actual build. Such a segment is disjoint from every
-                // other segment but should still be removed.
-                if existing_fragments.is_empty() {
-                    return Ok(Some(idx));
-                }
-
-                if existing_fragments.is_disjoint(&incoming_fragments) {
-                    // Retained, so its declaration outlives this commit and has
-                    // to match what is being written: `IndexDescriptionImpl::try_new`
-                    // requires `fields` to be identical across the segments of one
-                    // logical index. Nothing above catches a disagreement, because
-                    // `keyed_fields` is the prefix left after the carried ones -- a
-                    // segment carrying columns keys on exactly what a plain one
-                    // keys on, and both pass the keyed-field guard.
-                    if idx.fields != expected_fields
-                        || idx.covering_fields != expected_covering_fields
-                    {
-                        return Err(Error::invalid_input(format!(
-                            "CreateIndex: incoming segments for '{}' declare fields {:?} and covering_fields {:?}, \
-                             but retained segment {} declares fields {:?} and covering_fields {:?}; \
-                             a logical index cannot mix declarations - rebuild every segment in one commit",
-                            index_name,
-                            expected_fields,
-                            expected_covering_fields,
-                            idx.uuid,
-                            idx.fields,
-                            idx.covering_fields
-                        )));
-                    }
-                    return Ok(None);
-                }
-
-                let uncovered = existing_fragments - &incoming_fragments;
-                if !uncovered.is_empty() {
-                    return Err(Error::invalid_input(format!(
-                        "CreateIndex: incoming segments for '{}' would orphan fragments {:?} from existing segment {}",
-                        index_name,
-                        uncovered.iter().collect::<Vec<_>>(),
-                        idx.uuid
-                    )));
-                }
-
-                Ok(Some(idx))
-            })
-            .collect::<Result<Vec<_>>>()?
-            .into_iter()
-            .flatten()
-            .collect::<Vec<_>>();
-        // Segments that stay together must be compatible under the plugin's
-        // rules (for example identical hash parameters). Segments this commit
-        // removes are not consulted, so a full rebuild may change parameters.
-        let retained_indices: Vec<IndexMetadata> = existing_snapshot
-            .into_iter()
-            .filter(|idx| {
-                !removed_indices
-                    .iter()
-                    .any(|removed| removed.uuid == idx.uuid)
-            })
-            .collect();
-        validate_segment_params_compatible(&retained_indices, &new_indices)?;
-
-        // The query planner ranks coexisting vector segments under one contract.
-        // Validate after replacement selection so a full rebuild may change it.
-        let coexisting_indices = new_indices.iter().chain(retained_indices.iter());
-        let vector_segment_count = coexisting_indices
-            .clone()
-            .filter(|segment| segment_has_vector_details(segment))
-            .count();
-        if vector_segment_count > 1 {
-            let mut vector_indices = Vec::with_capacity(vector_segment_count);
-            for segment in coexisting_indices {
-                let index = self
-                    .open_vector_index_from_metadata(column, segment, &NoOpMetricsCollector)
-                    .await?;
-                vector_indices.push(index);
-            }
-            vector::ivf::validate_vector_query_compatibility(
-                &vector_indices,
-                &format!("CreateIndex: index '{index_name}'"),
-            )
-            .map_err(|error| Error::invalid_input(error.to_string()))?;
-        }
-
-        let transaction = Transaction::new(
-            self.manifest.version,
-            Operation::CreateIndex {
-                new_indices,
-                removed_indices,
-            },
-            None,
-        );
-
-        self.apply_commit(transaction, &Default::default(), &Default::default())
+        let (new, removed) = self
+            .prepare_index_segments(index_name, column, segments, None)
             .await?;
-
-        Ok(())
+        self.commit_prepared_index_segments(new, removed).await
     }
 
     async fn load_scalar_index<'a, 'b>(
@@ -10439,6 +10524,118 @@ mod tests {
                 .to_string()
                 .contains("does not exist in the schema")
         );
+    }
+
+    #[tokio::test]
+    async fn test_commit_index_segment_groups_publishes_all_or_none() {
+        let dir = TempStrDir::default();
+        let mut dataset = write_two_int_column_dataset(&dir, 20).await;
+        let version = dataset.manifest.version;
+        let params = ScalarIndexParams::for_builtin(BuiltinIndexType::BTree);
+        let mut groups = Vec::new();
+        for column in ["id", "carried"] {
+            let name = format!("{column}_idx");
+            let segment = dataset
+                .create_index_builder(&[column], IndexType::BTree, &params)
+                .name(name.clone())
+                .execute_uncommitted()
+                .await
+                .unwrap();
+            groups.push((name, column.to_owned(), vec![segment]));
+        }
+
+        for reserved in [FRAG_REUSE_INDEX_NAME, MEM_WAL_INDEX_NAME] {
+            let mut invalid = groups.clone();
+            invalid[1].0 = reserved.to_owned();
+            let err = dataset
+                .commit_index_segment_groups(invalid)
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains("reserved index name"), "{err}");
+        }
+        for reason in ["empty", "name", "column", "uuid", "future dataset version"] {
+            let mut invalid = groups.clone();
+            match reason {
+                "empty" => invalid.clear(),
+                "name" => invalid[1].0 = groups[0].0.clone(),
+                "column" => invalid[1].1 = groups[0].1.clone(),
+                "uuid" => invalid[1].2[0].uuid = groups[0].2[0].uuid,
+                _ => invalid[1].2[0].dataset_version = version + 1,
+            }
+            let err = dataset
+                .commit_index_segment_groups(invalid)
+                .await
+                .unwrap_err();
+            if reason != "empty" {
+                assert!(err.to_string().contains(reason), "{err}");
+            }
+        }
+        assert_eq!(dataset.manifest.version, version);
+        let unchanged = Dataset::open(&dir).await.unwrap();
+        assert_eq!(unchanged.manifest.version, version);
+        assert!(unchanged.load_indices().await.unwrap().is_empty());
+
+        dataset
+            .commit_index_segment_groups(groups.clone())
+            .await
+            .unwrap();
+        let reopened = Dataset::open(&dir).await.unwrap();
+        assert_eq!(reopened.manifest.version, version + 1);
+        for (name, _, segments) in groups {
+            let committed = reopened.load_indices_by_name(&name).await.unwrap();
+            assert_eq!(committed.len(), 1);
+            assert_eq!(committed[0].uuid, segments[0].uuid);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_stale_index_segment_groups_cannot_rename_a_concurrent_segment() {
+        let dir = TempStrDir::default();
+        let mut first = write_two_int_column_dataset(&dir, 20).await;
+        let mut stale = Dataset::open(&dir).await.unwrap();
+        let params = ScalarIndexParams::for_builtin(BuiltinIndexType::BTree);
+        let id = first
+            .create_index_builder(&["id"], IndexType::BTree, &params)
+            .execute_uncommitted()
+            .await
+            .unwrap();
+        let carried = stale
+            .create_index_builder(&["carried"], IndexType::BTree, &params)
+            .execute_uncommitted()
+            .await
+            .unwrap();
+        first
+            .commit_existing_index_segments("a", "id", vec![id.clone()])
+            .await
+            .unwrap();
+
+        let independent = (
+            "carried_idx".to_string(),
+            "carried".to_string(),
+            vec![carried],
+        );
+        let result = stale
+            .commit_index_segment_groups(vec![
+                independent.clone(),
+                ("b".to_string(), "id".to_string(), vec![id.clone()]),
+            ])
+            .await;
+        assert!(
+            matches!(result, Err(Error::RetryableCommitConflict { .. })),
+            "{result:?}"
+        );
+        let reopened = Dataset::open(&dir).await.unwrap();
+        assert_eq!(reopened.manifest.version, first.manifest.version);
+        let indices = reopened.load_indices().await.unwrap();
+        assert_eq!(indices.len(), 1);
+        assert_eq!(indices[0].name, "a");
+        assert_eq!(indices[0].uuid, id.uuid);
+
+        stale
+            .commit_index_segment_groups(vec![independent])
+            .await
+            .unwrap();
+        assert_eq!(stale.load_indices().await.unwrap().len(), 2);
     }
 
     #[tokio::test]

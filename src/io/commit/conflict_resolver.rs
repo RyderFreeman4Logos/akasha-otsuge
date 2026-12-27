@@ -858,27 +858,13 @@ impl<'a> TransactionRebase<'a> {
                     new_indices: created_indices,
                     removed_indices: committed_removed_indices,
                 } => {
-                    let self_has_frag_reuse = new_indices
-                        .iter()
-                        .any(|idx| idx.name == FRAG_REUSE_INDEX_NAME);
-                    let other_has_frag_reuse = created_indices
-                        .iter()
-                        .any(|idx| idx.name == FRAG_REUSE_INDEX_NAME);
-                    let self_has_mem_wal =
-                        new_indices.iter().any(|idx| idx.name == MEM_WAL_INDEX_NAME);
-                    let other_has_mem_wal = created_indices
-                        .iter()
-                        .any(|idx| idx.name == MEM_WAL_INDEX_NAME);
-                    let has_regular_name_conflict = new_indices
-                        .iter()
-                        .filter(|idx| {
-                            idx.name != FRAG_REUSE_INDEX_NAME && idx.name != MEM_WAL_INDEX_NAME
+                    // The manifest replaces segments by UUID even across logical index names.
+                    let has_addition_conflict = new_indices.iter().any(|new_index| {
+                        created_indices.iter().any(|created_index| {
+                            created_index.name == new_index.name
+                                || created_index.uuid == new_index.uuid
                         })
-                        .any(|new_index| {
-                            created_indices
-                                .iter()
-                                .any(|created_index| created_index.name == new_index.name)
-                        });
+                    });
                     // An appended segment has no removed source UUID to identify the
                     // logical index it extends, so a concurrent same-name removal
                     // must conflict. Replacement-style maintenance is handled by
@@ -917,9 +903,7 @@ impl<'a> TransactionRebase<'a> {
                             })
                         });
 
-                    if (self_has_frag_reuse && other_has_frag_reuse)
-                        || (self_has_mem_wal && other_has_mem_wal)
-                        || has_regular_name_conflict
+                    if has_addition_conflict
                         || has_append_drop_conflict
                         || has_replaced_identity_conflict
                     {
@@ -5092,7 +5076,7 @@ mod tests {
     }
 
     #[test]
-    fn test_create_index_conflicts_only_on_same_name() {
+    fn test_create_index_conflicts_on_same_name_with_distinct_uuids() {
         let index0 = IndexMetadata {
             uuid: uuid::Uuid::new_v4(),
             name: "test".to_string(),
