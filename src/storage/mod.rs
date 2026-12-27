@@ -248,10 +248,22 @@ impl RecordKey {
 }
 
 pub(crate) fn hash(bytes: &[u8]) -> String {
-    Sha256::digest(bytes)
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
+    crate::capture::encode_hex(&Sha256::digest(bytes))
+}
+
+impl Change {
+    fn compressed_revision(&self, seq: u64) -> Result<Vec<u8>> {
+        // Format 2 readers accept both objects and sequences. Keep Revision and
+        // RecordKey field order fixed for these on-disk sequences.
+        let bytes = serde_json::to_vec(&(
+            (&self.key.kind, &self.key.id),
+            seq,
+            self.expected_revision,
+            &self.content,
+            hash(self.content.as_bytes()),
+        ))?;
+        Ok(zstd::bulk::compress(&bytes, 1)?)
+    }
 }
 
 fn number(bytes: Option<Vec<u8>>) -> Result<u64> {
@@ -460,16 +472,9 @@ impl Storage {
             if change.key.kind == RecordKind::Evidence && previous != 0 {
                 return Err(StorageError::new("IMMUTABLE_EVIDENCE"));
             }
-            let revision = Revision {
-                key: change.key.clone(),
-                commit_seq: seq,
-                previous: (previous != 0).then_some(previous),
-                content: change.content.clone(),
-                content_sha256: hash(change.content.as_bytes()),
-            };
             tx.set(
                 change.key.revision(seq).as_bytes(),
-                zstd::bulk::compress(&serde_json::to_vec(&revision)?, 1)?,
+                change.compressed_revision(seq)?,
             )?;
             #[cfg(test)]
             crash_tests::checkpoint("partial-stage");
@@ -484,20 +489,33 @@ impl Storage {
             });
         }
         let receipt = CommitReceipt {
-            request_id: request.request_id.clone(),
+            request_id: request.request_id,
             request_sha256: request_hash,
             commit_seq: seq,
             revisions,
             config_generation: request.config_generation,
-            policy_revision: request.policy_revision.clone(),
+            policy_revision: request.policy_revision,
         };
-        tx.set(receipt_key.as_bytes(), serde_json::to_vec(&receipt)?)?;
+        // Format 2 sequences follow struct field order. Import resumes compare named objects byte-for-byte.
+        let refs: Vec<_> = receipt
+            .revisions
+            .iter()
+            .map(|r| ((&r.key.kind, &r.key.id), r.commit_seq))
+            .collect();
+        tx.set(
+            receipt_key.as_bytes(),
+            serde_json::to_vec(&(
+                &receipt.request_id,
+                &receipt.request_sha256,
+                seq,
+                &refs,
+                receipt.config_generation,
+                &receipt.policy_revision,
+            ))?,
+        )?;
         tx.set(
             format!("outbox/{seq:020}").as_bytes(),
-            serde_json::to_vec(&OutboxEntry {
-                commit_seq: seq,
-                revisions: receipt.revisions.clone(),
-            })?,
+            serde_json::to_vec(&(seq, refs))?,
         )?;
         // Only live snapshots need older counter values. Historical reads use timestamped record heads.
         tx.replace(SEQUENCE, seq.to_be_bytes().as_slice())?;

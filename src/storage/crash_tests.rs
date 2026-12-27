@@ -612,6 +612,62 @@ fn commit_replaces_legacy_counter_history_and_preserves_active_readers() {
     });
 }
 
+#[tokio::test]
+async fn compact_online_receipts_coexist_with_imported_objects() {
+    let root = std::env::temp_dir().join(format!("akasha-receipts-{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    let _fixture = OwnedFixture(root.clone());
+    let source = config(&root.join("source"));
+    let target = config(&root);
+    let archive = root.join("archive");
+    let original = request("a");
+    let store = Storage::open(&source).await.unwrap();
+    let first = store.commit(&original).await.unwrap();
+    let outbox = store.outbox(1).unwrap().unwrap();
+    let objects = [
+        ("receipt/a", serde_json::to_vec(&first).unwrap()),
+        (
+            "outbox/00000000000000000001",
+            serde_json::to_vec(&outbox).unwrap(),
+        ),
+    ];
+    let raw = |store: &Storage, key: &str| {
+        let tx = store.tree.begin().unwrap();
+        tx.get(key.as_bytes()).unwrap().unwrap()
+    };
+    for (key, object) in &objects {
+        let bytes = raw(&store, key);
+        assert_eq!(bytes[0], b'[');
+        assert_eq!(object[0], b'{');
+        assert!(bytes.len() < object.len());
+    }
+    store.close().await.unwrap();
+    Storage::export_archive(&source, &archive).await.unwrap();
+    Storage::import_archive(&target, &archive).await.unwrap();
+    let store = Storage::open(&target).await.unwrap();
+    for (key, object) in objects {
+        assert_eq!(raw(&store, key), object);
+    }
+    let mut local = request("b");
+    local.policy_revision = None;
+    let second = store.commit(&local).await.unwrap();
+    assert_eq!(raw(&store, "receipt/b")[0], b'[');
+    assert_eq!(store.commit(&original).await.unwrap(), first);
+    assert_eq!(store.commit(&local).await.unwrap(), second);
+    assert_eq!(store.outbox(1).unwrap().unwrap(), outbox);
+    let local_outbox = store.outbox(2).unwrap().unwrap();
+    assert_eq!(local_outbox.revisions, second.revisions);
+    store.close().await.unwrap();
+    Storage::import_archive(&target, &archive).await.unwrap();
+    let mixed = root.join("mixed");
+    Storage::export_archive(&target, &mixed).await.unwrap();
+    let commits = std::fs::read(mixed.join("commits.jsonl")).unwrap();
+    let prefix = std::fs::read(archive.join("commits.jsonl")).unwrap();
+    let appended: serde_json::Value =
+        serde_json::from_slice(commits.strip_prefix(prefix.as_slice()).unwrap()).unwrap();
+    assert_eq!(appended["receipt"], serde_json::to_value(&second).unwrap());
+}
+
 #[test]
 fn import_batches_disjoint_heads_without_splitting_a_commit() {
     let root = std::env::temp_dir().join(format!("akasha-import-batch-{}", std::process::id()));

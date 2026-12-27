@@ -224,7 +224,7 @@ pub(crate) fn transcript_frame(
             kind: event_kind,
             text,
         },
-        raw_hex: raw.iter().map(|b| format!("{b:02x}")).collect(),
+        raw_hex: crate::capture::encode_hex(&raw),
     }))
 }
 

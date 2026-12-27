@@ -306,7 +306,7 @@ pub(super) fn decode(
             kind: event_kind,
             text,
         },
-        raw_hex: bytes.iter().map(|b| format!("{b:02x}")).collect(),
+        raw_hex: crate::capture::encode_hex(&bytes),
     })
 }
 

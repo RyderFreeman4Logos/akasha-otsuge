@@ -119,12 +119,7 @@ impl Sink {
         self.file.get_ref().sync_all()?;
         Ok(ArchiveFile {
             bytes: self.bytes,
-            sha256: self
-                .digest
-                .finalize()
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect(),
+            sha256: crate::capture::encode_hex(&self.digest.finalize()),
         })
     }
 }

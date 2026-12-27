@@ -9,6 +9,7 @@ use rusqlite::{Connection, OpenFlags, limits::Limit, types::ValueRef};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+pub(super) use crate::capture::encode_hex as hex;
 use crate::storage::{Result, StorageError};
 
 const DERIVED: &[&str] = &[
@@ -50,10 +51,6 @@ fn no_sidecars(path: &Path) -> Result<()> {
         }
     }
     Ok(())
-}
-
-pub(super) fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 fn file_hash(file: &mut File) -> Result<String> {
