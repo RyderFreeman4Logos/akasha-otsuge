@@ -2212,3 +2212,127 @@ async fn detached_exact_search_reopens_only_the_captured_immutable_segment() {
         .unwrap();
     assert!(search(store, params).await.is_err());
 }
+
+#[tokio::test]
+async fn single_term_cache_rechecks_store_mask_and_global_statistics() {
+    let rows = LanceCache::with_capacity(1 << 20);
+    let cache = Arc::new(LanceCache::no_cache());
+    let tokens = Arc::new(Tokens::new(vec!["spruce".into()], DocType::Text));
+    let first = MemBM25Scorer::new(24, 12, HashMap::from([("spruce".into(), 4)]));
+    let second = MemBM25Scorer::new(100, 30, HashMap::from([("spruce".into(), 17)]));
+    for base in [0, 20] {
+        let objects = Arc::new(ObjectStore::memory());
+        let store = Arc::new(LanceIndexStore::new(
+            objects.clone(),
+            "shared-path".into(),
+            cache.clone(),
+        ));
+        write_pair_partition(
+            &store,
+            0,
+            &[("ash", "spruce", base), ("spruce", "yew", base + 7)],
+        )
+        .await;
+        let original = load_test_index(store.clone(), vec![0]).await;
+        let plan_ref = original.detach_exact_search(tokens.clone(), 8192).unwrap();
+        let search = |plan: bool, blocked, scorer: MemBM25Scorer| {
+            let plan = plan.then_some(&plan_ref);
+            let tokens = tokens.clone();
+            let store = store.clone();
+            let cache = &cache;
+            let rows = &rows;
+            async move {
+                InvertedIndex::search_single_term_segment(
+                    store,
+                    cache,
+                    cache,
+                    rows,
+                    tokens,
+                    plan,
+                    10,
+                    Arc::new(BlockedRow(blocked)),
+                    Arc::new(NoOpMetricsCollector),
+                    &scorer,
+                )
+                .await
+                .unwrap()
+            }
+        };
+        let initial = search(true, base, first.clone()).await;
+        assert_eq!(initial.len(), 1);
+        assert_eq!(initial[0].row_id, base + 7);
+        let expected = original
+            .bm25_search_documents(
+                tokens.clone(),
+                Arc::new(FtsSearchParams::new().with_limit(Some(10))),
+                Operator::Or,
+                Arc::new(BlockedRow(base + 7)),
+                Arc::new(NoOpMetricsCollector),
+                Some(&second),
+            )
+            .await
+            .unwrap();
+        objects.io_stats_incremental();
+        let hit = search(false, base + 7, second.clone()).await;
+        assert_eq!(objects.io_stats_incremental().read_bytes, 0);
+        assert_eq!(hit, expected);
+        assert_ne!(initial[0].score, hit[0].score);
+    }
+}
+
+#[tokio::test]
+async fn sparse_match_checks_total_tokens_before_caching_rows() -> Result<()> {
+    let cache = Arc::new(LanceCache::no_cache());
+    let rows = LanceCache::with_capacity(1 << 20);
+    let store = Arc::new(LanceIndexStore::new(
+        Arc::new(ObjectStore::memory()),
+        "wrong-total".into(),
+        cache.clone(),
+    ));
+    // A single match in twenty documents would normally permit a sparse length read.
+    let docs: Vec<_> = (0..20)
+        .map(|i| (if i == 0 { "spruce" } else { "ash" }, "yew", i))
+        .collect();
+    write_pair_partition(&store, 0, &docs).await;
+    write_test_metadata(&store, vec![0], InvertedIndexParams::default()).await;
+    let schema = Arc::new(Schema::new(vec![
+        Field::new(ROW_ID, DataType::UInt64, false),
+        Field::new(NUM_TOKEN_COL, DataType::UInt32, false),
+    ]));
+    let mut writer = store
+        .new_index_file(&doc_file_path(0), schema.clone())
+        .await?;
+    writer
+        .write_record_batch(RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(UInt64Array::from_iter_values(0..20)),
+                Arc::new(UInt32Array::from(vec![2; 20])),
+            ],
+        )?)
+        .await?;
+    writer
+        .finish_with_metadata(HashMap::from([("total_tokens".into(), "41".into())]))
+        .await?;
+    let tokens = Arc::new(Tokens::new(vec!["spruce".into()], DocType::Text));
+    let global = MemBM25Scorer::new(41, 20, HashMap::from([("spruce".into(), 1)]));
+    for _ in 0..2 {
+        let error = InvertedIndex::search_single_term_segment(
+            store.clone(),
+            &cache,
+            &cache,
+            &rows,
+            tokens.clone(),
+            None,
+            5,
+            Arc::new(NoFilter),
+            Arc::new(NoOpMetricsCollector),
+            &global,
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("sums to 40"), "{error}");
+        assert_eq!(rows.size_bytes().await, 0);
+    }
+    Ok(())
+}

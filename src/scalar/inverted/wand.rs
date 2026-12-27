@@ -126,14 +126,14 @@ impl FrequencySlots {
 }
 
 /// Owns the top-k heap and the frequency slots referenced by its entries.
-struct TopKCollector {
+pub(super) struct TopKCollector {
     limit: usize,
     heap: TopKHeap,
     frequency_slots: FrequencySlots,
 }
 
 impl TopKCollector {
-    fn new(limit: usize, initial_capacity: usize) -> Self {
+    pub(super) fn new(limit: usize, initial_capacity: usize) -> Self {
         let initial_capacity = initial_capacity.min(limit);
         Self {
             limit,
@@ -144,7 +144,7 @@ impl TopKCollector {
 
     /// Insert a competitive result. When the heap is full, its evicted entry's
     /// frequency slot is cleared and reused before the replacement is pushed.
-    fn insert(
+    pub(super) fn insert(
         &mut self,
         doc: ScoredDoc,
         doc_length: u32,
@@ -199,12 +199,17 @@ impl TopKCollector {
         score.partial_cmp(&kth_score) != Some(std::cmp::Ordering::Greater)
     }
 
-    fn kth_score_if_full(&self) -> Option<f32> {
+    pub(super) fn kth_score_if_full(&self) -> Option<f32> {
         if self.heap.len() == self.limit {
             self.heap.peek().map(|entry| entry.0.0.score.0)
         } else {
             None
         }
+    }
+
+    // Exact single-term scores are final. Preserve the heap's native tie order.
+    pub(super) fn into_scored_docs(self) -> impl Iterator<Item = ScoredDoc> {
+        self.heap.into_iter().map(|Reverse((doc, ..))| doc)
     }
 
     fn into_candidates<C>(
@@ -1807,6 +1812,25 @@ pub(super) fn validate_modern_posting_doc_ids(
         list.posting_tail_codec,
         list.block_size,
     );
+    // Validate the adjacent frequency stream before the infallible posting iterator uses it.
+    let remainder = list.length as usize % list.block_size;
+    if remainder != 0 {
+        let block = list.blocks.value(last_block_idx);
+        let mut end = state.frequency_offset;
+        match list.posting_tail_codec {
+            super::PostingTailCodec::Fixed32 => end += 4 * remainder,
+            super::PostingTailCodec::VarintDelta => {
+                for _ in 0..remainder {
+                    super::encoding::decode_varint_u32(block, &mut end)?;
+                }
+            }
+        }
+        if end != block.len() {
+            return Err(Error::index(
+                "incorrect length for FTS posting tail frequencies",
+            ));
+        }
+    }
     let max_doc_id = state.doc_ids.last().copied().ok_or_else(|| {
         Error::index(format!(
             "modern FTS posting for token {token:?} has an empty final block"

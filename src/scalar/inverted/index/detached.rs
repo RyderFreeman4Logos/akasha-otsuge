@@ -259,3 +259,123 @@ impl DetachedExactSearch {
             .await
     }
 }
+
+// Visibility and the scorer belong to the caller's snapshot.
+struct TermRows {
+    binding: DetachedIndexBinding,
+    rows: super::single_term::SingleTermRows,
+}
+
+impl DeepSizeOf for TermRows {
+    fn deep_size_of_children(&self, _: &mut lance_core::deepsize::Context) -> usize {
+        self.binding.directory_bytes() + self.rows.heap_bytes()
+    }
+}
+
+struct TermKey(String);
+
+impl CacheKey for TermKey {
+    type ValueType = TermRows;
+    fn key(&self) -> std::borrow::Cow<'_, str> {
+        self.0.as_str().into()
+    }
+    fn type_name() -> &'static str {
+        "ExactTermRows"
+    }
+    fn schema() -> CacheKeySchema {
+        CacheKeySchema::new("lance.scalar.inverted.exact-term-rows", 1)
+    }
+    fn write_key(&self, builder: &mut KeyBuilder) {
+        builder.write_str(&self.0);
+    }
+}
+
+impl InvertedIndex {
+    /// Score one exact term on an immutable row segment. Scope each cache to
+    /// the segment and supply the original plan, or None after a counts hit.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn search_single_term_segment(
+        store: Arc<dyn IndexStore>,
+        cache: &LanceCache,
+        witness_cache: &LanceCache,
+        row_cache: &LanceCache,
+        tokens: Arc<Tokens>,
+        plan: Option<&DetachedExactSearch>,
+        limit: usize,
+        prefilter: Arc<dyn PreFilter>,
+        metrics: Arc<dyn MetricsCollector>,
+        global: &MemBM25Scorer,
+    ) -> Result<Vec<ScoredDoc>> {
+        if tokens.len() != 1
+            || tokens.get_token(0).len() > 256
+            || plan.is_some_and(|p| {
+                !p.binding.matches(store.as_ref()) || !Arc::ptr_eq(&tokens, &p.tokens)
+            })
+        {
+            return Err(Error::invalid_input(
+                "expected one exact term and its matching segment plan",
+            ));
+        }
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        prefilter.wait_for_ready().await?;
+        let key = TermKey(tokens.get_token(0).to_owned());
+        if let Some(hit) = row_cache.get_with_key(&key).await
+            && hit.binding.matches(store.as_ref())
+        {
+            return hit.rows.score(&key.0, global, &prefilter.mask(), limit);
+        }
+        let params = Arc::new(FtsSearchParams::new().with_limit(Some(limit)));
+        let index = match plan {
+            Some(plan) => {
+                Self::load_for_search(store.clone(), None, cache, Some(plan), None).await?
+            }
+            None => {
+                Self::load_segment_for_terms(store.clone(), cache, witness_cache, &tokens, &params)
+                    .await?
+            }
+        };
+        if index.params().get_document_granularity() != DocumentGranularity::Row
+            || !index.deleted_fragments().is_empty()
+        {
+            return Err(Error::invalid_input(
+                "segment search requires row documents and no deleted fragments",
+            ));
+        }
+        // Allow one partition boundary per row in the worst case.
+        let budget = row_cache.capacity_bytes().unwrap_or(0) / 128;
+        if let Some(native) = store.as_any().downcast_ref::<LanceIndexStore>()
+            && let Some(rows) = super::single_term::SingleTermRows::try_new(
+                &index,
+                &key.0,
+                metrics.as_ref(),
+                budget.saturating_sub(size_of::<TermRows>() + native.binding_bytes() + key.0.len())
+                    / 18,
+            )
+            .await?
+        {
+            let result = rows.score(&key.0, global, &prefilter.mask(), limit)?;
+            row_cache
+                .insert_with_key(
+                    &key,
+                    Arc::new(TermRows {
+                        binding: native.detached_binding(),
+                        rows,
+                    }),
+                )
+                .await;
+            return Ok(result);
+        }
+        index
+            .bm25_search_documents(
+                tokens,
+                params,
+                Operator::Or,
+                prefilter,
+                metrics,
+                Some(global),
+            )
+            .await
+    }
+}

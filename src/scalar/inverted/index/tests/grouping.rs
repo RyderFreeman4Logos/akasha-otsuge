@@ -36,6 +36,23 @@ async fn test_modern_posting_validation_is_cached_per_token() {
     assert!(!validation.load(Ordering::Acquire));
     assert!(!posting_reader.modern_posting_is_validated(0).unwrap());
 
+    let mut truncated = PostingListBuilder::new(false);
+    truncated.add(0, PositionRecorder::Count(1));
+    let batch = truncated.to_batch(vec![1.0]).unwrap();
+    let mut posting = PostingList::from_batch(&batch, Some(1.0), Some(1)).unwrap();
+    let PostingList::Compressed(list) = &mut posting else {
+        panic!("expected compressed postings")
+    };
+    let block = list.blocks.value(0);
+    list.blocks = LargeBinaryArray::from_iter_values([&block[..block.len() - 1]]);
+    assert!(
+        posting_reader
+            .ensure_modern_posting_validated(0, &posting)
+            .await
+            .is_err()
+    );
+    assert!(!posting_reader.modern_posting_is_validated(0).unwrap());
+
     let mut corrupt_builder = PostingListBuilder::new(false);
     corrupt_builder.add(1, PositionRecorder::Count(1));
     let corrupt_batch = corrupt_builder.to_batch(vec![1.0]).unwrap();

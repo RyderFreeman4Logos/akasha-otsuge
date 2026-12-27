@@ -116,6 +116,7 @@ mod posting_reader;
 mod prewarm;
 mod search;
 mod search_candidates;
+mod single_term;
 mod token_set;
 
 pub use cache::*;
