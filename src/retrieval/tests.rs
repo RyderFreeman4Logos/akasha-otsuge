@@ -526,6 +526,61 @@ async fn contiguous_prefix_records_superseded_and_not_required_completions() {
 }
 
 #[tokio::test]
+async fn incremental_completion_ranges_reopen_between_single_records() {
+    let fixture = Fixture::new();
+    let config = fixture.config();
+    let store = Storage::open(&config).await.unwrap();
+    let index = Index::open(&config, &store).await.unwrap();
+    let first = memory(&store, "setting", "original", None).await;
+    sync(&index, &store, first).await;
+    // The preceding checkpoint and 16 source/memory pairs span 32 entries plus one.
+    let mut last = first;
+    for i in 0..16 {
+        last = memory(&store, "setting", &format!("revision {i}"), Some(last)).await;
+    }
+    assert_eq!(last, first + 33);
+    let full = index.sync_batch(&store, last, 1, &|| Ok(())).await.unwrap();
+    assert_eq!(full.lexical_watermark, last - 1);
+    drop(index);
+    store.close().await.unwrap();
+
+    let store = Storage::open(&config).await.unwrap();
+    let index = Index::open(&config, &store).await.unwrap();
+    assert_eq!(sync(&index, &store, last).await.lexical_watermark, last);
+    let committed = store.sequence().unwrap();
+    sync(&index, &store, last).await;
+    assert_eq!(store.sequence().unwrap(), committed);
+    let read = |suffix: &str, seq: u64| {
+        store
+            .current(&RecordKey {
+                kind: RecordKind::State,
+                id: format!("search/completion{suffix}/{GENERATION}/{seq:020}"),
+            })
+            .unwrap()
+    };
+    let range = read("-range", first + 1).unwrap();
+    let value: serde_json::Value = serde_json::from_str(&range.content).unwrap();
+    assert_eq!(value["first"], first + 1);
+    assert_eq!(value["last"], last - 1);
+    let rows = value["outcomes_by_outbox_memory_order"].as_array().unwrap();
+    assert_eq!(rows.len(), 32);
+    for seq in first..=last {
+        assert_eq!(read("", seq).is_some(), seq == first || seq == last);
+        assert_eq!(read("-range", seq).is_some(), seq == first + 1);
+    }
+    for (i, row) in rows.iter().enumerate() {
+        let expected = if i > 0 && i % 2 == 0 {
+            serde_json::json!(["superseded"])
+        } else {
+            serde_json::json!([])
+        };
+        assert_eq!(*row, expected);
+    }
+    drop(index);
+    store.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn appended_index_retains_mixed_language_symbols_and_versions_after_reopen() {
     let fixture = Fixture::new();
     let config = fixture.config();

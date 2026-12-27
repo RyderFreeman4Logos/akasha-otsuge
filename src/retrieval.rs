@@ -1189,9 +1189,8 @@ impl Index {
         if before >= target {
             return Ok(progress);
         }
-        let end = mode.end(before, target);
+        let (end, mut completions) = mode.window(before, target);
         let mut changed = false;
-        let mut completions = CompletionLedger::new(mode.bulk());
         let mut pending = NativeBatch::new(self.owner.budget_mib);
         for seq in before + 1..=end {
             if (seq - before).is_multiple_of(32) {
@@ -1412,32 +1411,32 @@ struct Completion {
 }
 
 enum CompletionLedger {
-    Online(Vec<Change>),
-    Bulk {
+    Singles(Vec<Change>),
+    Range {
         outcomes: Vec<Vec<&'static str>>,
         records: usize,
     },
 }
 
 impl CompletionLedger {
-    fn new(bulk: bool) -> Self {
-        if bulk {
-            Self::Bulk {
+    fn new(range: bool) -> Self {
+        if range {
+            Self::Range {
                 outcomes: Vec::new(),
                 records: 0,
             }
         } else {
-            Self::Online(Vec::new())
+            Self::Singles(Vec::new())
         }
     }
 
     fn record(&mut self, generation: &str, seq: u64, entries: Vec<Completion>) -> Result<bool> {
         match self {
-            Self::Online(changes) => {
+            Self::Singles(changes) => {
                 changes.push(completion_change(generation, seq, entries)?);
                 Ok(false)
             }
-            Self::Bulk { outcomes, records } => {
+            Self::Range { outcomes, records } => {
                 *records += entries.len();
                 outcomes.push(entries.into_iter().map(|e| e.outcome).collect());
                 // Each transaction contributes at most 64 additional outcomes.
@@ -1448,8 +1447,8 @@ impl CompletionLedger {
 
     fn finish(self, generation: &str, first: u64) -> Result<Vec<Change>> {
         match self {
-            Self::Online(changes) => Ok(changes),
-            Self::Bulk { outcomes, .. } => Ok(vec![Change {
+            Self::Singles(changes) => Ok(changes),
+            Self::Range { outcomes, .. } => Ok(vec![Change {
                 key: RecordKey {
                     kind: RecordKind::State,
                     id: format!("search/completion-range/{generation}/{first:020}"),

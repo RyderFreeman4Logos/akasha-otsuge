@@ -155,7 +155,11 @@ The State key `search/completion-range/<generation>/<first>` contains inclusive
 `first` and `last` sequences. Entry `i` of `outcomes_by_outbox_memory_order`
 corresponds to outbox sequence `first + i`. Its values follow that transaction's
 Memory revision references in their stored order. An empty array means
-`not_required`. Ordinary incremental syncs retain the individual completion keys.
+`not_required`. Each full 32-sequence incremental window uses this same
+range format. Short incremental windows keep individual completion keys.
+Existing records stay in place across upgrades. For the benchmark seed corpus,
+use `corpus_index_audit` in `mixed` mode to verify both formats. Its strict
+`incremental` mode checks the historical all-single baseline.
 
 The bulk writer appends first revisions in bounded native batches. After reopen,
 each table checks for unpublished rows before it can append or skip deletion of
