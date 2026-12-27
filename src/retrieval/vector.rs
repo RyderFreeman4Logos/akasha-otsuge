@@ -88,6 +88,7 @@ pub(crate) struct VectorIndex {
     group_search: bool,
     checkpoint_rows: usize,
     schema: Arc<Schema>,
+    opened_version: u64,
     pub(super) maintained_version: std::sync::atomic::AtomicU64,
 }
 
@@ -174,6 +175,7 @@ impl VectorIndex {
             projections: Default::default(),
             generation: progress.generation.clone(),
             lexical_generation: lexical_generation.into(),
+            opened_version: table.version().await.map_err(index_error)?,
             table,
             schema,
             rankings: owner.search_cache.with_key_prefix("akasha-ann-cosine-16"),
@@ -184,6 +186,39 @@ impl VectorIndex {
             .max(1),
             maintained_version: std::sync::atomic::AtomicU64::new(0),
         })
+    }
+
+    pub(super) async fn compaction_exclusions(&self, version: u64) -> Result<Vec<u32>> {
+        use lance::index::DatasetIndexExt;
+
+        if version != self.opened_version {
+            return Ok(Vec::new());
+        }
+        // Reopening a clean fragment need not remap its entire IVF segment.
+        let dataset = self
+            .table
+            .dataset()
+            .ok_or_else(|| error("INDEX_MISSING"))?
+            .get()
+            .await
+            .map_err(index_error)?;
+        let indices = dataset.load_indices().await.map_err(index_error)?;
+        let mut coverage = indices
+            .iter()
+            .filter(|s| s.name == "vector_idx")
+            .filter_map(|s| s.fragment_bitmap.as_ref());
+        let Some(mut covered) = coverage.next().cloned() else {
+            return Ok(Vec::new());
+        };
+        for ids in coverage {
+            covered |= ids;
+        }
+        Ok(dataset
+            .iter_fragments()
+            .filter(|f| f.deletion_file.is_none() && f.overlays.is_empty() && f.files.len() == 1)
+            .filter_map(|f| u32::try_from(f.id).ok())
+            .filter(|id| covered.contains(*id))
+            .collect())
     }
 
     // A store from an interrupted older build can already have an entire unindexed vector table.

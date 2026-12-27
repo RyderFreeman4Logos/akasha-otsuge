@@ -1575,12 +1575,48 @@ async fn sparse_state_reuses_empty_pages_at_one_read_point() {
     assert_eq!((cold_pages, cold_keys), (31, 123));
     let cursor = old_cursor.unwrap();
 
+    // A search at a later read point must not displace the historical traversal.
+    domain
+        .applicable_rules(&reader(), &scope(), store.sequence().unwrap(), 0, 4)
+        .await
+        .unwrap();
     let (warm, warm_pages, warm_keys, _) = scan(&domain, at, None).await;
     assert_eq!(warm, expected);
     eprintln!(
         "sparse state cold pages={cold_pages} keys={cold_keys}, warm pages={warm_pages} keys={warm_keys}"
     );
-    assert!(warm_pages <= 4 && warm_keys <= 12);
+    assert_eq!((warm_pages, warm_keys), (1, 2));
+    let first = domain
+        .state(&reader(), &scope(), at, None, budget(1))
+        .await
+        .unwrap()
+        .data;
+    assert_eq!((first.items.len(), first.examined), (1, 1));
+    assert_eq!(first.items[0].memory.revision.key.id, expected[0].0);
+    let mut bytes = budget(4);
+    bytes.max_bytes = serde_json::to_vec(&first.items[0]).unwrap().len();
+    assert_eq!(
+        domain
+            .state(&reader(), &scope(), at, None, bytes)
+            .await
+            .unwrap()
+            .data,
+        first
+    );
+    bytes.max_bytes -= 1;
+    assert_eq!(
+        domain
+            .state(&reader(), &scope(), at, None, bytes)
+            .await
+            .unwrap_err()
+            .code,
+        "RESULT_TOO_LARGE"
+    );
+    let after_first = first.next.unwrap();
+    assert_eq!(
+        scan(&domain, at, Some(after_first.clone())).await.0,
+        expected[1..]
+    );
     let continued = scan(&domain, at, Some(cursor.clone())).await.0;
     // The first cold page contained only future keys. Insert another ID strictly
     // inside that particular proven range while the store and its cache stay open.
@@ -1640,6 +1676,9 @@ async fn sparse_state_reuses_empty_pages_at_one_read_point() {
 
     let reopened = fixture.open().await;
     let domain = Domain::new(&reopened);
+    // Reading only the suffix on a fresh store cannot prove the prefix empty.
+    assert_eq!(scan(&domain, at, Some(after_first)).await.0, expected[1..]);
+    assert_eq!(scan(&domain, at, None).await.0, expected);
     assert_eq!(scan(&domain, at, Some(cursor.clone())).await.0, continued);
     let now = reopened.sequence().unwrap();
     let current = scan(&domain, now, None).await.0;

@@ -27,6 +27,7 @@ use tokio::sync::Mutex;
 use crate::config::ResolvedConfig;
 
 pub use archive::ArchiveManifest;
+pub(crate) use history::CurrentRead;
 pub use mempal::{MempalArchive, migrate_mempal, migrate_mempal_previous};
 use native::PinnedTree;
 
@@ -165,6 +166,7 @@ pub type Result<T> = std::result::Result<T, StorageError>;
 const SEQUENCE: &[u8] = b"meta/commit_seq";
 const SCHEMA: &[u8] = b"meta/schema_version";
 pub const FORMAT_VERSION: u8 = 2;
+pub(crate) const EVIDENCE_BATCH: usize = 4;
 pub(crate) const MAX_RECORD_CONTENT_BYTES: usize = 128 * 1024;
 const MIB: usize = 1024 * 1024;
 
@@ -433,17 +435,102 @@ impl Storage {
     ) -> Result<CommitReceipt> {
         let mut writer = self.writer.clone().lock_owned().await;
         self.tree.ready_for_commit()?;
-        let mut request = match prepare()? {
+        let request = match prepare()? {
             CommitPlan::Write(request) => request,
             CommitPlan::Reuse(receipt) => return Ok(receipt),
         };
         request.validate()?;
+        let mut tx = self.tree.begin()?;
+        let mut pending = None;
+        let receipt = self.stage(&mut tx, request, &mut pending, use_reserved_space)?;
+        if let Some((last, _)) = pending {
+            for revision in &receipt.revisions {
+                writer.invalidate(&revision.key);
+            }
+            self.publish(tx, last, writer).await?;
+        }
+        Ok(receipt)
+    }
+
+    // Immutable chunks retain separate request IDs and logical commit points.
+    pub(crate) async fn commit_evidence(
+        &self,
+        changes: &[Change],
+        config_generation: u64,
+    ) -> Result<Vec<u64>> {
+        if changes.is_empty() || changes.len() > EVIDENCE_BATCH || config_generation == 0 {
+            return Err(StorageError::new("INVALID_STORAGE_REQUEST"));
+        }
+        let mut writer = self.writer.clone().lock_owned().await;
+        self.tree.ready_for_commit()?;
+        let mut tx = self.tree.begin()?;
+        let mut pending = None;
+        let mut seqs = Vec::with_capacity(changes.len());
+        for (index, change) in changes.iter().enumerate() {
+            if change.key.kind != RecordKind::Evidence || change.expected_revision.is_some() {
+                return Err(StorageError::new("INVALID_STORAGE_REQUEST"));
+            }
+            // A transaction must never stage two versions of the same head.
+            if let Some(i) = changes[..index].iter().position(|c| c.key == change.key) {
+                if changes[i].content != change.content {
+                    return Err(StorageError::new("IMMUTABLE_EVIDENCE"));
+                }
+                seqs.push(seqs[i]);
+                continue;
+            }
+            if let Some(old) = self.current(&change.key)? {
+                if old.content != change.content {
+                    return Err(StorageError::new("IMMUTABLE_EVIDENCE"));
+                }
+                let receipt = self.receipt(&change.key.id)?;
+                if !receipt.is_some_and(|r| {
+                    r.request_id == change.key.id
+                        && r.commit_seq == old.commit_seq
+                        && r.revisions
+                            .iter()
+                            .any(|v| v.key == change.key && v.commit_seq == old.commit_seq)
+                }) {
+                    return Err(StorageError::new("INVALID_EVIDENCE_RECEIPT"));
+                }
+                seqs.push(old.commit_seq);
+                continue;
+            }
+            let request = CommitRequest {
+                request_id: change.key.id.clone(),
+                config_generation,
+                policy_revision: None,
+                changes: vec![change.clone()],
+            };
+            request.validate()?;
+            let before = pending;
+            let receipt = self.stage(&mut tx, request, &mut pending, false)?;
+            if pending == before {
+                // An immutable head cannot disappear while its receipt survives.
+                return Err(StorageError::new("INVALID_EVIDENCE_RECEIPT"));
+            }
+            seqs.push(receipt.commit_seq);
+        }
+        if let Some((last, _)) = pending {
+            for change in changes {
+                writer.invalidate(&change.key);
+            }
+            self.publish(tx, last, writer).await?;
+        }
+        Ok(seqs)
+    }
+
+    fn stage(
+        &self,
+        tx: &mut Transaction,
+        mut request: CommitRequest,
+        pending: &mut Option<(u64, usize)>,
+        use_reserved_space: bool,
+    ) -> Result<CommitReceipt> {
         request.changes.sort_by(|a, b| a.key.cmp(&b.key));
         let (request_hash, bytes) = {
             let encoded = serde_json::to_vec(&request)?;
             (hash(&encoded), encoded.len())
         };
-        let mut tx = self.tree.begin()?;
         let receipt_key = format!("receipt/{}", request.request_id);
         if let Some(bytes) = tx.get_for_update(receipt_key.as_bytes())? {
             let receipt: CommitReceipt = serde_json::from_slice(&bytes)?;
@@ -453,10 +540,15 @@ impl Storage {
                 Err(StorageError::new("IDEMPOTENCY_CONFLICT"))
             };
         }
+        let (previous, total) = match *pending {
+            Some(pair) => pair,
+            None => (sequence(tx.get_for_update(SEQUENCE)?)?, 0),
+        };
+        let total = total + bytes;
         if !use_reserved_space {
-            self.check_write_space(bytes)?;
+            self.check_write_space(total)?;
         }
-        let seq = sequence(tx.get_for_update(SEQUENCE)?)?
+        let seq = previous
             .checked_add(1)
             .filter(|seq| *seq <= i64::MAX as u64)
             .ok_or_else(|| StorageError::new("SEQUENCE_EXHAUSTED"))?;
@@ -517,8 +609,6 @@ impl Storage {
             format!("outbox/{seq:020}").as_bytes(),
             serde_json::to_vec(&(seq, refs))?,
         )?;
-        // Only live snapshots need older counter values. Historical reads use timestamped record heads.
-        tx.replace(SEQUENCE, seq.to_be_bytes().as_slice())?;
         let recorded_at_ms = u64::try_from(
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -530,10 +620,18 @@ impl Storage {
             format!("clock/{seq:020}").as_bytes(),
             recorded_at_ms.to_be_bytes().as_slice(),
         )?;
-        // Evict before handing off the commit. The lease covers cancellation and unknown results.
-        for change in &request.changes {
-            writer.invalidate(&change.key);
-        }
+        *pending = Some((seq, total));
+        Ok(receipt)
+    }
+
+    async fn publish(
+        &self,
+        mut tx: Transaction,
+        seq: u64,
+        writer: tokio::sync::OwnedMutexGuard<history::ReadState>,
+    ) -> Result<()> {
+        // Only live snapshots need older counter values. Historical reads use timestamped record heads.
+        tx.replace(SEQUENCE, seq.to_be_bytes().as_slice())?;
         let tree = self.tree.clone();
         // Once admitted, the transaction and its serialization lease outlive a cancelled caller.
         tokio::spawn(async move {
@@ -564,7 +662,7 @@ impl Storage {
             code: "COMMIT_RESULT_UNKNOWN",
             source: Some(Box::new(source)),
         })??;
-        Ok(receipt)
+        Ok(())
     }
 
     pub fn sequence(&self) -> Result<u64> {

@@ -960,17 +960,15 @@ impl Index {
         let vector = vector.map(|v| (&v.table, &v.maintained_version, Some(v)));
         for (table, maintained, vector) in std::iter::once(lexical).chain(vector) {
             authorize()?;
-            if maintained.load(std::sync::atomic::Ordering::Relaxed)
-                == table.version().await.map_err(index_error)?
-            {
+            let version = table.version().await.map_err(index_error)?;
+            if maintained.load(std::sync::atomic::Ordering::Relaxed) == version {
                 continue;
             }
             let max_fragments = 64;
             let max_rows = if bulk { 16384 } else { 1024 };
-            let excluded_fragment_ids = if vector.is_none() {
-                lexical::compaction_exclusions(table, max_fragments, max_rows).await?
-            } else {
-                Vec::new()
+            let excluded_fragment_ids = match vector {
+                None => lexical::compaction_exclusions(table, max_fragments, max_rows).await?,
+                Some(v) => v.compaction_exclusions(version).await?,
             };
             let options = lancedb::table::CompactionOptions {
                 target_rows_per_fragment: if bulk { 8192 } else { 512 },

@@ -29,6 +29,20 @@ async fn submit_search(service: &Arc<Service>, scope: &Scope, id: &str) {
 }
 
 #[tokio::test]
+async fn admission_reuses_queued_heads_until_claim() {
+    let (root, service, binding) = fixture("hot-queue", "[runtime]\nmax_queued_jobs=1").await;
+    let submit = |id: &str| service.submit(id.into(), binding.clone(), root.0.join(id));
+    submit("first").await.unwrap();
+    assert_eq!(submit("second").await.unwrap_err().0, "RESOURCE_BUSY");
+    let hits = service.storage.head_hits().await;
+    assert_eq!(submit("second").await.unwrap_err().0, "RESOURCE_BUSY");
+    assert_eq!(service.storage.head_hits().await, hits + 1);
+    assert!(service.claim("first", 0).await.unwrap());
+    assert_eq!(submit("second").await.unwrap()["state"], "queued");
+    service.storage.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn serial_search_yields_only_to_its_waiting_captures() {
     let (root, mut service, binding) =
         fixture("serial-captures", "[runtime]\nmax_concurrent_jobs=1").await;

@@ -2315,7 +2315,8 @@ async fn segmented_ann_preserves_unindexed_rows_and_snapshot_during_native_updat
             .map(|i| (format!("r{i:03}"), i as u64 + 1))
             .collect::<Vec<_>>()
     };
-    table.add(records(0, 32)).execute().await.unwrap();
+    table.add(records(0, 16)).execute().await.unwrap();
+    table.add(records(16, 32)).execute().await.unwrap();
     assert_eq!(
         index.search(&query, &scope(), 8, || Ok(())).await.unwrap(),
         hits(32, &[])
@@ -2337,6 +2338,30 @@ async fn segmented_ann_preserves_unindexed_rows_and_snapshot_during_native_updat
         .execute()
         .await
         .unwrap();
+    // A metadata-only sync after reopening should preserve the two indexed fragments.
+    {
+        let reopened = Index::open(&cfg, &storage).await.unwrap();
+        let vector = reopened.vector_index(&storage, &cfg).await.unwrap();
+        let native = vector.table.dataset().unwrap();
+        let before = native.get().await.unwrap();
+        assert_eq!(before.count_fragments(), 2);
+        let results = vector.search(&query, &scope(), 8, || Ok(())).await.unwrap();
+        reopened
+            .maintain_tables(Some(&vector), true, &|| Ok(()))
+            .await
+            .unwrap();
+        assert!(Arc::ptr_eq(&before, &native.get().await.unwrap()));
+        assert_eq!(
+            vector.search(&query, &scope(), 8, || Ok(())).await.unwrap(),
+            results
+        );
+        assert_eq!(
+            vector
+                .projections
+                .load(std::sync::atomic::Ordering::Relaxed),
+            1
+        );
+    }
     for wave in 1..9 {
         table
             .add(records(32 * wave, 32 * (wave + 1)))
@@ -2488,6 +2513,23 @@ async fn segmented_ann_preserves_unindexed_rows_and_snapshot_during_native_updat
         // Remove a winner from each of the indexed and unindexed inputs.
         table.delete("id IN ('r286','r292')").await.unwrap();
         table.add(records(294, 300)).execute().await.unwrap();
+        let version = table.version().await.unwrap();
+        assert!(
+            index
+                .compaction_exclusions(version)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let reopened = Index::open(&cfg, &storage).await.unwrap();
+        let vector = reopened.vector_index(&storage, &cfg).await.unwrap();
+        let keep = vector.compaction_exclusions(version).await.unwrap();
+        // Leave the last indexed fragment with a deletion and both unindexed tails eligible.
+        assert_eq!(keep.len(), 9);
+        let current = vector.table.dataset().unwrap().get().await.unwrap();
+        for (i, f) in current.iter_fragments().enumerate() {
+            assert_eq!(keep.contains(&(f.id as u32)), i < 9);
+        }
         table
             .optimize(OptimizeAction::Compact {
                 options: CompactionOptions {
@@ -3211,6 +3253,22 @@ async fn watch_body_readers(
     root: &std::path::Path,
     suffix: &[u8],
 ) -> impl FnOnce() -> usize {
+    let counts = body_reader_counts(index, root, suffix).await;
+    move || {
+        let (opens, visited, watched) = counts();
+        if opens != 0 {
+            assert_eq!(visited, watched, "cold query skipped an FTS segment");
+        }
+        opens
+    }
+}
+
+#[cfg(target_os = "linux")]
+async fn body_reader_counts(
+    index: &Index,
+    root: &std::path::Path,
+    suffix: &[u8],
+) -> impl FnOnce() -> (usize, usize, usize) {
     use lance::index::DatasetIndexExt;
     use rustix::fs::inotify::{self, CreateFlags, ReadFlags, WatchFlags};
     use std::collections::HashSet;
@@ -3262,11 +3320,59 @@ async fn watch_body_readers(
             }
         }
         assert!(live.is_empty(), "cold query retained FTS segment readers");
-        if opens != 0 {
-            assert_eq!(visited, watched, "cold query skipped an FTS segment");
-        }
-        opens
+        assert!(visited.is_subset(&watched));
+        (opens, visited.len(), watched.len())
     }
+}
+
+#[tokio::test]
+async fn segmented_keyword_reuses_only_absent_terms_across_updates() {
+    let fixture = Fixture::new();
+    let config = fixture.config();
+    let store = Storage::open(&config).await.unwrap();
+    let index = Index::open(&config, &store).await.unwrap();
+    let scope = scope();
+    let key = hash(&serde_json::to_vec(&scope).unwrap());
+    for rows in [0..2, 2..4, 4..6] {
+        append_lexical_range(&index, rows, &scope).await;
+    }
+    lexical::ensure_indexes(&index.table, 1, true, true, &|| Ok(()))
+        .await
+        .unwrap();
+    assert_eq!(
+        keyword::segmented(&index, "topaz quartz quartz", &key, 5)
+            .await
+            .unwrap(),
+        Some(vec![])
+    );
+    let search = || keyword::segmented(&index, "quartz topaz", &key, 5);
+    assert_eq!(
+        index
+            .keyword("quartz distinctword0", &scope, 5)
+            .await
+            .unwrap()
+            .len(),
+        2
+    );
+    append_lexical_texts(
+        &index,
+        6..8,
+        &scope,
+        ["quartz".into(), "topaz".into()].into_iter(),
+    )
+    .await;
+    #[cfg(target_os = "linux")]
+    let old = watch_body_readers(&index, &fixture.0, b"_invert.lance").await;
+    assert_eq!(search().await.unwrap().unwrap().len(), 2);
+    lexical::ensure_indexes(&index.table, 1, true, true, &|| Ok(()))
+        .await
+        .unwrap();
+    index.table.delete("revision = 6").await.unwrap();
+    assert_eq!(search().await.unwrap(), Some(vec![("member-7".into(), 7)]));
+    #[cfg(target_os = "linux")]
+    assert_eq!(old(), 0, "reopened unchanged negative segments");
+    drop(index);
+    store.close().await.unwrap();
 }
 
 #[tokio::test]
@@ -3367,18 +3473,21 @@ async fn cold_scoped_keyword_matches_native_global_bm25_across_segments() {
     assert_eq!(unchanged(), 0, "no-op maintenance reopened postings");
     wrapper.update((*saved).clone());
     #[cfg(target_os = "linux")]
-    let replacement = watch_body_readers(&index, &fixture.0, b"_invert.lance").await;
+    let replacement = body_reader_counts(&index, &fixture.0, b"_invert.lance").await;
     assert_eq!(index.keyword(query, &own, 20).await.unwrap(), got);
     #[cfg(target_os = "linux")]
-    assert!(
-        replacement() > 0,
-        "replacement reused a different dataset's ranking"
+    assert_eq!(
+        replacement(),
+        (10, 5, 6),
+        "only the foreign segment can reuse its counts"
     );
+    let switched = index.keyword(query, &foreign, 20).await.unwrap();
     drop(index);
     let index = Index::open(&config, &store).await.unwrap();
     #[cfg(target_os = "linux")]
     let verify_readers = watch_body_readers(&index, &fixture.0, b"_invert.lance").await;
     let foreign_hits = index.keyword(query, &foreign, 20).await.unwrap();
+    assert_eq!(switched, foreign_hits);
     #[cfg(target_os = "linux")]
     assert_eq!(
         verify_readers(),

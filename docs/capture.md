@@ -38,6 +38,13 @@ schema and provenance checks. Event metadata is limited to 32 KiB; oversized
 input is refused, never silently truncated. Every manifest carries exact byte
 lengths, SHA-256 hashes and immutable revision references. Reads verify them.
 
+Between the intent and publication, up to four chunks share an Immediate
+transaction. Each new chunk retains its own ordered sequence, clock, outbox
+entry and receipt. Repeated raw bytes reuse the original revision even when
+the configuration changes. A staging error rolls back all new chunks in that group.
+The [storage recovery limits](storage.md) apply to the whole group. A partial
+WAL record spanning blocks can still require operator recovery.
+
 After all chunks are durable, one native transaction publishes the event
 manifest, logical-message state and optional checkpoint advancement. Staged
 intent/source/blob records do not constitute an accepted capture event. Consumers

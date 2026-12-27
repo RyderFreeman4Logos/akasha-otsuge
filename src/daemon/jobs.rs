@@ -5,7 +5,7 @@ use crate::capture::{Capture, PendingReason};
 use crate::domain::{Domain, ReadContext, Scope};
 use crate::ipc::CaptureInput;
 use crate::storage::{
-    Change, CommitRequest, MAX_RECORD_CONTENT_BYTES, RecordKey, RecordKind, hash,
+    Change, CommitRequest, MAX_RECORD_CONTENT_BYTES, RecordKey, RecordKind, Revision, hash,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -1205,12 +1205,32 @@ mod tests {
 
     #[tokio::test]
     async fn committed_job_status_remains_readable_during_admission_and_checks_the_live_grant() {
+        use futures::FutureExt;
+
         let (fixture, service, binding) = fixture("job-observation", "").await;
         service
             .submit("capture".into(), binding, fixture.0.join("input.jsonl"))
             .await
             .unwrap();
+        let poll = || service.show_job("capture", false);
+        assert_eq!(poll().await.unwrap()["state"], "queued");
+        let hits = service.storage.head_hits().await;
+        assert_eq!(poll().await.unwrap()["state"], "queued");
+        assert_eq!(service.storage.head_hits().await, hits + 1);
         assert!(service.claim("capture", 0).await.unwrap());
+        service
+            .storage
+            .serialized_read(|| {
+                let job = poll()
+                    .now_or_never()
+                    .expect("poll waited for writer")
+                    .unwrap();
+                assert_eq!(job["state"], "running");
+                Ok(())
+            })
+            .await
+            .unwrap();
+        assert_eq!(poll().await.unwrap()["state"], "running");
         service
             .submit_retrieval(
                 "search".into(),
@@ -1749,7 +1769,58 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn index_status_discards_raced_results_and_rechecks_the_grant() {
+        for (failed, restore) in [(false, false), (true, false), (true, true)] {
+            let (_dir, service, _) = fixture("index-status-grant", "").await;
+            let (started, mut ready) = tokio::sync::mpsc::channel(1);
+            let (resume, paused) = std::sync::mpsc::channel();
+            let reader = service.clone();
+            let observation = tokio::task::spawn_blocking(move || {
+                let first = std::cell::Cell::new(true);
+                tokio::runtime::Handle::current().block_on(reader.read_index_status(|| {
+                    if !first.replace(false) {
+                        return Ok(json!("fresh"));
+                    }
+                    started.try_send(()).unwrap();
+                    paused.recv_timeout(Duration::from_secs(10)).unwrap();
+                    if failed {
+                        Err(crate::storage::StorageError::new("INDEX_CORRUPT"))
+                    } else {
+                        Ok(json!("stale"))
+                    }
+                }))
+            });
+            ready.recv().await.unwrap();
+            service
+                .dispatch("revoke", Command::AccessSet { scope: None })
+                .await
+                .unwrap();
+            if restore {
+                service
+                    .dispatch(
+                        "restore",
+                        Command::AccessSet {
+                            scope: Some(owner_scope()),
+                        },
+                    )
+                    .await
+                    .unwrap();
+            }
+            resume.send(()).unwrap();
+            let result = observation.await.unwrap();
+            if restore {
+                assert_eq!(result.unwrap(), json!("fresh"));
+            } else {
+                assert_eq!(result.unwrap_err().0, "READ_DENIED");
+            }
+            service.storage.close().await.unwrap();
+        }
+    }
+
+    #[tokio::test]
     async fn index_queue_observation_returns_during_an_active_capture_page() {
+        use futures::FutureExt;
+
         let (fixture, service, binding) = fixture("queue-observation-batch", "").await;
         let path = fixture.0.join("capture.jsonl");
         std::fs::write(&path, "").unwrap();
@@ -1766,7 +1837,17 @@ mod tests {
             reached,
             resume: release,
         });
-        let worker = tokio::spawn(service.clone().execute_job("working".into()));
+        let guard = service.admission.lock().await;
+        let mut execution = Box::pin(service.clone().execute_job("working".into()));
+        let mut next = Box::pin(service.admission.lock());
+        assert!(futures::poll!(&mut execution).is_pending());
+        assert!(futures::poll!(&mut next).is_pending());
+        drop(guard);
+        assert!(futures::poll!(&mut execution).is_pending());
+        // The first page must not requeue behind a later admission.
+        assert!(futures::poll!(&mut next).is_pending());
+        drop(next);
+        let worker = tokio::spawn(execution);
         ready.await.unwrap();
         let point = service.storage.sequence().unwrap();
         let waiting_bytes = service
@@ -1776,23 +1857,24 @@ mod tests {
             .unwrap()
             .content
             .len();
-        let result = tokio::time::timeout(
-            Duration::from_secs(2),
-            service.dispatch(
-                "queue-read",
-                Command::IndexStatus {
-                    include_queue: true,
-                    include_build_epoch: true,
-                },
-            ),
-        )
-        .await;
+        let request = service.dispatch(
+            "queue-read",
+            Command::IndexStatus {
+                include_queue: true,
+                include_build_epoch: true,
+            },
+        );
+        let result = service
+            .storage
+            .serialized_read(|| Ok(request.now_or_never()))
+            .await
+            .unwrap();
         resume.send(()).unwrap();
         worker.await.unwrap().unwrap();
         service.cancel_job("waiting".into()).await.unwrap();
         service.storage.close().await.unwrap();
         let result = result
-            .expect("queue observation waited behind the capture page")
+            .expect("queue observation waited for the writer or capture page")
             .unwrap();
         assert_eq!(result["build_epoch"], 0);
         assert_eq!(
@@ -2249,18 +2331,19 @@ impl Service {
     }
 
     fn job(&self, id: &str) -> Result<(u64, Job)> {
-        let (seq, job, _) = self.job_with_size(id)?;
+        let (seq, job, _) = self.job_with_size(id, Storage::current)?;
         Ok((seq, job))
     }
 
-    fn job_with_size(&self, id: &str) -> Result<(u64, Job, usize)> {
+    fn job_with_size(
+        &self,
+        id: &str,
+        read: impl FnOnce(&Storage, &RecordKey) -> crate::storage::Result<Option<Revision>>,
+    ) -> Result<(u64, Job, usize)> {
         if !ipc::identifier(id) {
             return Err(Error("INVALID_REQUEST"));
         }
-        let revision = self
-            .storage
-            .current(&job_key(id))?
-            .ok_or(Error("JOB_NOT_FOUND"))?;
+        let revision = read(&self.storage, &job_key(id))?.ok_or(Error("JOB_NOT_FOUND"))?;
         let job: Job = serde_json::from_str(&revision.content)?;
         if job.schema_version != 1
             || job.id != id
@@ -2527,7 +2610,8 @@ impl Service {
             let mut rebuild_admitted = false;
             let mut sync_admitted = false;
             for id in &ids {
-                let (_, job, content_bytes) = service.job_with_size(id)?;
+                let (_, job, content_bytes) =
+                    service.job_with_size(id, Storage::current_for_poll)?;
                 sync_admitted |=
                     matches!(job.retrieval_plan, Some(crate::retrieval::Request::Sync));
                 rebuild_admitted |=
@@ -2736,8 +2820,8 @@ impl Service {
         };
         // Capture and pending retrieval jobs carry their complete visible state in one
         // committed revision. Check the live grant before returning that revision.
-        match self.job(id) {
-            Ok((_, job))
+        match self.job_with_size(id, Storage::current_for_poll) {
+            Ok((_, job, _))
                 if job.binding.is_some()
                     || (job.retrieval_plan.is_some()
                         && job.result.is_none()
@@ -3179,10 +3263,8 @@ impl Service {
     }
     async fn execute_job(self: Arc<Self>, id: String) -> Result<()> {
         self.require_local_job(&id)?;
-        let job = {
-            let _guard = self.admission.lock().await;
-            self.job(&id)?.1
-        };
+        let mut guard = self.admission.lock().await;
+        let (mut revision, mut job) = self.job(&id)?;
         let deadline = job.execution_deadline_ms.ok_or(Error("JOB_CORRUPT"))?;
         if job.model_plan.is_some()
             || job.retrieval_plan.is_some()
@@ -3190,6 +3272,7 @@ impl Service {
             || job.extraction_plan.is_some()
             || job.grill_plan.is_some()
         {
+            drop(guard);
             let started = job.started_at_ms.ok_or(Error("JOB_CORRUPT"))?;
             if started.checked_add(job.execution_budget_ms) != Some(deadline) {
                 return Err(Error("JOB_CORRUPT"));
@@ -3214,8 +3297,6 @@ impl Service {
         let remaining = Duration::from_millis(deadline.saturating_sub(ipc::now_ms()?));
         let end = tokio::time::Instant::now() + remaining;
         loop {
-            let _guard = self.admission.lock().await;
-            let (revision, mut job) = self.job(&id)?;
             if job.state != "running" || job.lease_owner.as_deref() != Some(&self.instance) {
                 return Err(Error("LEASE_LOST"));
             }
@@ -3352,10 +3433,12 @@ impl Service {
                         job.lease_until_ms = Some(now.saturating_add(30_000));
                         self.save_job(&job, Some(revision), vec![]).await?;
                     }
+                    drop(guard);
                     if !reached && pending != Some(PendingReason::Backlog) {
-                        drop(_guard);
                         tokio::time::sleep(Duration::from_millis(25)).await;
                     }
+                    guard = self.admission.lock().await;
+                    (revision, job) = self.job(&id)?;
                 }
                 Err(error)
                     if matches!(error.code, "CAPTURE_SOURCE_CHANGED" | "REVISION_CONFLICT")
@@ -3402,6 +3485,8 @@ impl Service {
         let mut checked_retirement_epoch = None;
         let mut retirement_retry = tokio::time::Instant::now();
         let mut tick = tokio::time::interval(Duration::from_secs(1));
+        // One sweep checks deadlines against the current time after a stall.
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut sweep = true;
         let outcome = async {
         loop {

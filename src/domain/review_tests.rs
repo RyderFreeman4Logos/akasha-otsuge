@@ -109,6 +109,7 @@ async fn seed(store: &Storage) -> ReviewDecision {
 
 #[tokio::test]
 async fn recall_loads_one_live_grant_per_serialized_operation() {
+    use futures::FutureExt;
     use history::GRANT_READS;
     let root = std::env::temp_dir().join(format!("akasha-grant-{}", std::process::id()));
     std::fs::create_dir(&root).unwrap();
@@ -154,6 +155,23 @@ async fn recall_loads_one_live_grant_per_serialized_operation() {
             let MemoryState::Active(item) = read.data else {
                 panic!("approved memory missing")
             };
+            let hit = ("memory".to_owned(), item.memory.revision.commit_seq);
+            let mut ranked = [
+                ("missing".into(), 1),
+                ("memory".into(), hit.1 - 1),
+                hit.clone(),
+                (" ".into(), 1),
+            ]
+            .into_iter();
+            domain
+                .visit_ranked(&reader, &mut ranked, |found| {
+                    assert_eq!(found, item);
+                    true
+                })
+                .await
+                .unwrap();
+            assert_eq!(ranked.len(), 1, "read past the valid prefix");
+            once();
             let draft = RecallDraft {
                 request_id: "selection".into(),
                 output: item.memory.record.draft.claim,
@@ -184,10 +202,48 @@ async fn recall_loads_one_live_grant_per_serialized_operation() {
                 project: Some("other".into()),
                 ..scope()
             };
-            domain
-                .set_read_grant("shrink", "operator", Some(&narrow), Some(grant), 1)
-                .await
-                .unwrap();
+            let mut seen = 0;
+            {
+                let mut visit = std::pin::pin!(domain.visit_ranked(
+                    &reader,
+                    std::iter::repeat_n(hit.clone(), 9),
+                    |_| {
+                        seen += 1;
+                        false
+                    }
+                ));
+                let mut shrink = std::pin::pin!(domain.set_read_grant(
+                    "shrink",
+                    "operator",
+                    Some(&narrow),
+                    Some(grant),
+                    1
+                ));
+                // Queue the grant change between the first and second batch.
+                store
+                    .serialized_read(|| {
+                        assert!(visit.as_mut().now_or_never().is_none());
+                        assert!(shrink.as_mut().now_or_never().is_none());
+                        Ok(())
+                    })
+                    .await
+                    .unwrap();
+                let (result, changed) = tokio::join!(visit, shrink);
+                changed.unwrap();
+                assert_eq!(result.unwrap_err().code, "READ_DENIED");
+            }
+            assert_eq!(seen, 8);
+            assert_eq!(GRANT_READS.with(|n| n.replace(0)), 2);
+            let ranked = [("missing".into(), 1), hit].into_iter();
+            assert_eq!(
+                domain
+                    .visit_ranked(&reader, ranked, |_| false)
+                    .await
+                    .unwrap_err()
+                    .code,
+                "READ_DENIED"
+            );
+            once();
             assert_eq!(
                 domain.get(&reader, "memory", None).await.unwrap_err().code,
                 "READ_DENIED"

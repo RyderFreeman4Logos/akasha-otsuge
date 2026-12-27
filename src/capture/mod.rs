@@ -6,8 +6,8 @@ pub use schema::*;
 
 use crate::domain::{Ingress, Scope, SourceDraft, SourceSpan, source_change};
 use crate::storage::{
-    Change, CommitPlan, CommitReceipt, CommitRequest, RecordKey, RecordKind, Result, RevisionRef,
-    Storage, StorageError, hash,
+    Change, CommitPlan, CommitReceipt, CommitRequest, EVIDENCE_BATCH, RecordKey, RecordKind,
+    Result, RevisionRef, Storage, StorageError, hash,
 };
 use serde::{Deserialize, Serialize};
 
@@ -122,28 +122,34 @@ impl<'a> Capture<'a> {
             .ok_or_else(|| error("CAPTURE_CORRUPT"))
     }
 
-    async fn immutable(&self, change: Change, config: u64) -> Result<RevisionRef> {
-        let receipt = self
+    async fn stage_chunks(
+        &self,
+        changes: &mut Vec<Change>,
+        config: u64,
+        seqs: &mut Vec<u64>,
+    ) -> Result<()> {
+        let committed = self
             .storage
-            .commit_or_reuse(|| {
-                if let Some(old) = self.storage.current(&change.key)? {
-                    if old.content != change.content {
-                        return Err(error("CAPTURE_IDENTITY_CONFLICT"));
-                    }
-                    return Ok(CommitPlan::Reuse(self.receipt(&change.key.id)?));
-                }
-                Ok(CommitPlan::Write(CommitRequest {
-                    request_id: change.key.id.clone(),
-                    config_generation: config,
-                    policy_revision: None,
-                    changes: vec![change.clone()],
-                }))
-            })
-            .await?;
-        Ok(RevisionRef {
-            key: change.key,
-            commit_seq: receipt.commit_seq,
-        })
+            .commit_evidence(changes, config)
+            .await
+            .map_err(|e| match e.code {
+                "IMMUTABLE_EVIDENCE" => error("CAPTURE_IDENTITY_CONFLICT"),
+                "INVALID_EVIDENCE_RECEIPT" => error("CAPTURE_CORRUPT"),
+                _ => e,
+            })?;
+        seqs.extend(committed);
+        #[cfg(test)]
+        for change in changes.iter() {
+            crate::storage::crash_tests::checkpoint(
+                if change.key.id.starts_with("capture-blob/") {
+                    "capture-raw"
+                } else {
+                    "capture-source"
+                },
+            );
+        }
+        changes.clear();
+        Ok(())
     }
 
     pub async fn ingest(
@@ -239,25 +245,25 @@ impl<'a> Capture<'a> {
             coverage: binding.coverage,
             publication_request_id: String::new(),
         };
+        let mut changes = Vec::with_capacity(EVIDENCE_BATCH);
+        let mut seqs = Vec::new();
         for part in raw.chunks(RAW_CHUNK) {
             let sha256 = hash(part);
-            let revision = self
-                .immutable(
-                    Change {
-                        key: key(RecordKind::Evidence, "capture-blob", &sha256),
-                        expected_revision: None,
-                        content: encode_hex(part),
-                    },
-                    intent.config_generation,
-                )
-                .await?;
+            let key = key(RecordKind::Evidence, "capture-blob", &sha256);
+            changes.push(Change {
+                key: key.clone(),
+                expected_revision: None,
+                content: encode_hex(part),
+            });
             record.raw.push(BlobPart {
-                revision,
+                revision: RevisionRef { key, commit_seq: 0 },
                 bytes: part.len(),
                 sha256,
             });
-            #[cfg(test)]
-            crate::storage::crash_tests::checkpoint("capture-raw");
+            if changes.len() == EVIDENCE_BATCH {
+                self.stage_chunks(&mut changes, intent.config_generation, &mut seqs)
+                    .await?;
+            }
         }
         let mut start = 0;
         while start < draft.text.len() {
@@ -286,17 +292,35 @@ impl<'a> Capture<'a> {
                 },
                 ingress,
             )?;
-            let revision = self.immutable(change, intent.config_generation).await?;
+            changes.push(change);
             record.normalized.push(SourceSpan {
                 event_id,
-                revision: revision.commit_seq,
+                revision: 0,
                 content_sha256: hash(text.as_bytes()),
                 start: 0,
                 end: text.len(),
             });
             start = end;
-            #[cfg(test)]
-            crate::storage::crash_tests::checkpoint("capture-source");
+            if changes.len() == EVIDENCE_BATCH {
+                self.stage_chunks(&mut changes, intent.config_generation, &mut seqs)
+                    .await?;
+            }
+        }
+        if !changes.is_empty() {
+            self.stage_chunks(&mut changes, intent.config_generation, &mut seqs)
+                .await?;
+        }
+        // Only publish a manifest after every referenced chunk is durable.
+        if seqs.len() != record.raw.len() + record.normalized.len() {
+            return Err(error("CAPTURE_CORRUPT"));
+        }
+        let revisions = record
+            .raw
+            .iter_mut()
+            .map(|p| &mut p.revision.commit_seq)
+            .chain(record.normalized.iter_mut().map(|s| &mut s.revision));
+        for (revision, seq) in revisions.zip(seqs) {
+            *revision = seq;
         }
         let event_key = event_key(&reference)?;
         let checkpoint_key = binding.checkpoint_key()?;

@@ -159,7 +159,7 @@ tokio::task_local! {
     pub(super) static GRANT_READS: std::cell::Cell<usize>;
 }
 
-/// Reuse only inside one synchronous serialized_read or commit_checked callback.
+/// Reuse only inside one synchronous callback holding the writer lease.
 pub(super) struct ReadPermission {
     allowed: Scope,
     revision: u64,
@@ -360,46 +360,97 @@ impl Domain<'_> {
         self.storage
             .read_current(|mut read| {
                 let permission = self.memory_permission(context, memory)?;
-                let current = read
-                    .current(&memory_key(memory))?
-                    .map(|row| self.read_memory(row))
-                    .transpose()?;
-                let current = permission.check_memory(current)?;
-                let validated = self.storage.sequence()?;
-                let read_seq = at.unwrap_or(validated);
-                let adopted = match at {
-                    Some(point) => self.adopted_at(memory, point, current)?,
-                    None => read
-                        .current(&adoption_key(memory))?
-                        .map(|state| self.resolve_adoption(state, memory, current))
-                        .transpose()?,
-                };
-                let data = match adopted {
-                    None => MemoryState::Absent,
-                    Some(memory) => {
-                        let timed = TimedMemory {
-                            recorded_at_ms: read.recorded_at_ms(memory.revision.commit_seq)?,
-                            memory,
-                        };
-                        if timed.memory.record.lifecycle == Lifecycle::Active {
-                            MemoryState::Active(timed)
-                        } else {
-                            MemoryState::Retired(timed)
-                        }
-                    }
-                };
-                Ok(ReadResult {
-                    data,
-                    read_seq,
-                    validated_at_seq: validated,
-                    retrieval_mode: if at.is_some() {
-                        RetrievalMode::HistoricalState
-                    } else {
-                        RetrievalMode::CurrentState
-                    },
-                })
+                self.get_locked(&mut read, &permission, memory, at, None)
             })
             .await
+    }
+
+    fn get_locked(
+        &self,
+        read: &mut crate::storage::CurrentRead<'_>,
+        permission: &ReadPermission,
+        memory: &str,
+        at: Option<u64>,
+        validated: Option<u64>,
+    ) -> Result<ReadResult<MemoryState>> {
+        let current = read
+            .current(&memory_key(memory))?
+            .map(|row| self.read_memory(row))
+            .transpose()?;
+        let current = permission.check_memory(current)?;
+        let validated = match validated {
+            Some(seq) => seq,
+            None => self.storage.sequence()?,
+        };
+        let read_seq = at.unwrap_or(validated);
+        let adopted = match at {
+            Some(point) => self.adopted_at(memory, point, current)?,
+            None => read
+                .current(&adoption_key(memory))?
+                .map(|state| self.resolve_adoption(state, memory, current))
+                .transpose()?,
+        };
+        let data = match adopted {
+            None => MemoryState::Absent,
+            Some(memory) => {
+                let timed = TimedMemory {
+                    recorded_at_ms: read.recorded_at_ms(memory.revision.commit_seq)?,
+                    memory,
+                };
+                if timed.memory.record.lifecycle == Lifecycle::Active {
+                    MemoryState::Active(timed)
+                } else {
+                    MemoryState::Retired(timed)
+                }
+            }
+        };
+        Ok(ReadResult {
+            data,
+            read_seq,
+            validated_at_seq: validated,
+            retrieval_mode: if at.is_some() {
+                RetrievalMode::HistoricalState
+            } else {
+                RetrievalMode::CurrentState
+            },
+        })
+    }
+
+    /// Stop on the first accepted prefix. Release the writer every eight candidates.
+    pub(crate) async fn visit_ranked(
+        &self,
+        context: &ReadContext,
+        mut ranked: impl Iterator<Item = (String, u64)>,
+        mut finished: impl FnMut(TimedMemory) -> bool,
+    ) -> Result<()> {
+        while let Some(first) = ranked.next() {
+            let stop = self
+                .storage
+                .read_current(|mut read| {
+                    let permission = self.memory_permission(context, &first.0)?;
+                    let mut validated = None;
+                    for (memory, revision) in std::iter::once(first).chain(&mut ranked).take(8) {
+                        if !id(&memory) {
+                            return Err(error("INVALID_MEMORY"));
+                        }
+                        let result =
+                            self.get_locked(&mut read, &permission, &memory, None, validated)?;
+                        validated = Some(result.validated_at_seq);
+                        if let MemoryState::Active(item) = result.data
+                            && item.memory.revision.commit_seq == revision
+                            && finished(item)
+                        {
+                            return Ok(true);
+                        }
+                    }
+                    Ok(false)
+                })
+                .await?;
+            if stop {
+                break;
+            }
+        }
+        Ok(())
     }
 
     fn scoped_memory_at(
@@ -437,6 +488,19 @@ impl Domain<'_> {
         cursor: Option<&StateCursor>,
         budget: PageBudget,
     ) -> Result<ReadResult<StatePage>> {
+        self.state_page(context, scope, at, cursor, budget, true)
+            .await
+    }
+
+    async fn state_page(
+        &self,
+        context: &ReadContext,
+        scope: &Scope,
+        at: u64,
+        cursor: Option<&StateCursor>,
+        budget: PageBudget,
+        remember_members: bool,
+    ) -> Result<ReadResult<StatePage>> {
         budget.validate()?;
         scope.validate()?;
         let query = hash(&serde_json::to_vec(&(1, "state", scope, at))?);
@@ -444,7 +508,7 @@ impl Domain<'_> {
             return Err(error("INVALID_CURSOR"));
         }
         self.storage
-            .read_state_ranges(|empty| {
+            .read_state_ranges(|empty, members| {
                 self.permission(context, Some(scope))?;
                 self.storage.check_point(at)?;
                 let prefix = scope_prefix(scope)?;
@@ -460,12 +524,22 @@ impl Domain<'_> {
                 if let Some(after) = after {
                     start.check_head_cursor(&end, after)?;
                 }
-                let keys = self.storage.head_keys(
-                    &start,
-                    &end,
-                    empty.through(&query, after).or(after),
-                    budget.limit,
-                )?;
+                let cached = if remember_members {
+                    members.page(&query, after, budget.limit)
+                } else {
+                    None
+                };
+                let remember_members = remember_members && cached.is_none();
+                let keys = match cached {
+                    Some(keys) => keys,
+                    None => self.storage.head_keys(
+                        &start,
+                        &end,
+                        empty.through(&query, after).or(after),
+                        budget.limit,
+                    )?,
+                };
+                let mut active = Vec::new();
                 let mut items = Vec::new();
                 let mut examined = 0;
                 let mut bytes = 0;
@@ -481,16 +555,23 @@ impl Domain<'_> {
                             break;
                         }
                         bytes += size;
+                        if remember_members {
+                            active.push(key);
+                        }
                         items.push(timed);
                     }
                     examined += 1;
                 }
+                let next = (examined < keys.len()).then(|| keys[examined - 1].id.as_str());
                 if items.is_empty() && examined > 0 {
                     empty.record(&query, after, &keys[examined - 1].id);
                 }
-                let next = (examined < keys.len()).then(|| StateCursor {
+                if remember_members {
+                    members.record(&query, after, &active, next);
+                }
+                let next = next.map(|id| StateCursor {
                     query_sha256: query,
-                    after: keys[examined - 1].id.clone(),
+                    after: id.to_owned(),
                 });
                 Ok(ReadResult {
                     data: StatePage {
@@ -553,7 +634,7 @@ impl Domain<'_> {
                 break;
             }
             let page = self
-                .state(
+                .state_page(
                     context,
                     &scope,
                     at,
@@ -563,6 +644,8 @@ impl Domain<'_> {
                         // A legal 128 KiB record also needs its bounded revision envelope.
                         max_bytes: 256 * 1024,
                     },
+                    // Rule lookups only read a prefix. Keep the historical traversal intact.
+                    false,
                 )
                 .await?
                 .data;

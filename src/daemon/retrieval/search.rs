@@ -1,5 +1,5 @@
 use super::*;
-use crate::domain::{Coverage, MemoryState, RecallDraft, RecallStatus, RetrievalMode, Truncation};
+use crate::domain::{Coverage, RecallDraft, RecallStatus, RetrievalMode, Truncation};
 
 impl Service {
     async fn search_read<T: Send + 'static>(
@@ -171,23 +171,23 @@ impl Service {
             .applicable_rules(&context, &scope, read_seq, now, limit)
             .await?;
         let mut selected: Vec<_> = rules.iter().map(|r| r.memory.revision.clone()).collect();
-        for ((memory_id, revision), _) in ranked.into_iter().take(limit) {
-            // Only a reranker can promote a later hit above an already valid prefix.
-            if retrieval.reranker.is_none() && selected.len() >= top_k {
-                break;
-            }
-            if let MemoryState::Active(timed) = domain.get(&context, &memory_id, None).await?.data
-                && timed.memory.revision.commit_seq == revision
-                && revision <= read_seq
-                && scope.contains(&timed.memory.record.draft.scope)
-                && timed.memory.record.draft.valid_at(now)
-            {
-                if selected.contains(&timed.memory.revision) {
-                    continue;
-                }
-                selected.push(timed.memory.revision.clone());
-                items.push(timed);
-            }
+        // Only a reranker can promote a later hit above an already valid prefix.
+        let full = |count| retrieval.reranker.is_none() && count >= top_k;
+        if !full(selected.len()) {
+            let candidates = ranked.into_iter().take(limit).map(|(key, _)| key);
+            domain
+                .visit_ranked(&context, candidates, |timed| {
+                    if timed.memory.revision.commit_seq <= read_seq
+                        && scope.contains(&timed.memory.record.draft.scope)
+                        && timed.memory.record.draft.valid_at(now)
+                        && !selected.contains(&timed.memory.revision)
+                    {
+                        selected.push(timed.memory.revision.clone());
+                        items.push(timed);
+                    }
+                    full(selected.len())
+                })
+                .await?;
         }
         if let Some(profile) = &retrieval.reranker {
             let mut scores = Vec::new();
@@ -353,7 +353,8 @@ impl Service {
                 coverage,
             ))
         };
-        let original_bytes = render(&items, &rules, &gaps)?.0.len();
+        let original = render(&items, &rules, &gaps)?;
+        let original_bytes = original.0.len();
         let mut truncated = false;
         if rules.len() > top_k {
             rules.truncate(top_k);
@@ -374,29 +375,27 @@ impl Service {
                     .chain(&draft.assumptions)
                     .map(|s| s.chars().count())
                     .sum::<usize>();
-            let mut candidate_sources = source_spans.clone();
+            let checkpoint = source_spans.len();
             for span in draft
                 .source_spans
                 .iter()
                 .chain(item.memory.record.approval.iter().map(|a| &a.source))
             {
-                if !candidate_sources.contains(span) {
-                    candidate_sources.push(span.clone());
+                if !source_spans.contains(span) {
+                    source_spans.push(span.clone());
                 }
             }
-            if candidate_sources.len() > 64 {
+            if source_spans.len() > 64 {
                 source_truncated = true;
-                truncated = true;
-                false
             } else if chars > remaining {
                 chars_truncated = true;
-                truncated = true;
-                false
             } else {
-                source_spans = candidate_sources;
                 remaining -= chars;
-                true
+                return true;
             }
+            source_spans.truncate(checkpoint);
+            truncated = true;
+            false
         };
         rules.retain(&mut accept);
         items.retain(&mut accept);
@@ -406,8 +405,12 @@ impl Service {
         if source_truncated {
             gaps.push("source_budget".into());
         }
+        let mut first_render = (!truncated).then_some(original);
         let (output, status, coverage) = loop {
-            let value = render(&items, &rules, &gaps)?;
+            let value = match first_render.take() {
+                Some(value) => value,
+                None => render(&items, &rules, &gaps)?,
+            };
             if value.0.len() <= 128 * 1024 {
                 break value;
             }

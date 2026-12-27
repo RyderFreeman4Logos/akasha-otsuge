@@ -102,6 +102,12 @@ impl PinnedTree {
         Ok(())
     }
 
+    pub(super) fn can_cache_poll(&self) -> bool {
+        self.pending_wal
+            .try_lock()
+            .is_ok_and(|pending| pending.sequence.is_none())
+    }
+
     pub(super) fn ready_for_commit(&self) -> Result<()> {
         // The writer lease excludes a new commit until reconciliation finishes.
         if self.pending_wal.lock().unwrap().sequence.is_some() {
