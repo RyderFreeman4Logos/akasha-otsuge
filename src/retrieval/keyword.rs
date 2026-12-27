@@ -107,6 +107,28 @@ async fn open_body(store: Arc<LanceIndexStore>, cache: &LanceCache) -> Result<Ar
     Ok(index)
 }
 
+// Each scoring pass below finishes before the next segment opens. Retain all
+// term IDs, but reserve space for just the largest segment's temporary maps.
+struct PlanBudget {
+    remaining: usize,
+    scratch: usize,
+}
+
+impl PlanBudget {
+    fn accept(&mut self, total: usize, retained: usize) -> Result<bool> {
+        if retained > total || total > self.remaining {
+            return Err(error("INDEX_CORRUPT"));
+        }
+        let scratch = self.scratch.max(total - retained);
+        if scratch > self.remaining - retained {
+            return Ok(false);
+        }
+        self.remaining -= retained;
+        self.scratch = scratch;
+        Ok(true)
+    }
+}
+
 pub(super) async fn segmented(
     index: &Index,
     query: &str,
@@ -211,8 +233,12 @@ pub(super) async fn segmented(
     let mut deleted = None;
     let mut matching = Vec::new();
     // Divide one metadata-cache-sized allowance among the daemon's 16 possible readers.
-    let mut remaining =
-        (cache.capacity_bytes().unwrap_or(0) + search_cache.capacity_bytes().unwrap_or(0)) / 16;
+    let mut budget = PlanBudget {
+        remaining: (cache.capacity_bytes().unwrap_or(0)
+            + search_cache.capacity_bytes().unwrap_or(0))
+            / 16,
+        scratch: 0,
+    };
     // BM25 document frequencies and average length come from the whole indexed corpus.
     for segment in &body {
         let (store, segment_cache) = body_store(&dataset, segment, &cache).await?;
@@ -228,7 +254,7 @@ pub(super) async fn segmented(
             &search_cache.with_key_prefix(&segment.uuid.to_string()),
             tokens.clone(),
             &params,
-            if in_scope { remaining } else { 0 },
+            if in_scope { budget.remaining } else { 0 },
         )
         .await
         .map_err(index_error)?;
@@ -239,12 +265,13 @@ pub(super) async fn segmented(
             *deleted.get_or_insert_with(Default::default) |= &stats.deleted_fragments;
         }
         if in_scope && stats.scorer.token_docs.values().any(|df| *df > 0) {
-            if let Some(plan) = &stats.plan {
-                remaining = remaining
-                    .checked_sub(plan.size_bytes())
-                    .ok_or_else(|| error("INDEX_CORRUPT"))?;
-            }
-            matching.push((segment, stats.plan));
+            let plan = match stats.plan {
+                Some(plan) if budget.accept(plan.size_bytes(), plan.retained_bytes())? => {
+                    Some(plan)
+                }
+                _ => None,
+            };
+            matching.push((segment, plan));
         }
         let stats = stats.scorer;
         global.total_tokens = global
@@ -317,4 +344,21 @@ pub(super) async fn segmented(
         .insert_with_key(&key, Arc::new(Ranking { snapshot, ids }))
         .await;
     Ok(Some(result))
+}
+
+#[test]
+fn serial_scoring_shares_only_the_largest_temporary_map_allowance() {
+    let mut budget = PlanBudget {
+        remaining: 100,
+        scratch: 0,
+    };
+    assert!(budget.accept(50, 10).unwrap());
+    assert!(budget.accept(80, 20).unwrap());
+    // The next plan fits on its own but would leave only 59 for the previous 60.
+    assert!(!budget.accept(20, 11).unwrap());
+    assert_eq!((budget.remaining, budget.scratch), (70, 60));
+    assert!(budget.accept(20, 10).unwrap());
+    assert_eq!((budget.remaining, budget.scratch), (60, 60));
+    assert!(budget.accept(61, 1).is_err());
+    assert!(budget.accept(1, 2).is_err());
 }
