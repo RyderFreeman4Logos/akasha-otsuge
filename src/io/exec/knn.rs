@@ -2273,6 +2273,12 @@ impl ExecutionPlan for ANNIvfSubIndexExec {
         let ds = self.dataset.clone();
         let column = self.query.column.clone();
         let indices = self.indices.clone();
+        // Each local segment has its own I/O scheduler. Decide once, before per-segment probe tuning.
+        let fixed_probe_limit = (query.minimum_nprobes > 0
+            && query.maximum_nprobes == Some(query.minimum_nprobes)
+            && ds.object_store.scheme() == "file"
+            && indices.iter().all(|index| index.base_id.is_none()))
+        .then_some(target_partitions.clamp(1, 8));
         // Per-segment fragment restriction, applied to every partition result before
         // the shared search accounting sees it. Only enabled when every segment has a
         // fragment_bitmap, mirroring the `all_have_bitmaps` gate in
@@ -2420,6 +2426,10 @@ impl ExecutionPlan for ANNIvfSubIndexExec {
                             target_partitions,
                             seg_mask.clone(),
                         );
+                        if fixed_probe_limit.is_some() {
+                            // Fixed probes exhaust the budget here, so no delta needs the late barrier.
+                            return DataFusionResult::Ok(early_search.boxed());
+                        }
                         let late_search = Self::late_search(
                             raw_index.clone(),
                             query,
@@ -2435,10 +2445,8 @@ impl ExecutionPlan for ANNIvfSubIndexExec {
                         DataFusionResult::Ok(early_search.chain(late_search).boxed())
                     }
                 })
-                // Must use flatten_unordered to avoid deadlock.
-                // Each delta stream is split into an early and late search.  The late search
-                // will not start until the early search is complete across all deltas.
-                .try_flatten_unordered(None)
+                // Adaptive probes need every delta in flight to release the shared late-search barrier.
+                .try_flatten_unordered(fixed_probe_limit)
                 .finally(move || {
                     // Publish the exact index-file I/O measured for this query
                     // (cache misses only) to the iops/requests/bytes_read gauges.
@@ -5221,6 +5229,70 @@ mod tests {
             &(initial_nprobes * num_deltas)
         );
         assert_find_partitions_elapsed_recorded(&stats);
+    }
+
+    #[tokio::test]
+    async fn fixed_probes_bound_local_segments_and_keep_masked_rows() {
+        use datafusion::{execution::TaskContext, prelude::SessionConfig};
+
+        let fixture = NprobesTestFixture::new(16, 10).await;
+        let indices = fixture.dataset.load_indices().await.unwrap();
+        assert_eq!(indices.len(), 10);
+        let query = Query {
+            column: "vector".into(),
+            key: fixture.get_centroid(0),
+            minimum_nprobes: 16,
+            maximum_nprobes: Some(16),
+            ..base_query()
+        };
+        // Keep one row per fragment so even the last segment must contribute.
+        let expected = fixture
+            .dataset
+            .fragment_bitmap
+            .iter()
+            .map(|id| u64::from(id) << 32)
+            .collect_vec();
+        let mask = RowAddrMask::from_allowed(expected.iter().copied().collect());
+        let plan = new_knn_exec(
+            Arc::new(fixture.dataset),
+            &indices,
+            &query,
+            PreFilterSource::None,
+            None,
+            Some(Arc::new(mask)),
+        )
+        .unwrap();
+        let context = TaskContext::default()
+            .with_session_config(SessionConfig::default().with_target_partitions(16));
+        let mut stream = plan.execute(0, Arc::new(context)).unwrap();
+        let searched = || {
+            plan.metrics()
+                .unwrap()
+                .sum_by_name(PARTITIONS_SEARCHED_METRIC)
+                .unwrap()
+                .as_usize()
+        };
+        let batches = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            let mut batches = Vec::new();
+            while let Some(batch) = stream.try_next().await.unwrap() {
+                if batches.is_empty() {
+                    assert!(searched() <= 8 * 16);
+                }
+                batches.push(batch);
+            }
+            batches
+        })
+        .await
+        .expect("fixed probes blocked on the late-search barrier");
+        assert_eq!(searched(), 10 * 16);
+        assert_eq!(
+            row_ids_of(&batches)
+                .into_iter()
+                .sorted_unstable()
+                .collect_vec(),
+            expected
+        );
+        assert!(dists_of(&batches).iter().all(|d| d.is_finite()));
     }
 
     #[rstest]
