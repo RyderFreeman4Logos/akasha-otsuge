@@ -392,6 +392,112 @@ async fn a_hard_delete_erases_the_history_below_it() {
 }
 
 #[test(tokio::test)]
+async fn range_key_hints_at_keep_other_comparators_conservative() {
+	struct Swap;
+	impl crate::Comparator for Swap {
+		fn name(&self) -> &str {
+			"test.Swap"
+		}
+
+		fn compare(&self, a: &[u8], b: &[u8]) -> std::cmp::Ordering {
+			fn order(x: u8) -> u8 {
+				match x {
+					b'b' => b'c',
+					b'c' => b'b',
+					_ => x,
+				}
+			}
+			a.iter().copied().map(order).cmp(b.iter().copied().map(order))
+		}
+
+		fn separator(&self, from: &[u8], _: &[u8]) -> Vec<u8> {
+			from.to_vec()
+		}
+
+		fn successor(&self, key: &[u8]) -> Vec<u8> {
+			key.to_vec()
+		}
+	}
+	let dir = TempDir::new("versioning_custom_hints").unwrap();
+	let opts = options(dir.path(), 0).with_comparator(Arc::new(Swap));
+	let tree = Tree::new(Arc::new(opts)).unwrap();
+	let tm = tree.core.task_manager.lock().unwrap().clone().unwrap();
+	tm.stop().await;
+	set_at(&tree, &[(b"c", b"old", 100)]).await;
+	flush(&tree);
+	set_at(&tree, &[(b"c", b"new", 200)]).await;
+	let tx = tree.begin().unwrap();
+	assert_eq!(tx.get_at(b"c", 100).unwrap(), Some(b"old".to_vec()));
+	assert_eq!(tx.range_key_hints_at(b"b", b"d", 100, 2).unwrap(), vec![(b"c".to_vec(), true)]);
+	drop(tx);
+	crash(&tree);
+}
+
+#[test(tokio::test)]
+async fn range_key_hints_at_keep_current_keys_and_never_exclude_a_versioned_hit() {
+	let dir = TempDir::new("versioning_hints").unwrap();
+	let tree = quiet(dir.path(), 0).await;
+	set_at(
+		&tree,
+		&[
+			(b"a", b"outside", 100),
+			(b"b", b"future", 101),
+			(b"c", b"old", 100),
+			(b"d", b"first", 100),
+			(b"e", b"later", 200),
+			(b"f", b"deleted", 100),
+			(b"g", b"covered", 100),
+			(b"h", b"boundary", 100),
+			(b"i", b"outside", 100),
+		],
+	)
+	.await;
+	flush(&tree);
+	let old = tree.begin().unwrap();
+	let mut writer = tree.begin().unwrap();
+	writer.set_at(b"c", b"new", 200).unwrap();
+	writer.set_at(b"d", b"second", 100).unwrap();
+	writer.set_at(b"e", b"backfill", 90).unwrap();
+	writer.soft_delete(b"f").unwrap();
+	writer.delete_range(b"g", b"h").unwrap();
+	assert!(writer.range_key_hints_at(b"b", b"i", 100, 2).is_err());
+	writer.commit().await.unwrap();
+	assert!(writer.range_key_hints_at(b"b", b"i", 100, 2).is_err());
+
+	let check = |txn: &Transaction| {
+		let mut range = txn.range(b"b", b"i").unwrap();
+		let mut current = Vec::new();
+		range.seek_first().unwrap();
+		while range.valid() {
+			current.push(range.key().user_key().to_vec());
+			range.next().unwrap();
+		}
+		for time in [0, 99, 100, 101, u64::MAX] {
+			for limit in [0, 1, 2, current.len(), current.len() + 1] {
+				let page = txn.range_key_hints_at(b"b", b"i", time, limit).unwrap();
+				assert_eq!(page.len(), current.len().min(limit));
+				for ((key, possible), expected) in page.iter().zip(&current) {
+					assert_eq!(key, expected);
+					let at = txn.get_at(key, time).unwrap();
+					assert!(*possible || at.is_none(), "{key:?} at {time}");
+				}
+			}
+		}
+		assert_eq!(
+			txn.range_key_hints_at(b"b", b"i", 100, 2).unwrap(),
+			vec![(b"b".to_vec(), false), (b"c".to_vec(), true)]
+		);
+	};
+	check(&old);
+	drop(old);
+	check(&tree.begin().unwrap());
+	flush(&tree);
+	compact(&tree);
+	check(&tree.begin().unwrap());
+	crash(&tree);
+}
+
+#[test(tokio::test)]
 async fn the_timestamp_range_of_history_keeps_what_is_inside_it() {
 	let dir = TempDir::new("versioning_ts_range").unwrap();
 	let tree = quiet(dir.path(), 0).await;
@@ -607,6 +713,7 @@ async fn a_versioned_tree_stores_the_timestamp_with_the_value_and_an_unversioned
 	let txn = plain.begin().unwrap();
 	assert!(txn.get_at(b"k", 1).is_err(), "an unversioned tree has no versions to ask for");
 	assert!(txn.history(b"a", b"z").is_err());
+	assert!(txn.range_key_hints_at(b"a", b"z", 1, 2).is_err());
 	crash(&plain);
 }
 
@@ -716,6 +823,10 @@ async fn what_a_database_without_timestamps_held_is_the_oldest_version() {
 		.unwrap();
 	inner.visible_seq_num.fetch_max(seq, std::sync::atomic::Ordering::SeqCst);
 
+	assert_eq!(
+		tree.begin().unwrap().range_key_hints_at(b"a", b"z", 0, 2).unwrap(),
+		vec![(b"k".to_vec(), true)]
+	);
 	set_at(&tree, &[(b"k", b"after", 500)]).await;
 	assert_eq!(get_at(&tree, b"k", 0), v(b"before"));
 	assert_eq!(get_at(&tree, b"k", 499), v(b"before"));

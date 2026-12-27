@@ -942,6 +942,46 @@ impl Transaction {
 		)
 	}
 
+	/// Returns the first `limit` current keys of [`Self::range`], each with a hint for
+	/// [`Self::get_at`] on the same snapshot. A false hint proves the key is absent at
+	/// `timestamp`. A true hint requires a lookup. The last slot is reserved for lookahead
+	/// and always carries a true hint if the page is full.
+	///
+	/// Requires a versioned tree and a readable transaction without pending writes.
+	pub fn range_key_hints_at<K: IntoBytes>(
+		&self,
+		start: K,
+		end: K,
+		timestamp: u64,
+		limit: usize,
+	) -> Result<Vec<(Key, bool)>> {
+		if self.closed {
+			return Err(Error::TransactionClosed);
+		}
+		if self.mode.is_write_only() {
+			return Err(Error::TransactionWriteOnly);
+		}
+		if !self.core.opts.enable_versioning {
+			return Err(Error::InvalidArgument("Versioning not enabled".to_string()));
+		}
+		if !self.write_set.is_empty() {
+			return Err(Error::InvalidArgument("Key hints require no pending writes".to_string()));
+		}
+		if limit == 0 || start.as_slice() >= end.as_slice() {
+			return Ok(Vec::new());
+		}
+		// Only the default order proves that this range includes every older version.
+		let timestamp = if Arc::ptr_eq(&self.core.opts.comparator, &crate::BYTEWISE)
+			&& Arc::ptr_eq(&self.core.opts.internal_comparator, &crate::INTERNAL_BYTEWISE)
+		{
+			timestamp
+		} else {
+			u64::MAX
+		};
+		let snapshot = self.snapshot.as_ref().ok_or(Error::NoSnapshot)?;
+		snapshot.range(Some(start.as_slice()), Some(end.as_slice()))?.key_hints_at(timestamp, limit)
+	}
+
 	/// Returns a unified history iterator over ALL versions of keys in the range.
 	///
 	/// Returns an iterator implementing `LSMIterator`. The versions of a key come newest

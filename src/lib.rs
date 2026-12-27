@@ -325,21 +325,23 @@ pub struct Options {
 	pub encryption_context: Option<Arc<EncryptionContext>>,
 }
 
+// Share the stateless defaults so a bytewise fast path can verify both comparators by identity.
+static BYTEWISE: std::sync::LazyLock<Arc<dyn Comparator>> =
+	std::sync::LazyLock::new(|| Arc::new(BytewiseComparator::default()));
+static INTERNAL_BYTEWISE: std::sync::LazyLock<Arc<dyn Comparator>> =
+	std::sync::LazyLock::new(|| Arc::new(InternalKeyComparator::new(Arc::clone(&BYTEWISE))));
+
 impl Default for Options {
 	fn default() -> Self {
 		let bf = LevelDBBloomFilter::new(10);
 		// Initialize the logical clock
 		let clock = Arc::new(DefaultLogicalClock::new());
 
-		let comparator: Arc<dyn Comparator> = Arc::new(crate::BytewiseComparator {});
-		let internal_comparator: Arc<dyn Comparator> =
-			Arc::new(InternalKeyComparator::new(Arc::clone(&comparator)));
-
 		Self {
 			block_size: 64 * 1024, // 64KB
 			block_restart_interval: 16,
-			comparator,
-			internal_comparator,
+			comparator: Arc::clone(&BYTEWISE),
+			internal_comparator: Arc::clone(&INTERNAL_BYTEWISE),
 			compression_per_level: Vec::new(),
 			filter_policy: Some(Arc::new(bf)),
 			// 32MB. The cache is sharded, and each shard enforces a

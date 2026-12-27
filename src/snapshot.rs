@@ -1185,6 +1185,30 @@ impl SnapshotIterator<'_> {
 		false
 	}
 
+	/// A sole, timestamped set can prove absence without a separate versioned seek.
+	pub(crate) fn key_hints_at(mut self, timestamp: u64, limit: usize) -> Result<Vec<(Key, bool)>> {
+		let mut keys = Vec::new();
+		self.seek_first()?;
+		while self.valid() {
+			let key = self.merge_iter.key();
+			let user_key = key.user_key().to_vec();
+			if keys.len() + 1 == limit {
+				// The last slot is lookahead. Don't advance beyond it.
+				keys.push((user_key, true));
+				break;
+			}
+			let future = key.kind() == InternalKeyKind::Set
+				&& ValueLocation::entry_time(key.kind(), self.merge_iter.value_encoded()?)
+					.is_some_and(|time| time > timestamp);
+			// Physical versions are adjacent in descending write order, regardless of timestamp.
+			let older =
+				self.merge_iter.next()? && self.merge_iter.key().user_key() == user_key.as_slice();
+			keys.push((user_key, !future || older));
+			self.skip_to_valid_forward()?;
+		}
+		Ok(keys)
+	}
+
 	/// Skip to the next valid entry in forward direction.
 	/// Valid = visible, latest version of user key, not a tombstone.
 	fn skip_to_valid_forward(&mut self) -> Result<bool> {
