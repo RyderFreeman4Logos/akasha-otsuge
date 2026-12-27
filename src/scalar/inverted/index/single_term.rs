@@ -14,8 +14,8 @@ pub(super) struct SingleTermRows {
 const MAX_ROWS: usize = 32_768;
 const MIN_ROW_BYTES: usize = 2;
 
-// Two or three varints need 2..=20 bytes. XOR retains the whole address across
-// fragment changes and nonmonotonic row order.
+// Two or three varints need 2..=20 bytes. Nearby rows stay small across varint
+// boundaries. Wrapping deltas also round-trip out-of-order addresses.
 fn encode_row(
     rows: &mut Vec<u8>,
     budget: usize,
@@ -24,21 +24,20 @@ fn encode_row(
     freq: u32,
     length: u32,
 ) -> bool {
-    // Reserve 0..=255 for native norms. Exact lengths outside those buckets
-    // still fit in five varint bytes after adding the offset.
-    let norm = quantize_doc_length(length);
-    let encoded_length = if dequantize_doc_length(norm) == length {
-        u64::from(norm)
-    } else {
-        u64::from(length) + 256
-    };
-    // The low bit indicates a non-unit frequency. Even a full u32 length still fits in five bytes.
     let Some(extra) = u64::from(freq).checked_sub(1) else {
         return false;
     };
-    let tag = (encoded_length << 1) | u64::from(extra != 0);
-    let fields = [previous ^ row, tag, extra];
-    let fields = &fields[..2 + usize::from(extra != 0)];
+    // The first 1024 tags cover all native norms and four frequency classes.
+    // Store exact lengths separately when the native norm is lossy.
+    let norm = quantize_doc_length(length);
+    let class = extra.min(3);
+    let tag = if dequantize_doc_length(norm) == length {
+        (class << 8) | u64::from(norm)
+    } else {
+        1024 + (u64::from(length) << 2) + class
+    };
+    let fields = [row.wrapping_sub(previous), tag, extra - class];
+    let fields = &fields[..2 + usize::from(class == 3)];
     let bytes = fields
         .iter()
         .copied()
@@ -56,21 +55,23 @@ fn encode_row(
 fn decode_row(rows: &mut &[u8], previous: u64) -> Result<(u64, u32, u32)> {
     let invalid = || Error::index("invalid cached single-term FTS row");
     let mut next = || decode_varint(rows).map_err(|_| invalid());
-    let row = previous ^ next()?;
+    let row = previous.wrapping_add(next()?);
     let tag = next()?;
-    let freq = if tag & 1 == 0 {
-        1
+    let (length, class) = if tag < 1024 {
+        (dequantize_doc_length(tag as u8), tag >> 8)
     } else {
+        (
+            u32::try_from((tag - 1024) >> 2).map_err(|_| invalid())?,
+            tag & 3,
+        )
+    };
+    let freq = if class == 3 {
         u32::try_from(next()?)
             .ok()
-            .filter(|&extra| extra != 0)
-            .and_then(|extra| extra.checked_add(1))
+            .and_then(|extra| extra.checked_add(4))
             .ok_or_else(invalid)?
-    };
-    let encoded_length = tag >> 1;
-    let length = match u8::try_from(encoded_length) {
-        Ok(norm) => dequantize_doc_length(norm),
-        Err(_) => u32::try_from(encoded_length - 256).map_err(|_| invalid())?,
+    } else {
+        class as u32 + 1
     };
     Ok((row, freq, length))
 }
@@ -266,7 +267,7 @@ mod tests {
                 assert_eq!(bytes.len(), 2);
             }
             if matches!(length, 1024 | 16_384) {
-                assert_eq!(bytes.len(), 3);
+                assert_eq!(bytes.len(), 2);
                 assert!(bytes.len() < 2 + encoded_len_varint(u64::from(length)));
             }
             let mut input = bytes.as_slice();
@@ -274,12 +275,42 @@ mod tests {
             assert!(input.is_empty());
         }
         let mut invalid = vec![7];
-        encode_varint((u64::from(u32::MAX) + 257) << 1, &mut invalid);
+        encode_varint((u64::from(u32::MAX) + 257) << 2, &mut invalid);
         assert!(decode_row(&mut invalid.as_slice(), 0).is_err());
-        for extra in [0, u64::from(u32::MAX), u64::MAX] {
-            let mut invalid = vec![7, 1];
+        for extra in [u64::from(u32::MAX) - 3, u64::MAX] {
+            let mut invalid = vec![7];
+            encode_varint(3 << 8, &mut invalid);
             encode_varint(extra, &mut invalid);
             assert!(decode_row(&mut invalid.as_slice(), 0).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn common_frequencies_share_the_length_tag() -> Result<()> {
+        for (length, sizes) in [(128, [2, 3, 3, 4, 4, 8]), (129, [3, 3, 3, 4, 4, 8])] {
+            for (freq, expected) in [1, 2, 3, 4, 5, u32::MAX].into_iter().zip(sizes) {
+                let mut bytes = Vec::new();
+                assert!(encode_row(&mut bytes, 20, 0, 1, freq, length));
+                assert_eq!(bytes.len(), expected);
+                let mut input = bytes.as_slice();
+                assert_eq!(decode_row(&mut input, 0)?, (1, freq, length));
+                assert!(input.is_empty());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn nearby_rows_cross_varint_boundaries_and_round_trip_in_either_order() -> Result<()> {
+        for (prev, row) in [(127, 128), (16383, 16384), (u64::MAX, 0)] {
+            let mut bytes = Vec::new();
+            assert!(encode_row(&mut bytes, 2, prev, row, 1, 1));
+            assert!(encode_row(&mut bytes, 13, row, prev, 1, 1));
+            let mut input = bytes.as_slice();
+            assert_eq!(decode_row(&mut input, prev)?, (row, 1, 1));
+            assert_eq!(decode_row(&mut input, row)?, (prev, 1, 1));
+            assert!(input.is_empty());
         }
         Ok(())
     }
@@ -569,8 +600,8 @@ mod tests {
     #[tokio::test]
     async fn bounds_all_partitions_and_reapplies_visibility() -> Result<()> {
         let mut index = fixture(2, &[0, 1, 2, 3, 4, 5, 6, 7]).await?;
-        // Each partition has three unit frequencies and five explicit frequencies.
-        let size = 2 * (3 * 2 + 5 * 3 + size_of::<u16>());
+        // Per partition, only the last of eight rows needs a separate frequency.
+        let size = 2 * (3 * 2 + 4 * 3 + 4 + size_of::<u16>());
         assert!(
             SingleTermRows::try_new(&index, "spruce", &NoOpMetricsCollector, size - 1)
                 .await?

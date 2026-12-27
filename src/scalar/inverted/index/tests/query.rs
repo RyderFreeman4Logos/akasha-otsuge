@@ -2236,6 +2236,7 @@ async fn cached_exact_ids_rebind_only_the_same_ordered_sequence_and_segment() {
         .detach_exact_search(original.clone(), usize::MAX)
         .unwrap();
     let (max, retained) = (plan.size_bytes(), plan.retained_bytes());
+    assert!(index.detach_exact_search(original.clone(), max).is_some());
     assert!(
         index
             .detach_exact_search(original.clone(), max - 1)
@@ -2261,7 +2262,18 @@ async fn cached_exact_ids_rebind_only_the_same_ordered_sequence_and_segment() {
     assert!(lookup(text(swapped), max).await.is_none());
     let mut repeated = words.clone();
     repeated.push("alpha".into());
-    assert!(lookup(text(repeated), max).await.is_none());
+    let repeated = text(repeated);
+    // One more small ID in each partition costs exactly two retained bytes.
+    let longer = index
+        .detach_exact_search(repeated.clone(), usize::MAX)
+        .unwrap();
+    assert_eq!(longer.retained_bytes(), retained + 2);
+    let entry = size_of::<(String, u32)>() + 1;
+    assert_eq!(
+        longer.size_bytes() - max,
+        2 * (5 + 3 * entry + "alpha".len())
+    );
+    assert!(lookup(repeated, max).await.is_none());
     let shifted = Tokens::with_positions(words.clone(), (1..=17).collect(), DocType::Text);
     assert!(lookup(Arc::new(shifted), max).await.is_none());
     for other in [
@@ -2279,6 +2291,7 @@ async fn cached_exact_ids_rebind_only_the_same_ordered_sequence_and_segment() {
     let check = |ids| plan.check_partitions(ids, TokenSetFormat::Fst, index.format_version());
     check(&[0, 7]).unwrap();
     assert!(check(&[0, 8]).is_err());
+    assert!(plan.partition_terms(8).is_err());
 
     let params = Arc::new(FtsSearchParams::new().with_limit(Some(10)));
     let global = MemBM25Scorer::new(100, 30, HashMap::from([("alpha".into(), 12)]));

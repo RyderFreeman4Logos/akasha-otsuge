@@ -80,6 +80,10 @@ impl TokenSet {
                 tokens.insert(term.clone(), *id);
             }
         }
+        Self::from_exact_map(tokens)
+    }
+
+    pub(super) fn from_exact_map(tokens: HashMap<String, u32>) -> Self {
         Self {
             tokens: TokenMap::HashMap(tokens),
             ..Self::default()
