@@ -203,12 +203,13 @@ For long exact text queries, a posting group with a single requested term
 can supply that term alone. Groups shared by multiple terms retain read-ahead.
 
 For a single term, the index cache can hold a complete list of row addresses,
-term frequencies and scoring lengths for an immutable segment. Variable-length
-integers encode the changed address bits between successive rows, the frequency
-and the scoring length. A compact length code is used only when it restores
-the exact scoring length. Within each modern segment, exact single-term text
-searches merge row partitions in partition ID order so parallel reads cannot
-choose different winners at a tied cutoff.
+term frequencies and scoring lengths for an immutable segment. Each row uses
+2–20 bytes. One variable-length integer encodes the changed address bits
+relative to the previous row. The low bit of the length field indicates
+whether an additional integer follows for occurrences beyond the first.
+The length code always restores the exact scoring length. Within each modern
+segment, exact single-term text searches merge row partitions in partition
+ID order so parallel reads cannot choose different winners at a tied cutoff.
 
 A separate cache for these lists and numeric dictionary
 IDs takes half of the existing index budget, capped at 16 MiB. A scope or
