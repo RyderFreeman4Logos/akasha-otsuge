@@ -2137,6 +2137,9 @@ async fn detached_exact_search_reopens_only_the_captured_immutable_segment() {
                 + tokens.len() * std::mem::size_of::<Option<u32>>())
     );
     assert!(plan.retained_bytes() < plan.size_bytes());
+    let ids = LanceCache::with_capacity(1 << 20);
+    plan.cache_ids(&ids).await;
+    assert_eq!(ids.stats().await.num_entries, 0, "short plans stay inline");
     for count in [57, 113] {
         let words = Arc::new(Tokens::new(
             (0..count).map(|i| format!("word{i}")).collect(),
@@ -2211,6 +2214,104 @@ async fn detached_exact_search_reopens_only_the_captured_immutable_segment() {
         .await
         .unwrap();
     assert!(search(store, params).await.is_err());
+}
+
+#[tokio::test]
+async fn cached_exact_ids_rebind_only_the_same_ordered_sequence_and_segment() {
+    let objects = Arc::new(ObjectStore::memory());
+    let readers = Arc::new(LanceCache::no_cache());
+    let directory =
+        |objects, name: &str| Arc::new(LanceIndexStore::new(objects, name.into(), readers.clone()));
+    let store = directory(objects.clone(), "original");
+    // Alpha has a different ID in each partition.
+    write_pair_partition(&store, 0, &[("alpha", "beta", 2)]).await;
+    write_pair_partition(&store, 7, &[("aardvark", "alpha", 21)]).await;
+    let index = load_test_index(store.clone(), vec![7, 0]).await;
+    let mut words = vec!["missing".to_owned(); 17];
+    words[0] = "alpha".into();
+    words[2] = "alpha".into();
+    let text = |words| Arc::new(Tokens::new(words, DocType::Text));
+    let original = text(words.clone());
+    let plan = index
+        .detach_exact_search(original.clone(), usize::MAX)
+        .unwrap();
+    let (max, retained) = (plan.size_bytes(), plan.retained_bytes());
+    assert!(
+        index
+            .detach_exact_search(original.clone(), max - 1)
+            .is_none()
+    );
+    let small = LanceCache::with_capacity(128 * retained - 1);
+    plan.cache_ids(&small).await;
+    assert_eq!(small.stats().await.num_entries, 0);
+    let cache =
+        LanceCache::with_backend(Arc::new(QuickCacheBackend::with_capacity(128 * retained)));
+    plan.cache_ids(&cache).await;
+    assert_eq!(
+        cache.stats().await.size_bytes,
+        retained - size_of_val(&plan) + size_of::<lance_core::cache::InternalCacheKey>()
+    );
+    drop(plan);
+    assert_eq!(Arc::strong_count(&original), 1);
+    let lookup =
+        |tokens, budget| DetachedExactSearch::cached(store.as_ref(), &cache, tokens, budget);
+    assert!(lookup(original.clone(), max - 1).await.is_none());
+    let mut swapped = words.clone();
+    swapped.swap(0, 1);
+    assert!(lookup(text(swapped), max).await.is_none());
+    let mut repeated = words.clone();
+    repeated.push("alpha".into());
+    assert!(lookup(text(repeated), max).await.is_none());
+    let shifted = Tokens::with_positions(words.clone(), (1..=17).collect(), DocType::Text);
+    assert!(lookup(Arc::new(shifted), max).await.is_none());
+    for other in [
+        directory(objects, "other"),
+        directory(Arc::new(ObjectStore::memory()), "original"),
+    ] {
+        assert!(
+            DetachedExactSearch::cached(other.as_ref(), &cache, original.clone(), max)
+                .await
+                .is_none()
+        );
+    }
+    let plan = lookup(text(words), max).await.unwrap();
+    assert_eq!((plan.size_bytes(), plan.retained_bytes()), (max, retained));
+    let check = |ids| plan.check_partitions(ids, TokenSetFormat::Fst, index.format_version());
+    check(&[0, 7]).unwrap();
+    assert!(check(&[0, 8]).is_err());
+
+    let params = Arc::new(FtsSearchParams::new().with_limit(Some(10)));
+    let global = MemBM25Scorer::new(100, 30, HashMap::from([("alpha".into(), 12)]));
+    let expected = index
+        .bm25_search_documents(
+            original,
+            params.clone(),
+            Operator::Or,
+            Arc::new(BlockedRow(2)),
+            Arc::new(NoOpMetricsCollector),
+            Some(&global),
+        )
+        .await
+        .unwrap();
+    assert_eq!(expected.len(), 1);
+    assert_eq!(expected[0].row_id, 21);
+    drop(index);
+    store.delete_index_file(&token_file_path(7)).await.unwrap();
+    let actual = plan
+        .search_documents(
+            store,
+            &readers,
+            params,
+            Operator::Or,
+            Arc::new(BlockedRow(2)),
+            Arc::new(NoOpMetricsCollector),
+            &global,
+        )
+        .await
+        .unwrap();
+    assert_eq!(actual.len(), 1);
+    assert_eq!(actual[0].row_id, 21);
+    assert_eq!(actual[0].score.0.to_bits(), expected[0].score.0.to_bits());
 }
 
 #[tokio::test]

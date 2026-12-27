@@ -2,16 +2,76 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use super::*;
+use crate::scalar::inverted::document_tokenizer::DocType;
 use crate::scalar::lance_format::{DetachedIndexBinding, LanceIndexStore};
 
 /// Exact token IDs for a second scoring pass over the same immutable index directory.
 /// Holds no dictionary, posting reader, document reader or strong storage handle.
 pub struct DetachedExactSearch {
-    binding: DetachedIndexBinding,
     tokens: Arc<Tokens>,
+    ids: PlanIds,
+}
+
+// Keep the original inline allocation for short queries. Only a long text query
+// can share its numeric lookup results with a future request.
+enum PlanIds {
+    Inline(ExactIds),
+    Shared(Arc<ExactIds>),
+}
+
+struct ExactIds {
+    binding: DetachedIndexBinding,
     parts: Box<[(u64, Box<[Option<u32>]>)]>,
     format: InvertedListFormatVersion,
     charged: usize,
+}
+
+impl ExactIds {
+    // LanceCache accounts for the Arc counters itself. Include them in the
+    // request budget as well, even when the cache still owns this allocation.
+    const SHARED_BYTES: usize = size_of::<Self>() + 2 * size_of::<usize>();
+
+    fn heap_bytes(&self) -> usize {
+        self.binding.directory_bytes()
+            + size_of_val(self.parts.as_ref())
+            + self
+                .parts
+                .iter()
+                .map(|(_, ids)| size_of_val(ids.as_ref()))
+                .sum::<usize>()
+    }
+}
+
+impl DeepSizeOf for ExactIds {
+    fn deep_size_of_children(&self, _: &mut lance_core::deepsize::Context) -> usize {
+        self.heap_bytes()
+    }
+}
+
+struct IdsKey<'a>(&'a Tokens);
+
+impl CacheKey for IdsKey<'_> {
+    type ValueType = ExactIds;
+    fn key(&self) -> std::borrow::Cow<'_, str> {
+        "exact-term-ids".into()
+    }
+    fn type_name() -> &'static str {
+        "ExactTermIds"
+    }
+    fn schema() -> CacheKeySchema {
+        CacheKeySchema::new("lance.scalar.inverted.exact-term-ids", 1)
+    }
+    fn write_key(&self, builder: &mut KeyBuilder) {
+        // The backend receives only the fixed-size hash of these framed fields.
+        for (i, term) in self.0.into_iter().enumerate() {
+            builder.write_str(term);
+            builder.write_u32(self.0.position(i));
+        }
+    }
+}
+
+fn long_text(tokens: &Tokens) -> bool {
+    tokens.len() > 16 && matches!(tokens.token_type(), DocType::Text)
 }
 
 /// Native global-statistics contribution and optional second-pass term IDs.
@@ -143,11 +203,15 @@ impl InvertedIndex {
                 .checked_add(t.len())
             },
         )?;
+        let shared = long_text(&tokens)
+            && self.deleted_fragments().is_empty()
+            && self.params().get_document_granularity() == DocumentGranularity::Row;
         let charged = self
             .partitions
             .len()
             .checked_mul(per_part)?
             .checked_add(std::mem::size_of::<DetachedExactSearch>())?
+            .checked_add(if shared { ExactIds::SHARED_BYTES } else { 0 })?
             .checked_add(store.binding_bytes())?;
         if charged > max_bytes {
             return None;
@@ -170,21 +234,68 @@ impl InvertedIndex {
         if parts.windows(2).any(|p| p[0].0 == p[1].0) {
             return None;
         }
-        Some(DetachedExactSearch {
+        let ids = ExactIds {
             binding: store.detached_binding(),
-            tokens,
             parts: parts.into_boxed_slice(),
             format: self.format_version(),
             charged,
+        };
+        Some(DetachedExactSearch {
+            tokens,
+            ids: if shared {
+                PlanIds::Shared(Arc::new(ids))
+            } else {
+                PlanIds::Inline(ids)
+            },
         })
     }
 }
 
 impl DetachedExactSearch {
+    fn ids(&self) -> &ExactIds {
+        match &self.ids {
+            PlanIds::Inline(ids) => ids,
+            PlanIds::Shared(ids) => ids,
+        }
+    }
+
+    /// Cache numeric IDs for this exact text sequence in a segment-scoped cache.
+    /// Short queries and plans larger than 1/128 of the cache are skipped.
+    pub async fn cache_ids(&self, cache: &LanceCache) {
+        if let PlanIds::Shared(ids) = &self.ids
+            && self.retained_bytes() <= cache.capacity_bytes().unwrap_or(0) / 128
+        {
+            cache
+                .insert_with_key(&IdsKey(&self.tokens), ids.clone())
+                .await;
+        }
+    }
+
+    /// Rebind cached IDs to the current request's exact terms. The caller still
+    /// supplies current visibility and corpus statistics at scoring time.
+    pub async fn cached(
+        store: &dyn IndexStore,
+        cache: &LanceCache,
+        tokens: Arc<Tokens>,
+        max_bytes: usize,
+    ) -> Option<Self> {
+        if !long_text(&tokens) {
+            return None;
+        }
+        let ids = cache.get_with_key(&IdsKey(&tokens)).await?;
+        if ids.charged > max_bytes || !ids.binding.matches(store) {
+            return None;
+        }
+        Some(Self {
+            tokens,
+            ids: PlanIds::Shared(ids),
+        })
+    }
+
     /// Charge for plan-owned allocations and transient exact maps. The query tokens
     /// are shared with the caller and with the other segments in the request.
     pub fn size_bytes(&self) -> usize {
-        self.charged
+        self.ids().charged
     }
 
     /// Storage held between the statistics and scoring passes, excluding shared
@@ -192,14 +303,11 @@ impl DetachedExactSearch {
     /// `size_bytes() - retained_bytes()` in addition to all retained plans.
     pub fn retained_bytes(&self) -> usize {
         // These allocations are a subset of the checked charge at construction.
-        std::mem::size_of_val(self)
-            + self.binding.directory_bytes()
-            + std::mem::size_of_val(self.parts.as_ref())
-            + self
-                .parts
-                .iter()
-                .map(|(_, ids)| std::mem::size_of_val(ids.as_ref()))
-                .sum::<usize>()
+        size_of_val(self)
+            + match &self.ids {
+                PlanIds::Inline(ids) => ids.heap_bytes(),
+                PlanIds::Shared(ids) => ExactIds::SHARED_BYTES + ids.heap_bytes(),
+            }
     }
 
     pub(super) fn check_partitions(
@@ -212,8 +320,8 @@ impl DetachedExactSearch {
         let mut sorted = ids.to_vec();
         sorted.sort_unstable();
         if format != TokenSetFormat::Fst
-            || version != self.format
-            || !sorted.into_iter().eq(self.parts.iter().map(|p| p.0))
+            || version != self.ids().format
+            || !sorted.into_iter().eq(self.ids().parts.iter().map(|p| p.0))
         {
             return Err(Error::index("detached FTS partition metadata changed"));
         }
@@ -221,11 +329,11 @@ impl DetachedExactSearch {
     }
 
     pub(super) fn partition_terms(&self, id: u64) -> Result<TokenSet> {
-        let i = self
-            .parts
+        let parts = &self.ids().parts;
+        let i = parts
             .binary_search_by_key(&id, |p| p.0)
             .map_err(|_| Error::index("unknown detached FTS partition"))?;
-        Ok(TokenSet::exact_terms(&self.tokens, &self.parts[i].1))
+        Ok(TokenSet::exact_terms(&self.tokens, &parts[i].1))
     }
 
     /// Reopen posting and document readers for the captured terms and use native BM25.
@@ -241,12 +349,18 @@ impl DetachedExactSearch {
         metrics: Arc<dyn MetricsCollector>,
         global: &MemBM25Scorer,
     ) -> Result<Vec<ScoredDoc>> {
-        if !self.binding.matches(store.as_ref()) || uses_fuzzy_expansion(params.fuzziness) {
+        if !self.ids().binding.matches(store.as_ref()) || uses_fuzzy_expansion(params.fuzziness) {
             return Err(Error::invalid_input(
                 "detached FTS search requires the same immutable directory and exact terms",
             ));
         }
         let index = InvertedIndex::load_for_search(store, None, cache, Some(self), None).await?;
+        if matches!(&self.ids, PlanIds::Shared(_))
+            && (!index.deleted_fragments().is_empty()
+                || index.params().get_document_granularity() != DocumentGranularity::Row)
+        {
+            return Err(Error::index("cached FTS segment metadata changed"));
+        }
         index
             .bm25_search_documents(
                 self.tokens.clone(),
@@ -309,7 +423,7 @@ impl InvertedIndex {
         if tokens.len() != 1
             || tokens.get_token(0).len() > 256
             || plan.is_some_and(|p| {
-                !p.binding.matches(store.as_ref()) || !Arc::ptr_eq(&tokens, &p.tokens)
+                !p.ids().binding.matches(store.as_ref()) || !Arc::ptr_eq(&tokens, &p.tokens)
             })
         {
             return Err(Error::invalid_input(
