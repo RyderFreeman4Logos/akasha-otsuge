@@ -38,7 +38,11 @@ missing next cursor indicates the end of that range. Oversized first items retur
 `RESULT_TOO_LARGE`, and callers needing a complete result must consume all pages.
 The store can skip contiguous membership keys that an earlier page already
 proved have no active members at the same scope and commit point. It retains
-up to 128 such ranges in memory for one query. Reopening the store clears them.
+up to 128 such ranges in memory for one query. After a complete traversal from
+the start, it can also retain up to 128 active membership keys for one exact
+scope and commit. A larger result falls back to range scans. Each page still
+checks current permissions and reads the historical records and adoption
+pointers again. Reopening the store clears both caches.
 Cursors bind operation, memory/scope and commit range; they survive restart and
 later writes. They are query positions, not authentication capabilities.
 

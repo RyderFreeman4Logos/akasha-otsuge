@@ -437,6 +437,19 @@ impl Domain<'_> {
         cursor: Option<&StateCursor>,
         budget: PageBudget,
     ) -> Result<ReadResult<StatePage>> {
+        self.state_page(context, scope, at, cursor, budget, true)
+            .await
+    }
+
+    async fn state_page(
+        &self,
+        context: &ReadContext,
+        scope: &Scope,
+        at: u64,
+        cursor: Option<&StateCursor>,
+        budget: PageBudget,
+        remember_members: bool,
+    ) -> Result<ReadResult<StatePage>> {
         budget.validate()?;
         scope.validate()?;
         let query = hash(&serde_json::to_vec(&(1, "state", scope, at))?);
@@ -444,7 +457,7 @@ impl Domain<'_> {
             return Err(error("INVALID_CURSOR"));
         }
         self.storage
-            .read_state_ranges(|empty| {
+            .read_state_ranges(|empty, members| {
                 self.permission(context, Some(scope))?;
                 self.storage.check_point(at)?;
                 let prefix = scope_prefix(scope)?;
@@ -460,12 +473,22 @@ impl Domain<'_> {
                 if let Some(after) = after {
                     start.check_head_cursor(&end, after)?;
                 }
-                let keys = self.storage.head_keys(
-                    &start,
-                    &end,
-                    empty.through(&query, after).or(after),
-                    budget.limit,
-                )?;
+                let cached = if remember_members {
+                    members.page(&query, after, budget.limit)
+                } else {
+                    None
+                };
+                let remember_members = remember_members && cached.is_none();
+                let keys = match cached {
+                    Some(keys) => keys,
+                    None => self.storage.head_keys(
+                        &start,
+                        &end,
+                        empty.through(&query, after).or(after),
+                        budget.limit,
+                    )?,
+                };
+                let mut active = Vec::new();
                 let mut items = Vec::new();
                 let mut examined = 0;
                 let mut bytes = 0;
@@ -481,16 +504,23 @@ impl Domain<'_> {
                             break;
                         }
                         bytes += size;
+                        if remember_members {
+                            active.push(key);
+                        }
                         items.push(timed);
                     }
                     examined += 1;
                 }
+                let next = (examined < keys.len()).then(|| keys[examined - 1].id.as_str());
                 if items.is_empty() && examined > 0 {
                     empty.record(&query, after, &keys[examined - 1].id);
                 }
-                let next = (examined < keys.len()).then(|| StateCursor {
+                if remember_members {
+                    members.record(&query, after, &active, next);
+                }
+                let next = next.map(|id| StateCursor {
                     query_sha256: query,
-                    after: keys[examined - 1].id.clone(),
+                    after: id.to_owned(),
                 });
                 Ok(ReadResult {
                     data: StatePage {
@@ -553,7 +583,7 @@ impl Domain<'_> {
                 break;
             }
             let page = self
-                .state(
+                .state_page(
                     context,
                     &scope,
                     at,
@@ -563,6 +593,8 @@ impl Domain<'_> {
                         // A legal 128 KiB record also needs its bounded revision envelope.
                         max_bytes: 256 * 1024,
                     },
+                    // Rule lookups only read a prefix. Keep the historical traversal intact.
+                    false,
                 )
                 .await?
                 .data;

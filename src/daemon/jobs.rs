@@ -2542,7 +2542,8 @@ impl Service {
             let mut rebuild_admitted = false;
             let mut sync_admitted = false;
             for id in &ids {
-                let (_, job, content_bytes) = service.job_with_size(id, Storage::current)?;
+                let (_, job, content_bytes) =
+                    service.job_with_size(id, Storage::current_for_poll)?;
                 sync_admitted |=
                     matches!(job.retrieval_plan, Some(crate::retrieval::Request::Sync));
                 rebuild_admitted |=
@@ -3417,6 +3418,8 @@ impl Service {
         let mut checked_retirement_epoch = None;
         let mut retirement_retry = tokio::time::Instant::now();
         let mut tick = tokio::time::interval(Duration::from_secs(1));
+        // One sweep checks deadlines against the current time after a stall.
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut sweep = true;
         let outcome = async {
         loop {

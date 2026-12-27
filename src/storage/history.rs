@@ -8,6 +8,7 @@ use surrealkv::LSMIterator;
 #[derive(Default)]
 pub(super) struct ReadState {
     empty: EmptyStateRanges,
+    members: StateMembers,
     heads: BTreeMap<RecordKey, Revision>,
     invalidations: u64,
     #[cfg(test)]
@@ -95,6 +96,52 @@ impl CurrentRead<'_> {
         }
         self.state.times.insert(seq, time);
         Ok(time)
+    }
+}
+
+/// Active membership keys from one contiguous traversal of a fixed scope and commit.
+#[derive(Default)]
+pub(crate) struct StateMembers {
+    query: String,
+    next: Option<String>,
+    keys: Vec<RecordKey>,
+}
+
+impl StateMembers {
+    pub(crate) fn page(
+        &self,
+        query: &str,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Option<Vec<RecordKey>> {
+        if self.query != query || self.next.is_some() {
+            return None;
+        }
+        let start = self
+            .keys
+            .partition_point(|key| key.id.as_str() <= after.unwrap_or_default());
+        Some(self.keys[start..].iter().take(limit + 1).cloned().collect())
+    }
+
+    pub(crate) fn record(
+        &mut self,
+        query: &str,
+        after: Option<&str>,
+        active: &[&RecordKey],
+        next: Option<&str>,
+    ) {
+        if after.is_none() {
+            query.clone_into(&mut self.query);
+            self.keys.clear();
+        } else if self.query != query || self.next.as_deref() != after {
+            return;
+        }
+        if self.keys.len() + active.len() > 128 {
+            *self = Self::default();
+            return;
+        }
+        self.keys.extend(active.iter().copied().cloned());
+        self.next = next.map(str::to_owned);
     }
 }
 
@@ -202,10 +249,11 @@ impl Storage {
 
     pub(crate) async fn read_state_ranges<T>(
         &self,
-        read: impl FnOnce(&mut EmptyStateRanges) -> Result<T>,
+        read: impl FnOnce(&mut EmptyStateRanges, &mut StateMembers) -> Result<T>,
     ) -> Result<T> {
-        let mut ranges = self.writer.lock().await;
-        read(&mut ranges.empty)
+        let mut state = self.writer.lock().await;
+        let ReadState { empty, members, .. } = &mut *state;
+        read(empty, members)
     }
 
     pub(crate) fn check_point(&self, at: u64) -> Result<()> {
@@ -351,7 +399,7 @@ impl Storage {
 
 #[cfg(test)]
 mod tests {
-    use super::{EmptyStateRanges, ReadState};
+    use super::{EmptyStateRanges, ReadState, StateMembers};
     use crate::storage::{RecordKey, RecordKind, Revision, head_cache_mib};
 
     #[test]
@@ -396,6 +444,30 @@ mod tests {
         assert_eq!(state.invalidations, u64::MAX);
         state.remember_poll(&row, cap, u64::MAX);
         assert!(state.heads.is_empty());
+    }
+
+    #[test]
+    fn state_members_require_a_contiguous_complete_scan_within_capacity() {
+        let mut cache = StateMembers::default();
+        let keys: Vec<_> = (0..129)
+            .map(|i| RecordKey {
+                kind: RecordKind::State,
+                id: format!("{i:03}"),
+            })
+            .collect();
+        let first: Vec<_> = keys[..64].iter().collect();
+        let second: Vec<_> = keys[64..128].iter().collect();
+        cache.record("a", None, &first, Some("063"));
+        cache.record("a", Some("064"), &second, None);
+        cache.record("b", Some("063"), &second, None);
+        assert_eq!(cache.page("a", None, 64), None);
+        cache.record("a", Some("063"), &second, None);
+        assert_eq!(cache.page("a", Some("062"), 64).unwrap(), keys[63..128]);
+        assert_eq!(cache.page("b", None, 64), None);
+        cache.record("b", None, &first, Some("063"));
+        cache.record("b", Some("063"), &second, Some("127"));
+        cache.record("b", Some("127"), &[&keys[128]], None);
+        assert_eq!(cache.page("b", None, 64), None);
     }
 
     #[test]
