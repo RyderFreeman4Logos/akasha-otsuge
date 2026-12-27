@@ -80,6 +80,12 @@ fn prepare_stage(root: &Path, identity: &[u8]) -> Result<()> {
     Ok(())
 }
 
+struct CommonHistory<'a> {
+    store: &'a Storage,
+    boundary: u64,
+    divergent: bool,
+}
+
 struct Input {
     file: BufReader<File>,
     digest: Sha256,
@@ -212,6 +218,7 @@ impl Storage {
         } else {
             None
         };
+        let mut rejected = None;
         let prepared = async {
             if let Some(marker) = &marker {
                 let current = previous
@@ -228,6 +235,7 @@ impl Storage {
                 &identity,
                 &admission,
                 previous.as_ref().zip(previous_root.as_ref()),
+                &mut rejected,
             )
             .await
         }
@@ -238,6 +246,17 @@ impl Storage {
             Ok(())
         };
         drop(previous);
+        if closed.is_ok()
+            && let Some(root) = rejected
+            && marker.is_none()
+            && Replacement::load(&admission)?.is_none()
+            && matches!(fs::symlink_metadata(root.path().join("format.json")),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+        {
+            prepare_stage(&root.path(), &serde_json::to_vec(&identity)?)?;
+            root.remove(&admission, ".archive-import")?;
+            admission.sync()?;
+        }
         let prepared = prepared?;
         closed?;
         if let Some((root, replacement)) = prepared {
@@ -286,6 +305,7 @@ impl Storage {
         identity: &ImportIdentity,
         admission: &layout::Admission,
         previous: Option<(&Self, &Root)>,
+        rejected: &mut Option<Root>,
     ) -> Result<Option<(Root, Option<Replacement>)>> {
         let old_identity = if let Some((store, root)) = previous {
             if store.tree.begin()?.get(super::SCHEMA)?.as_deref() != Some(&[super::FORMAT_VERSION])
@@ -313,11 +333,27 @@ impl Storage {
         prepare_stage(&root.path(), &encoded)?;
         root.validate(admission, ".archive-import")?;
         let store = Self::import_store(config, &root)?;
+        let mut common =
+            previous
+                .zip(old_identity.as_ref())
+                .map(|((store, _), id)| CommonHistory {
+                    store,
+                    boundary: id.commit_seq,
+                    divergent: false,
+                });
+        let mut no_heads = false;
         let result = async {
             {
                 let mut tx = store.tree.begin()?;
                 match tx.get(IMPORT)? {
-                    Some(stored) if stored == encoded => (),
+                    Some(stored) if stored == encoded => {
+                        // A former authority can have the same import identity plus local writes.
+                        let through = super::sequence(tx.get(super::SEQUENCE)?)?;
+                        if through > identity.commit_seq {
+                            return Err(StorageError::new("IMPORT_CONFLICT"));
+                        }
+                        no_heads = through == 0;
+                    }
                     Some(_) => return Err(StorageError::new("IMPORT_CONFLICT")),
                     None => {
                         if tx.get(super::SCHEMA)?.is_some() {
@@ -328,25 +364,29 @@ impl Storage {
                         tx.set(super::SCHEMA, &[super::FORMAT_VERSION])?;
                         tx.set(super::SEQUENCE, &0_u64.to_be_bytes())?;
                         tx.commit().await?;
+                        no_heads = true;
                     }
                 }
             }
-            let common = previous
-                .zip(old_identity.as_ref())
-                .map(|((old, _), id)| (old, id.commit_seq));
-            store.read_archive(source, manifest, false, common).await?;
+            store
+                .read_archive(source, manifest, false, common.as_mut())
+                .await?;
             store.import_heads(manifest.commit_seq).await?;
             Ok(())
         }
         .await;
         let closed = store.close().await;
         drop(store);
+        // Only a proven history mismatch rejects the stage on IMPORT_CONFLICT.
+        // Keep its inode pinned until both stores have closed successfully.
         if closed.is_ok()
-            && result.as_ref().is_err_and(|e| e.code == "INVALID_ARCHIVE")
-            && Replacement::load(admission)?.is_none()
+            && result.as_ref().is_err_and(|e| match e.code {
+                "INVALID_ARCHIVE" => true,
+                "IMPORT_CONFLICT" => no_heads && common.is_some_and(|c| c.divergent),
+                _ => false,
+            })
         {
-            root.remove(admission, ".archive-import")?;
-            admission.sync()?;
+            *rejected = Some(root.clone());
         }
         result?;
         closed?;
@@ -370,7 +410,7 @@ impl Storage {
         source: &Path,
         manifest: &ArchiveManifest,
         existing: bool,
-        common: Option<(&Self, u64)>,
+        mut common: Option<&mut CommonHistory<'_>>,
     ) -> Result<()> {
         let mut commits = Input::open(
             &source.join("commits.jsonl"),
@@ -459,18 +499,16 @@ impl Storage {
             {
                 return Err(invalid());
             }
-            if let Some((old, boundary)) = common
-                && seq <= boundary
+            if let Some(old) = common.as_deref_mut()
+                && seq <= old.boundary
+                && let Err(e) =
+                    Self::stage_import(&mut old.store.tree.begin()?, &entry, &request, true)
             {
-                Self::stage_import(&mut old.tree.begin()?, &entry, &request, true).map_err(
-                    |e| {
-                        if e.code == "INVALID_ARCHIVE" {
-                            StorageError::new("IMPORT_CONFLICT")
-                        } else {
-                            e
-                        }
-                    },
-                )?;
+                if e.code != "INVALID_ARCHIVE" {
+                    return Err(e);
+                }
+                old.divergent = true;
+                return Err(StorageError::new("IMPORT_CONFLICT"));
             }
             // Bound uncommitted writes by the same limits as a single request.
             if staged + references.len() > 64 || bytes + total > super::MIB as u64 {

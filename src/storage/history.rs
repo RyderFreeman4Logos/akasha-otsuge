@@ -70,7 +70,7 @@ pub(crate) struct CurrentRead<'a> {
 impl CurrentRead<'_> {
     pub(crate) fn current(&mut self, key: &RecordKey) -> Result<Option<Revision>> {
         self.cached_head(key, |store, key| {
-            // State heads use the same timestamped lookup as historical adoption.
+            // State heads use the same validated read point as historical adoption.
             if key.kind == super::RecordKind::State {
                 store.at(key, store.sequence()?)
             } else {
@@ -461,7 +461,13 @@ impl ReadPoint {
     }
 
     fn lookup(&self, key: &RecordKey) -> Result<Option<Revision>> {
-        let seq = number(self.tx.get_at(key.head().as_bytes(), self.at + 1)?)?;
+        let head = key.head();
+        // The sequence and the head must come from the same transaction.
+        let seq = number(if self.at == self.validated_at_seq {
+            self.tx.get(head.as_bytes())?
+        } else {
+            self.tx.get_at(head.as_bytes(), self.at + 1)?
+        })?;
         if seq == 0 {
             return Ok(None);
         }
