@@ -671,6 +671,20 @@ fn evidence_group_recovers_and_exports_individual_commit_points() {
             Storage::import_archive(&target, &archive).await.unwrap();
             let store = Storage::open(&target).await.unwrap();
             assert_eq!(store.commit_evidence(&changes, 2).await.unwrap(), [1, 2]);
+            {
+                let point = store.read_point(1).unwrap();
+                assert!(point.get(&changes[1].key).unwrap().is_none());
+                assert_eq!(
+                    point.get(&changes[0].key).unwrap().unwrap().content,
+                    changes[0].content
+                );
+                let mut invalid = changes[0].key.clone();
+                invalid.id.clear();
+                assert_eq!(
+                    point.get(&invalid).unwrap_err().code,
+                    "INVALID_STORAGE_REQUEST"
+                );
+            }
             for (seq, c) in (1..).zip(changes) {
                 assert!(store.at(&c.key, seq - 1).unwrap().is_none());
                 assert_eq!(store.at(&c.key, seq).unwrap().unwrap().content, c.content);

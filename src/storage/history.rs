@@ -3,7 +3,7 @@ use super::{
     sequence,
 };
 use std::collections::BTreeMap;
-use surrealkv::LSMIterator;
+use surrealkv::{LSMIterator, Transaction};
 
 #[derive(Default)]
 pub(super) struct ReadState {
@@ -99,7 +99,7 @@ impl CurrentRead<'_> {
     }
 }
 
-/// Active membership keys from one contiguous traversal of a fixed scope and commit.
+/// Active keys in a contiguous prefix of one fixed scope and commit.
 #[derive(Default)]
 pub(crate) struct StateMembers {
     query: String,
@@ -114,26 +114,40 @@ impl StateMembers {
         after: Option<&str>,
         limit: usize,
     ) -> Option<Vec<RecordKey>> {
-        if self.query != query || self.next.is_some() {
+        if self.query != query {
             return None;
         }
         let start = self
             .keys
             .partition_point(|key| key.id.as_str() <= after.unwrap_or_default());
-        Some(self.keys[start..].iter().take(limit + 1).cloned().collect())
+        let remaining = &self.keys[start..];
+        // Without lookahead an unfinished scan would report a false end.
+        if self.next.is_some() && remaining.len() <= limit {
+            return None;
+        }
+        Some(remaining.iter().take(limit + 1).cloned().collect())
     }
 
     pub(crate) fn record(
         &mut self,
         query: &str,
         after: Option<&str>,
-        active: &[&RecordKey],
+        mut active: &[&RecordKey],
         next: Option<&str>,
     ) {
-        if after.is_none() {
+        if self.query == query {
+            let Some(through) = self.next.as_deref() else {
+                return;
+            };
+            // Only a page spanning the last examined key can extend the prefix.
+            if after.is_some_and(|id| id > through) || next.is_some_and(|id| id <= through) {
+                return;
+            }
+            active = &active[active.partition_point(|key| key.id.as_str() <= through)..];
+        } else if after.is_none() {
             query.clone_into(&mut self.query);
             self.keys.clear();
-        } else if self.query != query || self.next.as_deref() != after {
+        } else {
             return;
         }
         if self.keys.len() + active.len() > 128 {
@@ -380,18 +394,39 @@ impl Storage {
     /// Read the version known at a durable application commit point, including after restart.
     pub fn at(&self, key: &RecordKey, at: u64) -> Result<Option<Revision>> {
         check_id(&key.id)?;
+        self.read_point(at)?.lookup(key)
+    }
+
+    pub(crate) fn read_point(&self, at: u64) -> Result<ReadPoint> {
         let tx = self.tree.begin()?;
         if at > i64::MAX as u64 || at > sequence(tx.get(SEQUENCE)?)? {
             return Err(StorageError::new("INVALID_READ_POINT"));
         }
-        let seq = number(tx.get_at(key.head().as_bytes(), at + 1)?)?;
+        Ok(ReadPoint { tx, at })
+    }
+}
+
+/// One validated snapshot for a single page under the writer lease.
+pub(crate) struct ReadPoint {
+    tx: Transaction,
+    at: u64,
+}
+
+impl ReadPoint {
+    pub(crate) fn get(&self, key: &RecordKey) -> Result<Option<Revision>> {
+        check_id(&key.id)?;
+        self.lookup(key)
+    }
+
+    fn lookup(&self, key: &RecordKey) -> Result<Option<Revision>> {
+        let seq = number(self.tx.get_at(key.head().as_bytes(), self.at + 1)?)?;
         if seq == 0 {
             return Ok(None);
         }
-        if seq > at {
+        if seq > self.at {
             return Err(StorageError::new("STORAGE_CORRUPT"));
         }
-        read_revision(&tx, key, seq)?
+        read_revision(&self.tx, key, seq)?
             .map(Some)
             .ok_or_else(|| StorageError::new("STORAGE_CORRUPT"))
     }
@@ -447,7 +482,22 @@ mod tests {
     }
 
     #[test]
-    fn state_members_require_a_contiguous_complete_scan_within_capacity() {
+    fn state_members_keep_the_last_examined_key_when_a_sparse_scan_restarts() {
+        let mut cache = StateMembers::default();
+        let key = |id: &str| RecordKey {
+            kind: RecordKind::State,
+            id: id.into(),
+        };
+        let (first, last) = (key("b"), key("e"));
+        cache.record("a", None, &[&first], Some("b"));
+        cache.record("a", Some("b"), &[], Some("d"));
+        cache.record("a", None, &[&first], Some("c"));
+        cache.record("a", Some("d"), &[&last], None);
+        assert_eq!(cache.page("a", None, 2), Some(vec![first, last]));
+    }
+
+    #[test]
+    fn state_members_reuse_only_proven_prefixes_within_capacity() {
         let mut cache = StateMembers::default();
         let keys: Vec<_> = (0..129)
             .map(|i| RecordKey {
@@ -455,18 +505,26 @@ mod tests {
                 id: format!("{i:03}"),
             })
             .collect();
-        let first: Vec<_> = keys[..64].iter().collect();
-        let second: Vec<_> = keys[64..128].iter().collect();
-        cache.record("a", None, &first, Some("063"));
-        cache.record("a", Some("064"), &second, None);
-        cache.record("b", Some("063"), &second, None);
+        let rows: Vec<_> = keys.iter().collect();
+        cache.record("a", Some("063"), &rows[64..128], None);
+        assert_eq!(cache.page("a", None, 1), None);
+        cache.record("a", None, &rows[..64], Some("063"));
+        cache.record("a", Some("064"), &rows[65..128], None);
+        cache.record("b", Some("063"), &rows[64..128], None);
         assert_eq!(cache.page("a", None, 64), None);
-        cache.record("a", Some("063"), &second, None);
+        assert_eq!(cache.page("a", Some("062"), 1), None);
+        assert_eq!(cache.page("a", Some("061"), 1).unwrap(), keys[62..64]);
+
+        // Overlapping readers fill the 128 slots without counting any key twice.
+        cache.record("a", Some("063"), &rows[64..96], Some("095"));
+        cache.record("a", Some("063"), &rows[64..128], None);
         assert_eq!(cache.page("a", Some("062"), 64).unwrap(), keys[63..128]);
         assert_eq!(cache.page("b", None, 64), None);
-        cache.record("b", None, &first, Some("063"));
-        cache.record("b", Some("063"), &second, Some("127"));
-        cache.record("b", Some("127"), &[&keys[128]], None);
+        cache.record("b", None, &rows[..64], Some("063"));
+        cache.record("b", Some("063"), &rows[64..128], Some("127"));
+        assert_eq!(cache.page("a", None, 64), None);
+        assert_eq!(cache.page("b", None, 64).unwrap(), keys[..65]);
+        cache.record("b", Some("127"), &rows[128..], None);
         assert_eq!(cache.page("b", None, 64), None);
     }
 

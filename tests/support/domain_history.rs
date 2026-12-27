@@ -1492,6 +1492,53 @@ async fn current_receipt_rechecks_wall_clock_validity_but_history_remains_readab
 }
 
 #[tokio::test]
+async fn overlapping_state_readers_keep_the_cursor_when_a_prefix_hits_the_byte_limit() {
+    use sha2::{Digest, Sha256};
+    let fixture = Fixture::new();
+    let store = fixture.open().await;
+    let domain = Domain::new(&store);
+    grant(&domain).await;
+    let mut names = ["a", "b", "c", "d", "e"];
+    names.sort_by_key(|name| Sha256::digest(name.as_bytes()));
+    let mut at = 0;
+    // Write the lowest key last so a fresh range scan starts with a future member.
+    for &name in names.iter().rev() {
+        let request = fact(&domain, name, name).await;
+        domain
+            .propose(
+                &request,
+                &agent(Origin::Extraction),
+                &policy(ReviewMode::Automatic),
+            )
+            .await
+            .unwrap();
+        if name == names[1] {
+            at = store.sequence().unwrap();
+        }
+    }
+    let page = async |cursor, limit| {
+        domain
+            .state(&reader(), &scope(), at, cursor, limit)
+            .await
+            .unwrap()
+            .data
+    };
+    let prefix = page(None, budget(4)).await;
+    assert_eq!((prefix.examined, prefix.items.len()), (4, 3));
+    assert!(prefix.next.is_some());
+    let mut small = budget(2);
+    small.max_bytes = serde_json::to_vec(&prefix.items[0]).unwrap().len();
+    let second = page(None, small).await;
+    assert_eq!(second.examined, 1);
+    assert_eq!(second.items, prefix.items[..1]);
+    let rest = page(Some(second.next.as_ref().unwrap()), budget(4)).await;
+    assert!(rest.next.is_none());
+    assert_eq!(rest.items[..2], prefix.items[1..]);
+    assert_eq!(rest.items[2].memory.revision.key.id, names[4]);
+    store.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn sparse_state_reuses_empty_pages_at_one_read_point() {
     async fn scan(
         domain: &Domain<'_>,
