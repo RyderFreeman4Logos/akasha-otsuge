@@ -3,7 +3,7 @@ use super::*;
 mod tail;
 use lance::{
     Dataset,
-    cache::LanceCache,
+    cache::{CacheKey, Context, DeepSizeOf, LanceCache},
     dataset::index::LanceIndexStoreExt,
     index::{DatasetIndexExt, prefilter::DatasetPreFilter, scalar::open_scalar_index},
     table::format::{Fragment, IndexMetadata},
@@ -20,7 +20,62 @@ use lance_index::{
         lance_format::LanceIndexStore,
     },
 };
+use lance_io::object_store::ObjectStore;
 use lance_select::{RowAddrMask, RowAddrTreeMap, RowSetOps};
+
+struct StatsKey(String);
+
+impl CacheKey for StatsKey {
+    type ValueType = SegmentStats;
+
+    fn key(&self) -> std::borrow::Cow<'_, str> {
+        self.0.as_str().into()
+    }
+
+    fn type_name() -> &'static str {
+        "AkashaSegmentStatsV1"
+    }
+}
+
+// Immutable posting statistics survive appends and row deletions. Scope and live
+// deletion masks still come from the current snapshot.
+struct SegmentStats {
+    store: std::sync::Weak<ObjectStore>,
+    rows: Box<[Counts]>,
+}
+
+#[derive(Clone)]
+struct Counts {
+    segment: u128,
+    total_tokens: u64,
+    num_docs: usize,
+    frequencies: Box<[usize]>,
+}
+
+impl DeepSizeOf for SegmentStats {
+    fn deep_size_of_children(&self, _: &mut Context) -> usize {
+        size_of::<ObjectStore>()
+            + 2 * size_of::<usize>()
+            + size_of_val(&*self.rows)
+            + self
+                .rows
+                .iter()
+                .map(|r| size_of_val(&*r.frequencies))
+                .sum::<usize>()
+    }
+}
+
+fn add_corpus(global: &mut MemBM25Scorer, total_tokens: u64, num_docs: usize) -> Result<()> {
+    global.total_tokens = global
+        .total_tokens
+        .checked_add(total_tokens)
+        .ok_or_else(|| error("INDEX_CORRUPT"))?;
+    global.num_docs = global
+        .num_docs
+        .checked_add(num_docs)
+        .ok_or_else(|| error("INDEX_CORRUPT"))?;
+    Ok(())
+}
 
 struct ScopeRows(RowAddrMask);
 
@@ -230,6 +285,31 @@ pub(super) async fn segmented(
     let tail_tokenizer = (!missing_body.is_empty()).then(|| tokenizer.clone());
     let tokens = Arc::new(try_collect_query_tokens(query, &mut tokenizer).map_err(index_error)?);
     let mut global = MemBM25Scorer::new(0, 0, Default::default());
+    // Store numeric frequencies together per query, without retaining terms or readers.
+    let per_row =
+        size_of::<Counts>().saturating_add(tokens.len().saturating_mul(size_of::<usize>()));
+    let mut terms: Vec<&String> = Vec::new();
+    let mut previous = None;
+    let mut binding = None;
+    if body.len() <= 128
+        && body.len().saturating_mul(per_row) <= search_cache.capacity_bytes().unwrap_or(0) / 32
+    {
+        terms.extend(tokens.as_ref());
+        terms.sort_unstable();
+        terms.dedup();
+        let key = StatsKey(format!(
+            "{}:{}",
+            dataset.indices_dir(),
+            hash(&serde_json::to_vec(&terms)?)
+        ));
+        let objects = Arc::downgrade(&dataset.object_store(None).await.map_err(index_error)?);
+        previous = search_cache
+            .get_with_key(&key)
+            .await
+            .filter(|s| s.store.ptr_eq(&objects));
+        binding = Some((key, objects));
+    }
+    let mut retained = Vec::new();
     let mut deleted = None;
     let mut matching = Vec::new();
     // Divide one metadata-cache-sized allowance among the daemon's 16 possible readers.
@@ -241,13 +321,32 @@ pub(super) async fn segmented(
     };
     // BM25 document frequencies and average length come from the whole indexed corpus.
     for segment in &body {
-        let (store, segment_cache) = body_store(&dataset, segment, &cache).await?;
         // Stable row IDs do not encode their physical fragment.
         let in_scope = dataset.manifest().uses_stable_row_ids()
             || segment
                 .fragment_bitmap
                 .as_ref()
                 .is_none_or(|ids| ids.iter().any(|id| allowed.get(&id).is_some()));
+        // External bases can resolve elsewhere.
+        let cacheable = binding.is_some() && segment.base_id.is_none();
+        let uuid = segment.uuid.as_u128();
+        if cacheable
+            && let Some(hit) = previous
+                .as_ref()
+                .and_then(|s| s.rows.iter().find(|r| r.segment == uuid))
+            && (!in_scope || hit.frequencies.iter().all(|&n| n == 0))
+        {
+            add_corpus(&mut global, hit.total_tokens, hit.num_docs)?;
+            for (&term, &df) in terms.iter().zip(&hit.frequencies) {
+                let count = global.token_docs.entry(term.clone()).or_default();
+                *count = count
+                    .checked_add(df)
+                    .ok_or_else(|| error("INDEX_CORRUPT"))?;
+            }
+            retained.push(hit.clone());
+            continue;
+        }
+        let (store, segment_cache) = body_store(&dataset, segment, &cache).await?;
         let stats = InvertedIndex::exact_segment_statistics_with_witness_cache(
             store,
             &segment_cache,
@@ -261,10 +360,28 @@ pub(super) async fn segmented(
         if stats.document_granularity != DocumentGranularity::Row {
             return Err(error("INDEX_CORRUPT"));
         }
+        let found = stats.scorer.token_docs.values().any(|df| *df > 0);
         if !stats.deleted_fragments.is_empty() {
             *deleted.get_or_insert_with(Default::default) |= &stats.deleted_fragments;
+        } else if cacheable && (!in_scope || !found) {
+            retained.push(Counts {
+                segment: uuid,
+                total_tokens: stats.scorer.total_tokens,
+                num_docs: stats.scorer.num_docs,
+                frequencies: terms
+                    .iter()
+                    .map(|&term| {
+                        stats
+                            .scorer
+                            .token_docs
+                            .get(term)
+                            .copied()
+                            .ok_or_else(|| error("INDEX_CORRUPT"))
+                    })
+                    .collect::<Result<_>>()?,
+            });
         }
-        if in_scope && stats.scorer.token_docs.values().any(|df| *df > 0) {
+        if in_scope && found {
             let plan = match stats.plan {
                 Some(plan) if budget.accept(plan.size_bytes(), plan.retained_bytes())? => {
                     Some(plan)
@@ -274,20 +391,26 @@ pub(super) async fn segmented(
             matching.push((segment, plan));
         }
         let stats = stats.scorer;
-        global.total_tokens = global
-            .total_tokens
-            .checked_add(stats.total_tokens)
-            .ok_or_else(|| error("INDEX_CORRUPT"))?;
-        global.num_docs = global
-            .num_docs
-            .checked_add(stats.num_docs)
-            .ok_or_else(|| error("INDEX_CORRUPT"))?;
+        add_corpus(&mut global, stats.total_tokens, stats.num_docs)?;
         for (token, df) in stats.token_docs {
             let count = global.token_docs.entry(token).or_default();
             *count = count
                 .checked_add(df)
                 .ok_or_else(|| error("INDEX_CORRUPT"))?;
         }
+    }
+    if !retained.is_empty()
+        && let Some((stats_key, objects)) = binding
+    {
+        search_cache
+            .insert_with_key(
+                &stats_key,
+                Arc::new(SegmentStats {
+                    store: objects,
+                    rows: retained.into_boxed_slice(),
+                }),
+            )
+            .await;
     }
     let mut filter = DatasetPreFilter::new(
         dataset.clone(),
