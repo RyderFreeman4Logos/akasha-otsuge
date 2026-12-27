@@ -496,9 +496,10 @@ impl Service {
                     .maintain_tables(vector.as_deref(), bulk, &authorize_native)
                     .await?;
                 windows_since_maintenance = 0;
+                let vector = vector.as_ref();
                 if index.is_pending() {
                     index
-                        .prune_versions(&mut pruned_versions, complete, &authorize_native)
+                        .prune_versions(vector, &mut pruned_versions, complete, &authorize_native)
                         .await?;
                 } else if let Ok(owned) = self.search_index.try_lock()
                     && owned.published.as_ref().is_some_and(|cached| {
@@ -507,7 +508,7 @@ impl Service {
                 {
                     // New readers wait for native pruning behind this cache lock.
                     index
-                        .prune_versions(&mut pruned_versions, complete, &authorize_native)
+                        .prune_versions(vector, &mut pruned_versions, complete, &authorize_native)
                         .await?;
                 }
             }

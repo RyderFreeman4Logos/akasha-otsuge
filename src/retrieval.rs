@@ -1019,12 +1019,20 @@ impl Index {
     // The daemon holds the cache lock and proves no query owns this index before pruning.
     pub(crate) async fn prune_versions(
         &self,
+        vector: Option<&Arc<vector::VectorIndex>>,
         pruned_versions: &mut [Option<(String, u64)>; 2],
         complete: bool,
         authorize: &(impl Fn() -> Result<()> + Sync),
     ) -> Result<()> {
-        let vector = self.vector.lock().await;
-        let tables = std::iter::once(&self.table).chain(vector.as_deref().map(|v| &v.table));
+        // A reader may have reopened this generation before the writer advanced its snapshot.
+        if let Some(writer) = vector
+            && let Some(cached) = self.vector.lock().await.as_mut()
+            && cached.generation == writer.generation
+            && !Arc::ptr_eq(cached, writer)
+        {
+            *cached = writer.clone();
+        }
+        let tables = std::iter::once(&self.table).chain(vector.map(|v| &v.table));
         for (table, previous) in tables.zip(pruned_versions) {
             authorize()?;
             let version = table.version().await.map_err(index_error)?;
