@@ -177,6 +177,10 @@ For an old index with missing coverage, Lance can recover a B-tree's fragment
 IDs from its stored row addresses. When an index requires replacement, its old
 segments stay registered until all new groups are ready for a single commit.
 
+On an address-based table with aligned index coverage, a small append can
+keep larger segments even after a row deletion. Queries still apply the live
+deletion mask. When a merge is due, native maintenance handles the deletion.
+
 When an update leaves a small gap in a heavily segmented lexical index,
 the writer uses the recorded fragment coverage to train the new segment.
 It can include smaller existing segments within the same row and fragment

@@ -2936,6 +2936,79 @@ async fn append_lexical_texts(
     index.table.add(rows).execute().await.unwrap();
 }
 
+#[tokio::test]
+async fn lexical_append_preserves_a_large_segment_with_deleted_row_addresses() {
+    use lance::index::DatasetIndexExt;
+
+    let fixture = Fixture::new();
+    let config = fixture.config();
+    let store = Storage::open(&config).await.unwrap();
+    let index = Index::open(&config, &store).await.unwrap();
+    let own = scope();
+    // Exceed the 1024-row incremental compaction budget and give each hit a distinct score.
+    let texts = (0..2048).map(|row| {
+        match row {
+            0 => "cedar cedar cedar cedar",
+            1 => "cedar cedar oak oak",
+            2 => "cedar oak oak oak",
+            _ => "oak oak oak oak",
+        }
+        .to_owned()
+    });
+    append_lexical_texts(&index, 0..2048, &own, texts).await;
+    lexical::ensure_indexes(&index.table, index.budget_mib, false, true, &|| Ok(()))
+        .await
+        .unwrap();
+    let original = {
+        let dataset = index.table.dataset().unwrap().get().await.unwrap();
+        assert!(!dataset.manifest().uses_stable_row_ids());
+        dataset.load_indices().await.unwrap()
+    };
+    assert_eq!(original.len(), 3);
+    index.table.delete("revision = 0").await.unwrap();
+    assert_eq!(index.lexical_merge_count().await, None);
+    append_lexical_texts(
+        &index,
+        2048..2049,
+        &own,
+        ["cedar cedar cedar oak".into()].into_iter(),
+    )
+    .await;
+    index
+        .maintain_tables(None, false, &|| Ok(()))
+        .await
+        .unwrap();
+    drop(index);
+
+    let index = Index::open(&config, &store).await.unwrap();
+    let dataset = index.table.dataset().unwrap().get().await.unwrap();
+    let segments = dataset.load_indices().await.unwrap();
+    for old in original.iter() {
+        assert!(
+            segments.iter().any(|s| s.uuid == old.uuid),
+            "rewrote {}",
+            old.name
+        );
+        let stats = index.table.index_stats(&old.name).await.unwrap().unwrap();
+        assert_eq!((stats.num_indices, stats.num_unindexed_rows), (Some(2), 0));
+    }
+    let key = hash(&serde_json::to_vec(&own).unwrap());
+    let hits = keyword::segmented(&index, "cedar", &key, 2)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        hits,
+        vec![("member-2048".into(), 2048), ("member-1".into(), 1)]
+    );
+    assert_native_bm25(&index, "cedar", &key, &hits).await;
+    // Another single row would merge with the previous tail. Leave that to Lance.
+    append_lexical_fragment(&index, 2049, &own).await;
+    assert_eq!(index.lexical_merge_count().await, None);
+    drop(index);
+    store.close().await.unwrap();
+}
+
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn segmented_lexical_tail_does_not_read_unrelated_postings() {
