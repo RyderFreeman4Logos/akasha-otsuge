@@ -41,6 +41,34 @@ def launch(units, command, log, samples, unit=None, *, timeout=None):
     return terminal
 
 
+@contextmanager
+def direct_child(units, command, **options):
+    # A direct probe needs no service check once reaped. Keep one outstanding
+    # marker per child, including a contender running alongside its owner.
+    units.append(None)
+    try:
+        child = subprocess.Popen(command, stderr=subprocess.PIPE, **options)
+    except (FileNotFoundError, PermissionError):
+        units.pop()
+        raise
+    failure = None
+    try:
+        yield child
+    except BaseException as error:
+        failure = error
+        raise
+    finally:
+        try:
+            if child.poll() is None:
+                child.kill()
+            child.communicate(timeout=10)
+            units.pop()
+        except Exception as error:
+            if failure is None:
+                raise
+            failure.add_note(f'could not confirm exit of child {child.pid}: {error}')
+
+
 def service_slice():
     group = subprocess.run(['systemctl', '--user', 'show', 'app.slice', '-p', 'ControlGroup', '--value'],
                            check=True, capture_output=True, text=True, timeout=10).stdout.strip()

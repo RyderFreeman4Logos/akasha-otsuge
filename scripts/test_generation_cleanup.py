@@ -7,10 +7,11 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from spikes.helix import check_generation_workload as workload
 from spikes.helix import check_visibility as visibility
+from spikes.helix import run_case
 
 
 class GenerationCleanup(unittest.TestCase):
@@ -29,6 +30,56 @@ class GenerationCleanup(unittest.TestCase):
 
     def receipt(self):
         return json.loads((self.output / 'cleanup.json').read_text())
+
+    def test_direct_probes_reap_on_identity_failure_before_cleanup(self):
+        source = self.output / 'source.jsonl'
+        source.write_text(''.join(json.dumps(dict(partition=f'p{i}', key=str(i), body='sample',
+                                                 embedding=[i])) + '\n' for i in range(8)))
+        for name in ('helix/check_generations.py', 'fallback/check_lifecycle.py'):
+            script = Path(workload.__file__).resolve().parents[1] / name
+            self.output = source.parent / script.stem
+            argv = [str(script), str(source), str(source), str(self.output)]
+            with self.subTest(script=name), patch.object(sys, 'argv', argv), \
+                    patch.object(run_case, 'process_identity', side_effect=[{}, OSError('identity failed')]), \
+                    patch.object(subprocess, 'Popen') as spawn:
+                child = spawn.return_value
+                child.poll.return_value = None
+
+                def confirm_exit(path, *args, **kwargs):
+                    child.communicate.assert_called_once_with(timeout=10)
+                    self.assertTrue((path / 'OWNER').is_file())
+                    return set()
+
+                self.guard.side_effect = confirm_exit
+                with self.assertRaisesRegex(OSError, 'identity failed'):
+                    runpy.run_path(str(script), run_name='__main__')
+                child.kill.assert_called_once()
+                self.guard.assert_called_once()
+                self.guard.reset_mock()
+                root = Path(json.loads((self.output / 'admission.json').read_text())['temporary_root'])
+                self.assertEqual(root.parent, self.root)
+                self.assertFalse(root.exists())
+                self.assertTrue(self.receipt()['removal_persistence_confirmed'])
+
+    def test_unreaped_contender_retains_database_and_original_timeout(self):
+        owner, contender = Mock(pid=11), Mock(pid=12)
+        owner.poll.return_value = contender.poll.return_value = None
+        contender.communicate.side_effect = [subprocess.TimeoutExpired('probe', t) for t in (30, 10)]
+        units = []
+        with patch.object(subprocess, 'Popen', side_effect=[owner, contender]), \
+                self.assertRaises(subprocess.TimeoutExpired) as raised, \
+                workload.diagnostic_database(self.output, units) as root:
+            (root / 'database').mkdir()
+            with workload.direct_child(units, ['probe']), workload.direct_child(units, ['probe']) as other:
+                other.communicate(timeout=30)
+        self.assertEqual(raised.exception.timeout, 30)
+        self.assertIn('child 12', raised.exception.__notes__[0])
+        contender.kill.assert_called_once()
+        owner.kill.assert_called_once()
+        owner.communicate.assert_called_once_with(timeout=10)
+        self.assertTrue((root / 'database').exists())
+        self.assertIn('launcher exit unknown', self.receipt()['reason'])
+        self.guard.assert_not_called()
 
     def test_visibility_requires_stopped_services_before_removing_its_database(self):
         rows = [dict(key=str(i), embedding=[i]) for i in range(8)]

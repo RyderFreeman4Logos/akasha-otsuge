@@ -6,11 +6,12 @@ import pathlib
 import os
 import re
 import selectors
-import subprocess
 import sys
-import tempfile
 import time
-from run_case import digest, process_identity, publish
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2]))
+from spikes.helix.check_generation_workload import diagnostic_database, direct_child
+from spikes.helix.run_case import digest, process_identity, publish
 
 
 def main():
@@ -25,20 +26,20 @@ def main():
     planned_commands=106
     publish(output/'admission.json',{'controller':process_identity(os.getpid()),'binary_sha256':digest(binary),'harness_sha256':digest(pathlib.Path(__file__)),'source_sha256':digest(source),'planned_commands':planned_commands})
     started=time.monotonic()
-    with tempfile.TemporaryDirectory(prefix='akasha-generations-') as directory:
-        database=pathlib.Path(directory)/'database'
+    units=[]
+    with diagnostic_database(output, units, prefix='akasha-generations-') as directory:
+        database=directory/'database'
         database.mkdir(mode=0o700)
-        (pathlib.Path(directory)/'OWNER').write_text('akasha-otsuge MVP-003 disposable generation database\n')
-        admission=json.loads((output/'admission.json').read_text());admission['temporary_root']=directory;publish(output/'admission.json',admission)
+        (directory/'OWNER').write_text('akasha-otsuge MVP-003 disposable generation database\n')
+        admission=json.loads((output/'admission.json').read_text());admission['temporary_root']=str(directory);publish(output/'admission.json',admission)
         def invoke(request, *, kill=None, failure=False):
             name=f'{len(records):03d}-{request["op"]}'
             if kill:request={**request,'hold':kill}
             path=output/(name+'.json');path.write_text(json.dumps(request))
             with (output/(name+'.log')).open('x') as log:
                 command=[str(binary),str(database),request['cypher']] if request['op']=='raw' else [str(binary),str(database),'--generation',str(path)]
-                child=subprocess.Popen(command,stdout=log,stderr=subprocess.PIPE,bufsize=0)
-                child_identity=process_identity(child.pid)
-                try:
+                with direct_child(units, command, stdout=log, bufsize=0) as child:
+                    child_identity=process_identity(child.pid)
                     if kill:
                         stderr=b''
                         with selectors.DefaultSelector() as selector:
@@ -56,9 +57,6 @@ def main():
                     else:
                         _,raw=child.communicate(timeout=120)
                         text=raw.decode(errors='replace')
-                finally:
-                    if child.poll() is None:child.kill()
-                    child.communicate(timeout=10)
             (output/(name+'.stderr')).write_text(text)
             record={'request':path.name,'command':command,'child':child_identity,'exit':child.returncode,'hold':kill,'expected_failure':failure}
             records.append(record)

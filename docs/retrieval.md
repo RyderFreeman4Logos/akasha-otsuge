@@ -69,9 +69,14 @@ generation for an unfinished candidate also starts a replacement.
 Published reads, candidate writes and table retirement use one daemon Lance
 session and spill allowance. Once both prefixes cover the job's target,
 the daemon checks the native data and index files referenced by the candidate
-manifests. Publication waits for current readers, switches the active generation and reclaims the superseded native
-tables. A sync after a restart can complete an interrupted retirement. Neutral
-archive imports initialize local derived state from the imported authority.
+manifests. Publication waits for current readers, switches the active
+generation and reclaims the superseded native tables. If cleanup stops after
+publication, the idle daemon checks the local publication record and retries
+when readers have drained, including after a restart. A fresh `index sync`
+can also finish cleanup. For a legacy generation without a record of the
+native file checks, the daemon keeps the old tables. Run `index rebuild`
+to verify a replacement and reclaim them. Neutral archive imports
+initialize local derived state from the imported authority.
 
 `show` accepts UTF-8 **byte** boundaries and a half-open range. It returns actual
 `start`, `end`, `requested_end`, `total_bytes`, `truncated`, output and receipt ID.
