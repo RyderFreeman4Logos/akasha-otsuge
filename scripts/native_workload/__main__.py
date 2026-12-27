@@ -313,6 +313,20 @@ def assess(report, samples, seconds, target, peak, interval):
     )
 
 
+async def publish_progress(path, snapshot):
+    # Let clients run during fsync, but finish publication before the next sample or teardown.
+    pending = asyncio.create_task(asyncio.to_thread(publish, path, snapshot))
+    cancelled = None
+    while not pending.done():
+        try:
+            await asyncio.shield(pending)
+        except asyncio.CancelledError as error:
+            cancelled = error
+    pending.result()
+    if cancelled is not None:
+        raise cancelled
+
+
 async def run(plan_path, config_path, root):
     plan = json.loads(plan_path.read_text())
     config = tomllib.loads(config_path.read_text())
@@ -538,7 +552,7 @@ async def run(plan_path, config_path, root):
                 group_path = await sample(number, group_path)
                 elapsed = time.monotonic() - started
                 completed = counts["outcome"] + counts["not_dispatched"]
-                publish(
+                progress = publish_progress(
                     root / "progress.json",
                     dict(
                         phase="interval_or_drain",
@@ -547,11 +561,13 @@ async def run(plan_path, config_path, root):
                         elapsed_s=elapsed,
                         rate_per_s=completed / elapsed if completed else None,
                         eta_s=max(0, bounds["started_monotonic_s"] + seconds - time.monotonic()),
-                        counts=counts,
+                        counts=dict(counts),
                         process=admission["process"],
                         config_epoch=admission["config_sha256"],
                     ),
                 )
+                # Let the group cancel dispatch immediately while the write drains.
+                await asyncio.shield(running.create_task(progress))
                 number = next_sample_tick(number, time.monotonic() - bounds["started_monotonic_s"])
         if (
             sha(plan_path) != admission["plan_sha256"]

@@ -651,12 +651,22 @@ async fn crash_child() {
 }
 
 #[tokio::test]
-async fn bulk_crash_replays_appends_and_publishes_one_auditable_range() {
+async fn bulk_crash_replays_appends_and_publishes_sparse_ranges_atomically() {
     let fixture = Fixture::new();
     std::fs::write(fixture.0.join("bulk"), []).unwrap();
     let config = fixture.config();
     let store = Storage::open(&config).await.unwrap();
+    let domain = Domain::new(&store);
+    for seq in 1..=2046 {
+        let name = format!("metadata-{seq}");
+        domain
+            .set_read_grant(&name, &name, None, None, 1)
+            .await
+            .unwrap();
+    }
+    // Put one edit on each side of the existing ledger boundary.
     let original = memory(&store, "setting", "old setting", None).await;
+    assert_eq!(original, 2048);
     let target = memory(&store, "other", "durable other", None).await;
     store.close().await.unwrap();
     crate::storage::crash_tests::kill_at(
@@ -674,7 +684,28 @@ async fn bulk_crash_replays_appends_and_publishes_one_auditable_range() {
         id: format!("search/completion-range/{GENERATION}/{first:020}"),
     };
     assert!(store.current(&range(1)).unwrap().is_none());
-    let mode = &mut SyncMode::for_backlog(2048, false, &|| Ok(()));
+    assert!(store.current(&range(2049)).unwrap().is_none());
+    let checks = std::sync::atomic::AtomicUsize::new(0);
+    let check = || {
+        if checks.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 64 {
+            return Err(error("LEASE_LOST"));
+        }
+        Ok(())
+    };
+    // A known ceiling avoids extra lease checks while scanning native rows.
+    // After 64 checks through seq 2048 the next check guards the tail flush.
+    let mode = &mut SyncMode::Bulk {
+        native_ceiling: Some(target),
+        check: &check,
+    };
+    assert!(
+        matches!(index.sync_window(&store, target, 1, mode, &|| Ok(())).await,
+        Err(e) if e.code == "LEASE_LOST")
+    );
+    assert_eq!(status(&store).unwrap().lexical_watermark, 0);
+    assert!(store.current(&range(1)).unwrap().is_none());
+    assert!(store.current(&range(2049)).unwrap().is_none());
+    let mode = &mut SyncMode::for_backlog(target, false, &|| Ok(()));
     let progress = index
         .sync_window(&store, target, 1, mode, &|| Ok(()))
         .await
@@ -687,11 +718,28 @@ async fn bulk_crash_replays_appends_and_publishes_one_auditable_range() {
     let first: serde_json::Value = serde_json::from_str(&record.content).unwrap();
     assert_eq!(first["generation"], GENERATION);
     assert_eq!(first["first"], 1);
-    assert_eq!(first["last"], target);
+    assert_eq!(first["last"], 2048);
     assert_eq!(first["empty"], "not_required");
+    let tail = store.current(&range(2049)).unwrap().unwrap();
+    assert_eq!(record.commit_seq, tail.commit_seq);
     assert_eq!(
-        first["outcomes_by_outbox_memory_order"],
-        serde_json::json!([[], ["indexed"], [], ["indexed"]])
+        record.commit_seq,
+        store.current(&state_key()).unwrap().unwrap().commit_seq
+    );
+    let second: serde_json::Value = serde_json::from_str(&tail.content).unwrap();
+    assert_eq!(second["first"], 2049);
+    assert_eq!(second["last"], target);
+    let rows = first["outcomes_by_outbox_memory_order"].as_array().unwrap();
+    assert_eq!(rows.len(), 2048);
+    assert!(
+        rows[..2047]
+            .iter()
+            .all(|r| r.as_array().unwrap().is_empty())
+    );
+    assert_eq!(rows[2047], serde_json::json!(["indexed"]));
+    assert_eq!(
+        second["outcomes_by_outbox_memory_order"],
+        serde_json::json!([[], ["indexed"]])
     );
     let interim = memory(&store, "setting", "superseded setting", Some(original)).await;
     let final_seq = memory(&store, "setting", "updated setting", Some(interim)).await;
@@ -923,6 +971,40 @@ async fn dense_bulk_ranges_append_after_an_early_checkpoint_and_defer_candidate_
     drop(dataset);
     drop(index);
     store.close().await.unwrap();
+}
+
+#[test]
+fn sparse_bulk_windows_preserve_complete_ranges_and_stop_after_one_row_batch() {
+    let mode = SyncMode::for_backlog(10_000, false, &|| Ok(()));
+    let before = 235;
+    let (end, _) = mode.window(before, u64::MAX);
+    assert_eq!(end - before, 8192);
+    for (step, through) in [(2048_u64, 8192_u64), (9, 2304), (8, 2048)] {
+        let (_, mut ledger) = mode.window(before, end);
+        for offset in 1_u64..=through {
+            let entries = offset.is_multiple_of(step).then_some(Completion {
+                key_hash: String::new(),
+                revision: before + offset,
+                outcome: "indexed",
+            });
+            let stop = ledger
+                .record(GENERATION, before + offset, entries.into_iter().collect())
+                .unwrap();
+            assert_eq!(stop, step <= 9 && offset == through);
+        }
+        let mut next = before + 1;
+        for change in ledger.finish(GENERATION, next).unwrap() {
+            assert_eq!(
+                change.key.id,
+                format!("search/completion-range/{GENERATION}/{next:020}")
+            );
+            let packed: serde_json::Value = serde_json::from_str(&change.content).unwrap();
+            assert_eq!(packed["first"], next);
+            next += 2048.min(before + through + 1 - next);
+            assert_eq!(packed["last"], next - 1);
+        }
+        assert_eq!(next, before + through + 1);
+    }
 }
 
 #[test]

@@ -134,8 +134,17 @@ async fn state_pages_reuse_the_live_grant_head_and_recheck_local_authority() {
         max_bytes: 1024,
     };
     let state = |at| domain.state(&reader, &scope, at, None, budget);
+    // Missing memory and adoption heads cannot contribute to the grant hit count.
+    let get = || domain.get(&reader, "missing", None);
+    let ranked = || {
+        domain.visit_ranked(&reader, std::iter::once(("missing".into(), 1)), |_| {
+            panic!("unexpected memory")
+        })
+    };
     for _ in 0..2 {
         assert_eq!(state(imported).await.unwrap_err().code, "READ_DENIED");
+        assert_eq!(get().await.unwrap_err().code, "READ_DENIED");
+        assert_eq!(ranked().await.unwrap_err().code, "READ_DENIED");
     }
     let local = domain
         .set_read_grant("local", "operator", Some(&scope), Some(imported), 1)
@@ -147,6 +156,10 @@ async fn state_pages_reuse_the_live_grant_head_and_recheck_local_authority() {
     let hits = store.head_hits().await;
     assert_eq!(state(imported).await.unwrap(), page);
     assert_eq!(store.head_hits().await, hits + 1);
+    assert_eq!(get().await.unwrap().data, MemoryState::Absent);
+    assert_eq!(store.head_hits().await, hits + 2);
+    ranked().await.unwrap();
+    assert_eq!(store.head_hits().await, hits + 3);
     let unrelated = domain
         .set_read_grant("another", "reader", Some(&scope), None, 1)
         .await
@@ -169,6 +182,8 @@ async fn state_pages_reuse_the_live_grant_head_and_recheck_local_authority() {
         .unwrap();
     assert_eq!(state(imported).await.unwrap_err().code, "READ_DENIED");
     assert_eq!(state(u64::MAX).await.unwrap_err().code, "READ_DENIED");
+    assert_eq!(get().await.unwrap_err().code, "READ_DENIED");
+    assert_eq!(ranked().await.unwrap_err().code, "READ_DENIED");
     store.close().await.unwrap();
 }
 

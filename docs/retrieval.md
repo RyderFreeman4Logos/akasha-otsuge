@@ -154,8 +154,14 @@ including finite-f64 conversion overflow and zero/invalid pooled cosine vectors.
 
 A fresh generation with at least 256 outstanding authority sequences or an
 existing generation with a backlog of at least 2,048 uses bulk sync. The daemon
-streams up to 2,048 sequences per checkpoint. It ends a checkpoint early
-after 4,096 Memory outcomes, including every remaining outcome of that transaction.
+reads the outbox in ranges of up to 2,048 sequences. A sparse backlog can
+span up to four ranges in one checkpoint, so a few edits among thousands
+of job updates can share one native write. After the first 2,048 sequences
+the checkpoint ends as soon as it has at least 256 Memory outcomes.
+The 4,096-outcome limit still applies to dense ranges. Both limits include
+the rest of the current transaction. The daemon publishes all ranges and
+the watermark in one commit. An interrupted sparse checkpoint can replay up
+to 8,192 sequences. Each range keeps the existing on-disk format.
 The State key `search/completion-range/<generation>/<first>` contains inclusive
 `first` and `last` sequences. Entry `i` of `outcomes_by_outbox_memory_order`
 corresponds to outbox sequence `first + i`. Its values follow that transaction's

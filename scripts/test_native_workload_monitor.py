@@ -2,6 +2,7 @@ import asyncio
 import json
 import subprocess
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -150,6 +151,100 @@ class WorkloadMonitor(unittest.IsolatedAsyncioTestCase):
             if available:
                 disk.side_effect = lambda path: SimpleNamespace(free=available(Path(path)))
             return await runner.run(self.plan, self.config, self.output)
+
+    async def test_progress_publish_allows_offers_and_keeps_counts_frozen(self):
+        loop = asyncio.get_running_loop()
+        publishing = asyncio.Event()
+        offered = threading.Event()
+        published = threading.Event()
+        publish, append, tick = runner.publish, runner.Journal.append, runner.next_sample_tick
+        snapshots = []
+
+        def block_first_progress(path, value):
+            if path.name == "progress.json" and not snapshots:
+                loop.call_soon_threadsafe(publishing.set)
+                self.assertTrue(offered.wait(5), "progress publication blocked the event loop")
+                snapshots.append(dict(value["counts"]))
+            publish(path, value)
+            if path.name == "progress.json":
+                published.set()
+
+        def next_tick(number, elapsed):
+            self.assertTrue(published.is_set())
+            return tick(number, elapsed)
+
+        async def offer_during_publish(journal, row):
+            if row["event"] == "offered":
+                await publishing.wait()
+            await append(journal, row)
+            if row["event"] == "offered":
+                # emit() increments the counter before yielding to this callback.
+                loop.call_soon(offered.set)
+
+        with (
+            patch.object(runner, "publish", block_first_progress),
+            patch.object(runner.Journal, "append", offer_during_publish),
+            patch.object(runner, "next_sample_tick", next_tick),
+        ):
+            await self.run_fixture("RESOURCE_BUSY")
+        self.assertEqual(snapshots, [{"interval": 1}])
+        self.execute.assert_awaited()
+
+    async def test_cancellation_stops_dispatch_before_blocked_progress_finishes(self):
+        loop = asyncio.get_running_loop()
+        publishing, stopped = asyncio.Event(), asyncio.Event()
+        release = threading.Event()
+        publish = runner.publish
+
+        def blocked(path, value):
+            if path.name == "progress.json":
+                loop.call_soon_threadsafe(publishing.set)
+                self.assertTrue(release.wait(5))
+            publish(path, value)
+
+        async def schedule(run_id, seconds, work, emit):
+            await emit(dict(event="interval", started_monotonic_s=runner.time.monotonic()))
+            try:
+                await asyncio.Future()
+            finally:
+                stopped.set()
+
+        with patch.object(runner, "publish", blocked), patch.object(runner, "run_schedule", schedule):
+            task = asyncio.create_task(self.run_fixture("RESOURCE_BUSY"))
+            try:
+                await asyncio.wait_for(publishing.wait(), 5)
+                task.cancel()
+                await asyncio.wait_for(stopped.wait(), 1)
+                self.assertFalse(task.done())
+            finally:
+                release.set()
+                with self.assertRaises(asyncio.CancelledError):
+                    await task
+
+    async def test_cancelled_progress_waits_for_publication_and_reports_write_errors(self):
+        loop = asyncio.get_running_loop()
+        for fail in (False, True):
+            started = asyncio.Event()
+            release = threading.Event()
+
+            def blocked(path, value):
+                loop.call_soon_threadsafe(started.set)
+                self.assertTrue(release.wait(5))
+                if fail:
+                    raise OSError("progress write failed")
+
+            with self.subTest(fail=fail), patch.object(runner, "publish", blocked):
+                task = asyncio.create_task(runner.publish_progress(self.root / "progress.json", {}))
+                try:
+                    await asyncio.wait_for(started.wait(), 5)
+                    for _ in range(2):
+                        task.cancel()
+                        await asyncio.sleep(0)
+                        self.assertFalse(task.done())
+                finally:
+                    release.set()
+                with self.assertRaises(OSError if fail else asyncio.CancelledError):
+                    await task
 
     async def test_busy_status_preserves_offers_independent_samples_and_workload_errors(
         self,
