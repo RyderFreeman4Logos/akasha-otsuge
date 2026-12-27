@@ -861,6 +861,36 @@ async fn test_cache_aware_exact_prefers_group_after_singleton_then_prewarm() {
 }
 
 #[tokio::test]
+async fn long_exact_text_only_prefetches_shared_posting_groups() {
+    for (count, terms, expected) in [
+        (16, vec!["t0"], 4),
+        (17, vec!["t0"], 1),
+        (17, vec!["t0", "t1", "t5"], 5),
+    ] {
+        let cache = LanceCache::with_capacity(1024 * 1024);
+        let (mut index, counter, _tmpdir) = load_counted_v2_index(8, cache.clone()).await;
+        set_test_posting_group_size(&mut index, 4);
+        let mut words: Vec<_> = terms.iter().map(|t| t.to_string()).collect();
+        words.extend((terms.len()..count).map(|i| format!("missing{i}")));
+        let (ids, scores) = index
+            .bm25_search(
+                Arc::new(Tokens::new(words, DocType::Text)),
+                Arc::new(FtsSearchParams::new().with_limit(Some(10))),
+                Operator::Or,
+                Arc::new(NoFilter),
+                Arc::new(NoOpMetricsCollector),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(ids.len(), terms.len());
+        assert_eq!(scores.len(), terms.len());
+        assert_eq!(counter.posting_rows_read(), expected);
+        assert_eq!(counter.impact_rows_read(), expected);
+    }
+}
+
+#[tokio::test]
 async fn test_default_posting_read_keeps_read_ahead_group() {
     let cache = LanceCache::with_capacity(1024 * 1024);
     let (mut index, counter, _tmpdir) = load_counted_v2_index(8, cache.clone()).await;

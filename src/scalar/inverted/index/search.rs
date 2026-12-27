@@ -1048,6 +1048,15 @@ impl InvertedIndex {
         let shared_norm_addends = SharedNormAddends::default();
         let io_parallelism = self.store.io_parallelism();
         let is_phrase_query = params.phrase_slop.is_some();
+        // Long exact queries touch many groups. Prefetch only shared groups.
+        let posting_options = if !is_phrase_query
+            && !uses_fuzzy_expansion(params.fuzziness)
+            && super::detached::long_text(&tokens)
+        {
+            PostingLoadOptions::cache_aware_exact(false)
+        } else {
+            PostingLoadOptions::read_ahead(false)
+        };
         // With dictionary lookups already resolved, drop partitions that
         // cannot satisfy the leaf before building any per-partition state.
         let searched_partitions = self
@@ -1094,7 +1103,7 @@ impl InvertedIndex {
                                     params.as_ref(),
                                     operator,
                                     metrics.as_ref(),
-                                    PostingLoadOptions::read_ahead(false),
+                                    posting_options,
                                     partition_term_ids,
                                 )
                                 .await?

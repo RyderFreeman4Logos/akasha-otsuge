@@ -13,8 +13,8 @@ pub(super) struct SingleTermRows {
 
 const MAX_ROWS: usize = 32_768;
 
-// One u64 and two u32 varints need 3..=20 bytes. XOR retains the whole address
-// across fragment changes and nonmonotonic row order.
+// The three varints need 3..=20 bytes. XOR retains the whole address across
+// fragment changes and nonmonotonic row order.
 fn encode_row(
     rows: &mut Vec<u8>,
     budget: usize,
@@ -23,7 +23,15 @@ fn encode_row(
     freq: u32,
     length: u32,
 ) -> bool {
-    let fields = [previous ^ row, u64::from(freq), u64::from(length)];
+    // Reserve 0..=255 for native norms. Exact lengths outside those buckets
+    // still fit in five varint bytes after adding the offset.
+    let norm = quantize_doc_length(length);
+    let encoded_length = if dequantize_doc_length(norm) == length {
+        u64::from(norm)
+    } else {
+        u64::from(length) + 256
+    };
+    let fields = [previous ^ row, u64::from(freq), encoded_length];
     if rows.len() + fields.into_iter().map(encoded_len_varint).sum::<usize>() > budget {
         return false;
     }
@@ -38,7 +46,11 @@ fn decode_row(rows: &mut &[u8], previous: u64) -> Result<(u64, u32, u32)> {
     let mut next = || decode_varint(rows).map_err(|_| invalid());
     let row = previous ^ next()?;
     let freq = u32::try_from(next()?).map_err(|_| invalid())?;
-    let length = u32::try_from(next()?).map_err(|_| invalid())?;
+    let encoded_length = next()?;
+    let length = match u8::try_from(encoded_length) {
+        Ok(norm) => dequantize_doc_length(norm),
+        Err(_) => u32::try_from(encoded_length - 256).map_err(|_| invalid())?,
+    };
     Ok((row, freq, length))
 }
 
@@ -212,6 +224,25 @@ mod tests {
     use crate::scalar::inverted::document_tokenizer::DocType;
     use crate::scalar::lance_format::LanceIndexStore;
     use lance_io::object_store::ObjectStore;
+
+    #[test]
+    fn packed_norms_preserve_exact_scoring_lengths() -> Result<()> {
+        for length in [0, 17, 127, 128, 129, 16_384, 16_385, 262_144, u32::MAX] {
+            let mut bytes = Vec::new();
+            assert!(encode_row(&mut bytes, 20, 0, 7, 1, length));
+            if matches!(length, 128 | 16_384) {
+                assert_eq!(bytes.len(), 3);
+                assert!(bytes.len() < 2 + encoded_len_varint(u64::from(length)));
+            }
+            let mut input = bytes.as_slice();
+            assert_eq!(decode_row(&mut input, 0)?, (7, 1, length));
+            assert!(input.is_empty());
+        }
+        let mut invalid = vec![7, 1];
+        encode_varint(u64::from(u32::MAX) + 257, &mut invalid);
+        assert!(decode_row(&mut invalid.as_slice(), 0).is_err());
+        Ok(())
+    }
 
     #[test]
     fn packed_rows_keep_full_width_values() -> Result<()> {

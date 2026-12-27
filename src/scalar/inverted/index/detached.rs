@@ -70,7 +70,7 @@ impl CacheKey for IdsKey<'_> {
     }
 }
 
-fn long_text(tokens: &Tokens) -> bool {
+pub(super) fn long_text(tokens: &Tokens) -> bool {
     tokens.len() > 16 && matches!(tokens.token_type(), DocType::Text)
 }
 
