@@ -1,15 +1,15 @@
 #!/usr/bin/env python3
 """Reconcile a real native effect after controller and child process crashes."""
 import json
-import os
 import pathlib
-import signal
 import subprocess
 import sys
-import tempfile
 import time
 
-from run_case import digest, publish
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2]))
+from spikes.helix import generation_interruption as interruption
+from spikes.helix.check_generation_workload import diagnostic_database
+from spikes.helix.run_case import digest, publish
 
 
 def main():
@@ -19,19 +19,20 @@ def main():
     output.mkdir(mode=0o700)
     (output/'OWNER').write_text('akasha-otsuge MVP-003 generation abandonment evidence\n')
     records, started = [], time.monotonic()
-    with tempfile.TemporaryDirectory(prefix='akasha-generation-abandon-') as temporary:
-        root = pathlib.Path(temporary)
+    units = []
+    with diagnostic_database(output, units, prefix='akasha-generation-abandon-') as root:
         (root/'OWNER').write_text('akasha-otsuge MVP-003 disposable abandonment database\n')
         database = root/'database'
-        publish(output/'admission.json', dict(binary_sha256=digest(binary), temporary_root=temporary,
-            source_sha256={str(p):digest(p) for p in [runner,reconcile,pathlib.Path(__file__)]}))
+        publish(output/'admission.json', dict(binary_sha256=digest(binary), temporary_root=str(root),
+            source_sha256={str(p):digest(p) for p in [runner,reconcile,pathlib.Path(__file__),pathlib.Path(interruption.__file__)]}))
 
         def run(name, args, success=True):
-            result = subprocess.run(args, capture_output=True, text=True, timeout=180)
+            expected = 0 if success else 1
+            result = interruption.run_command(units, args, expected, capture_output=True, text=True)
             (output/(name+'.log')).write_text(result.stdout+result.stderr)
             records.append(dict(name=name, command=args, exit=result.returncode))
             publish(output/'progress.json', dict(completed=len(records), total=12, phase=name, elapsed_s=time.monotonic()-started))
-            assert (result.returncode == 0) == success, (name, result.stderr)
+            assert result.returncode == expected, (name, result.stderr)
             return result.stdout
 
         def config(name, request):
@@ -60,6 +61,7 @@ max_attempts = 1
         conf = config('interrupted', dict(op='backfill', generation=1, waves=1, hold='after-backfill-commit'))
         command = [sys.executable, str(reconcile), str(output/'interrupted'), '--abandon', 'interrupted']
         with (output/'controller.log').open('x') as log:
+            units.append(None)
             child = subprocess.Popen([sys.executable, str(runner), str(conf)], stdout=log, stderr=subprocess.STDOUT)
             attempt = None
             try:
@@ -70,22 +72,24 @@ max_attempts = 1
                         value = json.loads(state.read_text())
                         if value['attempts']:
                             attempt = value['attempts'][-1]
-                            p = pathlib.Path(attempt['log'])
-                            if p.exists() and 'PROBE_CHECKPOINT:after-backfill-commit' in p.read_text():
-                                execution = next(json.loads(line) for line in p.with_name('memory.jsonl').read_text().splitlines() if json.loads(line)['event']=='executable')
+                            worker = interruption.checkpoint_worker(attempt)
+                            if worker:
                                 break
                     assert child.poll() is None
                     time.sleep(.05)
                 else:raise TimeoutError('native durable checkpoint absent')
                 run('wrong-id', command[:-1]+['wrong'], False)
                 run('live-controller', command, False)
-                child.kill();assert child.wait(timeout=10) == -9
+                child.kill()
+                if child.wait(timeout=10) != -9:
+                    raise RuntimeError('controller interruption unconfirmed')
                 run('live-native', command, False)
-                os.kill(execution['pid'], signal.SIGKILL)
-                subprocess.run(['systemctl','--user','stop',attempt['unit']], check=True, timeout=60)
-            finally:
-                if child.poll() is None:child.kill();child.wait(timeout=10)
-                if attempt:subprocess.run(['systemctl','--user','stop',attempt['unit']], check=False, capture_output=True, timeout=60)
+                interruption.interrupt_worker(worker)
+                interruption.wait_interrupted(attempt, worker)
+                units.pop()
+            except BaseException as failure:
+                interruption.stop_failed(child, attempt, failure)
+                raise
         state = output/'interrupted/state.json'
         before = {str(p.relative_to(state.parent)):digest(p) for p in state.parent.rglob('*') if p.is_file() and p != state}
         receipt = json.loads(run('abandon', command))

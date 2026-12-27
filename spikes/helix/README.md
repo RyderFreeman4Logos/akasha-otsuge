@@ -252,8 +252,11 @@ Later corrections preserve historical content, while current permission
 revocation denies its use. The reopen phase injects invalid and missing heads
 only in its disposable database and checks explicit integrity failures, including
 an orphaned revision beyond the global commit counter. Each
-observed command has its own cgroup. This is a functional diagnostic, not a
-full-scale, physical-file-corruption or sustained-profile acceptance result.
+observed command has its own cgroup. The controller records the disposable
+database root in `admission.json` and its removal in `cleanup.json`. An
+unconfirmed launcher or service exit retains the database for reconciliation.
+This functional diagnostic excludes full-scale, physical-file-corruption
+and sustained-profile acceptance.
 
 `check_generations.py PROBE PUBLIC_EIGHT_DOCUMENT_SUBSET NEW_EVIDENCE` drives
 `--generation REQUEST_JSON` in separate native processes. A committed outbox
@@ -445,6 +448,13 @@ cursor. Completion reuse, changed request rejection and an insufficient-space
 preflight pass; eight source rows remain exactly eight. Raw failed/prelaunch
 records are retained. `check_generation_runner.py PROBE EIGHT_SOURCE_RUN OUTPUT`
 reproduces the checks with the generation-workload fixture's inputs.
+The resume and abandonment diagnostics wait for the observer to finish
+after interrupting the identified worker. Both require matching terminal
+records, removal of the worker's scratch directory and confirmed retirement
+of its lease before continuing. Each driver records the database location
+in `admission.json` and the cleanup outcome in `cleanup.json`. If a controller
+times out or its outcome is unknown, the driver keeps the database for
+reconciliation.
 
 The [complete import receipt](../../docs/benchmarks/results/full-import-zstd-v1/summary.json)
 verifies the entire prepared stream and 11,428,831 documents. The compressed

@@ -2,6 +2,7 @@ from contextlib import nullcontext
 import json
 import os
 from pathlib import Path
+import runpy
 import subprocess
 import sys
 import tempfile
@@ -9,6 +10,7 @@ import unittest
 from unittest.mock import patch
 
 from spikes.helix import check_generation_workload as workload
+from spikes.helix import check_visibility as visibility
 
 
 class GenerationCleanup(unittest.TestCase):
@@ -27,6 +29,63 @@ class GenerationCleanup(unittest.TestCase):
 
     def receipt(self):
         return json.loads((self.output / 'cleanup.json').read_text())
+
+    def test_visibility_requires_stopped_services_before_removing_its_database(self):
+        rows = [dict(key=str(i), embedding=[i]) for i in range(8)]
+        source = self.output / 'source.jsonl'
+        source.write_text(''.join(json.dumps(row) + '\n' for row in rows))
+        source.with_suffix('.manifest.json').write_text(json.dumps(
+            dict(prepared_sha256=workload.digest(source), prepared_bytes=source.stat().st_size)))
+        fixture = self.output / 'queries.json'
+        fixture.write_text(json.dumps(dict(queries=rows)))
+        for scenario in ('timeout', 'active', 'passed'):
+            self.output = source.parent / scenario
+            argv = [visibility.__file__, str(source), str(fixture), str(source), str(self.output)]
+            stops = []
+
+            def run(command, **kwargs):
+                if command[0] == 'systemctl':
+                    if command[2] == 'stop':
+                        self.assertEqual(kwargs['timeout'], 30)
+                        stops.append(command[3])
+                        return subprocess.CompletedProcess(command, int(scenario != 'passed'))
+                    self.assertEqual(command[2], 'show')
+                    self.assertIn(command[3], stops)
+                    status = self.stopped.replace('inactive', 'active') if scenario == 'active' else self.stopped
+                    return subprocess.CompletedProcess(command, 0, stdout=status)
+                self.assertEqual(command[0], 'systemd-run')
+                self.assertIn('--slice=app.slice', command)
+                self.assertEqual(kwargs['timeout'], 630)
+                unit, = [arg.removeprefix('--unit=') for arg in command if arg.startswith('--unit=')]
+                samples, binary, db, *_ = command[command.index(sys.executable) + 2:]
+                Path(db).mkdir(exist_ok=True)
+                if scenario == 'timeout':
+                    raise subprocess.TimeoutExpired(command, 630)
+                Path(samples).write_text(json.dumps(dict(event='start', command=[binary, db])) + '\n'
+                                         + json.dumps(dict(event='executable', cgroup=str(self.slice / (unit + '.service')))))
+                kwargs['stdout'].write('{}\n')
+                return subprocess.CompletedProcess(command, 0)
+
+            with self.subTest(scenario=scenario), patch.object(sys, 'argv', argv), \
+                    patch.object(subprocess, 'run', side_effect=run), patch('builtins.print'):
+                if scenario == 'passed':
+                    runpy.run_path(visibility.__file__, run_name='__main__')
+                elif scenario == 'timeout':
+                    with self.assertRaises(subprocess.TimeoutExpired):
+                        visibility.main()
+                    self.assertIn('launcher exit unknown', self.receipt()['reason'])
+                else:
+                    with self.assertRaisesRegex(RuntimeError, 'has not stopped'):
+                        visibility.main()
+                self.assertEqual(len(stops), 1 if scenario == 'timeout' else 4)
+                receipt = self.receipt()
+                root = Path(json.loads((self.output / 'admission.json').read_text())['temporary_root'])
+                self.assertEqual(root.parent, self.root)
+                self.assertEqual(receipt['path'], str(root))
+                self.assertEqual(receipt['removed'], scenario == 'passed')
+                self.assertEqual(receipt['removal_persistence_confirmed'], scenario == 'passed')
+                self.assertEqual((root / 'database').exists(), scenario != 'passed')
+                self.assertEqual((self.output / 'result.json').exists(), scenario == 'passed')
 
     def test_failure_before_launch_and_rejected_command(self):
         source = self.output / 'source.jsonl'
