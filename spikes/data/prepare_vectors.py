@@ -9,6 +9,7 @@ import os
 import pathlib
 import struct
 import sys
+import tempfile
 
 import pyarrow.parquet as parquet
 
@@ -26,11 +27,35 @@ def main():
     manifest_path = output.with_suffix(".manifest.json")
     if output.exists() or manifest_path.exists():
         raise FileExistsError("prepared output or manifest already exists")
-    partial = output.with_suffix(output.suffix + ".part")
+    with tempfile.TemporaryDirectory(dir=output.parent, prefix=".vectors-") as tmp:
+        partial = pathlib.Path(tmp) / "vectors.jsonl"
+        receipt = partial.with_suffix(".manifest.json")
+        text = json.dumps(prepare(source, partial, inventory, expected), indent=2)
+        with receipt.open("x", encoding="utf-8") as stream:
+            stream.write(text + "\n")
+        try:
+            os.link(partial, output)
+            os.link(receipt, manifest_path)
+        except BaseException as error:
+            # An interrupt may arrive after either link has already taken effect.
+            for staged, published in ((receipt, manifest_path), (partial, output)):
+                try:
+                    if os.path.samestat(published.lstat(), staged.lstat()):
+                        published.unlink()
+                except FileNotFoundError:
+                    pass
+                except OSError as cleanup:
+                    error.add_note(f"Could not roll back {published}: {cleanup}")
+            raise
+    print(text)
+
+
+def prepare(source, partial, inventory, expected):
+    output_hash = hashlib.sha256()
     partitions = collections.Counter()
     seen_content, seen_vectors = set(), set()
     count = content_bytes = unique_content_bytes = 0
-    with partial.open("x", encoding="utf-8") as target:
+    with partial.open("xb") as target:
         for batch in parquet.ParquetFile(source).iter_batches(batch_size=64):
             for row in batch.to_pylist():
                 vector = row["text-embedding-3-large-1536-embedding"]
@@ -48,13 +73,13 @@ def main():
                 key = "dbpedia:" + row["_id"]
                 partition = "p" + str(hashlib.sha256(key.encode()).digest()[0] % 8)
                 record = {"key": key, "body": body, "partition": partition, "embedding": vector}
-                target.write(json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n")
+                line = (json.dumps(record, ensure_ascii=False, separators=(",", ":")) + os.linesep).encode("utf-8")
+                target.write(line)
+                output_hash.update(line)
                 partitions[partition] += 1
                 count += 1
                 content_bytes += len(encoded)
-    with partial.open("rb") as stream:
-        output_hash = hashlib.file_digest(stream, "sha256").hexdigest()
-    manifest = {
+    return {
         "status": "diagnostic_shard_not_full_acceptance",
         "repository": inventory["repository"], "revision": inventory["revision"],
         "source": expected, "license": inventory["license"],
@@ -63,16 +88,10 @@ def main():
         "documents": count, "content_utf8_bytes": content_bytes,
         "unique_content_utf8_bytes_with_title_separator": unique_content_bytes,
         "unique_f32_vectors": len(seen_vectors), "partitions": dict(sorted(partitions.items())),
-        "prepared_sha256": output_hash, "prepared_bytes": partial.stat().st_size,
+        "prepared_sha256": output_hash.hexdigest(), "prepared_bytes": partial.stat().st_size,
         "lexical_coverage": "not_indexed", "vector_coverage": "not_indexed",
         "oracle": "not_prepared", "full_50GB_acceptance": "not_run",
     }
-    os.link(partial, output)
-    partial.unlink()
-    with manifest_path.open("x", encoding="utf-8") as stream:
-        json.dump(manifest, stream, indent=2)
-        stream.write("\n")
-    print(json.dumps(manifest, indent=2))
 
 
 if __name__ == "__main__":
