@@ -124,7 +124,7 @@ impl SingleTermRows {
         let mut rows = Vec::with_capacity(budget.min(total * 20));
         let mut ends = Vec::with_capacity(parts.len());
         let mut count = 0u16;
-        // Async open order must not decide ties at a partition's score floor.
+        // Async open order must not decide ties at the segment cutoff.
         parts.sort_unstable_by_key(|(part, ..)| part.id());
         for (part, docs, id, df) in parts {
             let posting = part
@@ -171,7 +171,6 @@ impl SingleTermRows {
         }
         let idf = global.query_weight(term);
         let mut ranked = BinaryHeap::new();
-        let mut floor = 0.0;
         let mut rows = self.rows.as_ref();
         let mut start = 0;
         for &end in &self.ends {
@@ -189,7 +188,7 @@ impl SingleTermRows {
                 if !score.is_finite() {
                     return Err(Error::index("non-finite single-term FTS score"));
                 }
-                if score > floor {
+                if score > 0.0 {
                     local.insert(
                         ScoredDoc::new(row, score),
                         length,
@@ -197,9 +196,6 @@ impl SingleTermRows {
                         std::iter::empty(),
                     )?;
                 }
-            }
-            if let Some(kth) = local.kth_score_if_full() {
-                floor = kth;
             }
             // The segment heap receives the partition heap's iteration order, including ties.
             for doc in local.into_scored_docs() {
@@ -289,6 +285,18 @@ mod tests {
     }
 
     async fn fixture(count: u64, addresses: &[u64]) -> Result<Arc<InvertedIndex>> {
+        fixture_with_stats(count, addresses, |_, doc| {
+            let freqs = [1, 1, 1, 3, 2, 2, 2, 4];
+            (freqs[doc % freqs.len()], 103 + doc as u32 % 2)
+        })
+        .await
+    }
+
+    async fn fixture_with_stats(
+        count: u64,
+        addresses: &[u64],
+        stats: impl Fn(u64, usize) -> (u32, u32),
+    ) -> Result<Arc<InvertedIndex>> {
         let cache = Arc::new(LanceCache::no_cache());
         let store = Arc::new(LanceIndexStore::new(
             Arc::new(ObjectStore::memory()),
@@ -303,13 +311,10 @@ mod tests {
             let mut builder = InnerBuilder::new_with_block_size(part, false, format, 256);
             builder.tokens.get_or_add("spruce");
             let mut posting = PostingListBuilder::new_with_block_size(false, 256);
-            let freqs = [1, 1, 1, 3, 2, 2, 2, 4];
             for (doc, &address) in addresses.iter().enumerate() {
-                let freq = freqs[doc % freqs.len()];
+                let (freq, length) = stats(part, doc);
                 posting.add(doc as u32, PositionRecorder::Count(freq));
-                builder
-                    .docs
-                    .append(part * 100 + address, 103 + doc as u32 % 2);
+                builder.docs.append(part * 100 + address, length);
             }
             builder.posting_lists.push(posting);
             builder.write(store.as_ref()).await?;
@@ -349,6 +354,80 @@ mod tests {
             .await
     }
 
+    fn hits(docs: Vec<ScoredDoc>) -> Vec<(u64, u32)> {
+        docs.into_iter()
+            .map(|d| (d.row_id, d.score.0.to_bits()))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn native_cutoff_ties_survive_reversed_partitions_and_chunks() -> Result<()> {
+        // Three default chunks, with one identical best score per partition.
+        let mut index = fixture(33, &[0, 1, 2, 3, 4, 5, 6, 7]).await?;
+        let global = MemBM25Scorer::new(40_000, 350, HashMap::from([("spruce".into(), 264)]));
+        let projected = SingleTermRows::try_new(&index, "spruce", &NoOpMetricsCollector, 4096)
+            .await?
+            .unwrap();
+        let cache = LanceCache::no_cache();
+        // The per-entry budget is only 512 bytes, below the minimum for 264 hits.
+        let rows = LanceCache::with_capacity(32 * 1024);
+        for limit in [1, 17, 64] {
+            let expected = hits(native(&index, &global, limit).await?);
+            assert_eq!(expected.len(), limit);
+            if limit == 1 {
+                assert_eq!(expected[0].0, 7);
+            }
+            Arc::get_mut(&mut index).unwrap().partitions.reverse();
+            assert_eq!(hits(native(&index, &global, limit).await?), expected);
+            let scored = projected.score("spruce", &global, &RowAddrMask::default(), limit)?;
+            assert_eq!(hits(scored), expected);
+            let fallback = InvertedIndex::search_single_term_segment(
+                index.store.clone(),
+                &cache,
+                &cache,
+                &rows,
+                Arc::new(Tokens::new(vec!["spruce".into()], DocType::Text)),
+                None,
+                limit,
+                Arc::new(NoFilter),
+                Arc::new(NoOpMetricsCollector),
+                &global,
+            )
+            .await?;
+            assert_eq!(hits(fallback), expected);
+        }
+        assert_eq!(rows.size_bytes().await, 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn projection_matches_native_cutoff_after_a_partition_raises_the_floor() -> Result<()> {
+        for other in [1, 16] {
+            // Only one frequency-4 hit fits. Pruning the lower scores in the
+            // competing partition changes which tied hit its heap emits first.
+            let index = fixture_with_stats(17, &[0, 1, 2, 3], |part, doc| {
+                let freqs = match part {
+                    0 => [2, 5, 5, 5],
+                    id if id == other => [2, 4, 4, 1],
+                    _ => [1; 4],
+                };
+                (freqs[doc], 100)
+            })
+            .await?;
+            let global = MemBM25Scorer::new(10_000, 100, HashMap::from([("spruce".into(), 68)]));
+            let rows = SingleTermRows::try_new(&index, "spruce", &NoOpMetricsCollector, 4096)
+                .await?
+                .unwrap();
+            let expected = hits(native(&index, &global, 4).await?);
+            assert_eq!(expected.len(), 4);
+            assert_eq!(expected[3].0 / 100, other);
+            assert!(matches!(expected[3].0 % 100, 1 | 2));
+            let scored = rows.score("spruce", &global, &RowAddrMask::default(), 4)?;
+            assert_eq!(hits(scored), expected);
+        }
+        Ok(())
+    }
+
     #[tokio::test]
     async fn rescoring_keeps_native_quantization_and_tie_order() -> Result<()> {
         let addresses = [7, 1 << 63, 2, (21 << 32) + 9, 63, 33, 1 << 40, 11];
@@ -366,11 +445,6 @@ mod tests {
                 fits
             );
         }
-        let hits = |docs: Vec<ScoredDoc>| {
-            docs.into_iter()
-                .map(|d| (d.row_id, d.score.0.to_bits()))
-                .collect::<Vec<_>>()
-        };
         for total in [1300, 17000] {
             let global = MemBM25Scorer::new(total, 20, HashMap::from([("spruce".into(), 9)]));
             for limit in [1, 4, 6, 8] {

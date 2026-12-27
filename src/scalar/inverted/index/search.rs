@@ -3,6 +3,7 @@
 
 use super::partition::FuzzyAutomaton;
 use super::*;
+use crate::scalar::inverted::document_tokenizer::DocType;
 
 const LANCE_FTS_REUSE_PREPARED_SCORER_ENV: &str = "LANCE_FTS_REUSE_PREPARED_SCORER";
 
@@ -1042,24 +1043,34 @@ impl InvertedIndex {
                 self.partitions.len()
             )));
         }
-        let impact_shared_threshold = Arc::new(AtomicU32::new(
-            initial_score_floor.unwrap_or(f32::NEG_INFINITY).to_bits(),
-        ));
         let shared_norm_addends = SharedNormAddends::default();
         let io_parallelism = self.store.io_parallelism();
         let is_phrase_query = params.phrase_slop.is_some();
+        let exact = !is_phrase_query && !uses_fuzzy_expansion(params.fuzziness);
+        let stable_single_term = exact
+            && params.limit.is_some()
+            && params.wand_factor == 1.0
+            && self.partitions.len() > 1
+            && tokens.len() == 1
+            && operator == Operator::Or
+            && matches!(tokens.token_type(), DocType::Text)
+            && self.params().get_document_granularity() == DocumentGranularity::Row;
+        // Shared pruning changes each partition's heap order on cutoff ties.
+        let new_threshold = move || {
+            Arc::new(AtomicU32::new(
+                initial_score_floor.unwrap_or(f32::NEG_INFINITY).to_bits(),
+            ))
+        };
+        let shared_threshold = (!stable_single_term).then(new_threshold);
         // Long exact queries touch many groups. Prefetch only shared groups.
-        let posting_options = if !is_phrase_query
-            && !uses_fuzzy_expansion(params.fuzziness)
-            && super::detached::long_text(&tokens)
-        {
+        let posting_options = if exact && super::detached::long_text(&tokens) {
             PostingLoadOptions::cache_aware_exact(false)
         } else {
             PostingLoadOptions::read_ahead(false)
         };
         // With dictionary lookups already resolved, drop partitions that
         // cannot satisfy the leaf before building any per-partition state.
-        let searched_partitions = self
+        let mut searched_partitions = self
             .partitions
             .iter()
             .enumerate()
@@ -1074,6 +1085,10 @@ impl InvertedIndex {
                 })
             })
             .collect::<Vec<_>>();
+        if stable_single_term {
+            // Keep the original ordinals for token lookup and address resolution.
+            searched_partitions.sort_unstable_by_key(|(_, part)| part.id());
+        }
         let parts = searched_partitions
             .chunks(fts_search_chunk())
             .map(|chunk| {
@@ -1086,7 +1101,7 @@ impl InvertedIndex {
                 let mask = mask.clone();
                 let metrics = metrics.clone();
                 let impact_scorer = impact_scorer.clone();
-                let impact_shared_threshold = impact_shared_threshold.clone();
+                let impact_shared_threshold = shared_threshold.clone();
                 let shared_norm_addends = shared_norm_addends.clone();
                 async move {
                     let loads = chunk.into_iter().map(|(partition_ordinal, part)| {
@@ -1145,7 +1160,7 @@ impl InvertedIndex {
                             )))
                         }
                     });
-                    let loaded = stream::iter(loads)
+                    let mut loaded = stream::iter(loads)
                         .buffer_unordered(io_parallelism)
                         .try_collect::<Vec<_>>()
                         .await?
@@ -1154,6 +1169,9 @@ impl InvertedIndex {
                         .collect::<Vec<_>>();
                     if loaded.is_empty() {
                         return Result::Ok(Vec::new());
+                    }
+                    if stable_single_term {
+                        loaded.sort_unstable_by_key(|(_, part, ..)| part.id());
                     }
 
                     // Iterators are built here rather than during the load so
@@ -1174,7 +1192,9 @@ impl InvertedIndex {
                             }
                             let use_global_scorer = impact_safe || exact_scoring_required;
                             let threshold = if use_global_scorer {
-                                impact_shared_threshold.clone()
+                                impact_shared_threshold
+                                    .clone()
+                                    .unwrap_or_else(new_threshold)
                             } else {
                                 Arc::new(AtomicU32::new(f32::NEG_INFINITY.to_bits()))
                             };
@@ -1215,8 +1235,14 @@ impl InvertedIndex {
             .collect::<Vec<_>>();
 
         let mut ranked = BinaryHeap::new();
-        let mut parts = stream::iter(parts)
-            .buffer_unordered(get_num_compute_intensive_cpus().min(32))
+        let parallelism = get_num_compute_intensive_cpus().min(32);
+        let parts = stream::iter(parts);
+        let parts = if stable_single_term {
+            parts.buffered(parallelism).left_stream()
+        } else {
+            parts.buffer_unordered(parallelism).right_stream()
+        };
+        let mut parts = parts
             .map_ok(|results| stream::iter(results.into_iter().map(Result::Ok)))
             .try_flatten();
         while let Some((partition_ordinal, scored)) = parts.try_next().await? {
