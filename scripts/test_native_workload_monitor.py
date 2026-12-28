@@ -156,8 +156,7 @@ class WorkloadMonitor(unittest.IsolatedAsyncioTestCase):
         loop = asyncio.get_running_loop()
         publishing = asyncio.Event()
         offered = threading.Event()
-        published = threading.Event()
-        publish, append, tick = runner.publish, runner.Journal.append, runner.next_sample_tick
+        publish, append = runner.publish, runner.Journal.append
         snapshots = []
 
         def block_first_progress(path, value):
@@ -166,12 +165,6 @@ class WorkloadMonitor(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(offered.wait(5), "progress publication blocked the event loop")
                 snapshots.append(dict(value["counts"]))
             publish(path, value)
-            if path.name == "progress.json":
-                published.set()
-
-        def next_tick(number, elapsed):
-            self.assertTrue(published.is_set())
-            return tick(number, elapsed)
 
         async def offer_during_publish(journal, row):
             if row["event"] == "offered":
@@ -184,7 +177,6 @@ class WorkloadMonitor(unittest.IsolatedAsyncioTestCase):
         with (
             patch.object(runner, "publish", block_first_progress),
             patch.object(runner.Journal, "append", offer_during_publish),
-            patch.object(runner, "next_sample_tick", next_tick),
         ):
             await self.run_fixture("RESOURCE_BUSY")
         self.assertEqual(snapshots, [{"interval": 1}])
@@ -192,15 +184,22 @@ class WorkloadMonitor(unittest.IsolatedAsyncioTestCase):
 
     async def test_cancellation_stops_dispatch_before_blocked_progress_finishes(self):
         loop = asyncio.get_running_loop()
-        publishing, stopped = asyncio.Event(), asyncio.Event()
+        publishing, sampled, stopped = asyncio.Event(), asyncio.Event(), asyncio.Event()
         release = threading.Event()
-        publish = runner.publish
+        publish, tick = runner.publish, runner.next_sample_tick
+        elapsed = []
 
         def blocked(path, value):
             if path.name == "progress.json":
                 loop.call_soon_threadsafe(publishing.set)
                 self.assertTrue(release.wait(5))
+                elapsed.append(value["elapsed_s"])
             publish(path, value)
+
+        def next_tick(previous, seconds):
+            if previous == 1:
+                sampled.set()
+            return tick(previous, seconds)
 
         async def schedule(run_id, seconds, work, emit):
             await emit(dict(event="interval", started_monotonic_s=runner.time.monotonic()))
@@ -209,17 +208,31 @@ class WorkloadMonitor(unittest.IsolatedAsyncioTestCase):
             finally:
                 stopped.set()
 
-        with patch.object(runner, "publish", blocked), patch.object(runner, "run_schedule", schedule):
+        with (
+            patch.object(runner, "publish", blocked),
+            patch.object(runner, "run_schedule", schedule),
+            patch.object(runner, "next_sample_tick", next_tick),
+        ):
             task = asyncio.create_task(self.run_fixture("RESOURCE_BUSY"))
             try:
                 await asyncio.wait_for(publishing.wait(), 5)
+                await asyncio.wait_for(sampled.wait(), 3)
                 task.cancel()
                 await asyncio.wait_for(stopped.wait(), 1)
+                task.cancel()
+                await asyncio.sleep(0)
                 self.assertFalse(task.done())
             finally:
                 release.set()
                 with self.assertRaises(asyncio.CancelledError):
-                    await task
+                    await asyncio.wait_for(task, 5)
+        rows = list(records(self.output / "metrics.jsonl"))
+        self.assertEqual([r["number"] for r in rows], [-1, 0, 1])
+        start = next(records(self.output / "requests.jsonl"))["started_monotonic_s"]
+        self.assertTrue(1 <= rows[-1]["observed_monotonic_s"] - start < 2)
+        self.assertEqual(len(elapsed), 2)
+        self.assertLess(*elapsed)
+        self.assertFalse((self.output / "result.json").exists())
 
     async def test_cancelled_progress_waits_for_publication_and_reports_write_errors(self):
         loop = asyncio.get_running_loop()
@@ -234,7 +247,8 @@ class WorkloadMonitor(unittest.IsolatedAsyncioTestCase):
                     raise OSError("progress write failed")
 
             with self.subTest(fail=fail), patch.object(runner, "publish", blocked):
-                task = asyncio.create_task(runner.publish_progress(self.root / "progress.json", {}))
+                write = asyncio.to_thread(runner.publish, self.root / "progress.json", {})
+                task = asyncio.create_task(runner.finish_write(write))
                 try:
                     await asyncio.wait_for(started.wait(), 5)
                     for _ in range(2):
@@ -245,6 +259,112 @@ class WorkloadMonitor(unittest.IsolatedAsyncioTestCase):
                     release.set()
                 with self.assertRaises(OSError if fail else asyncio.CancelledError):
                     await task
+
+    async def test_oom_stops_dispatch_while_first_metrics_append_is_blocked(self):
+        writing, stopped, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        append = runner.Journal.append
+
+        async def block_first(journal, row):
+            if row.get("event") == "sample" and row["number"] == 0:
+                writing.set()
+                await release.wait()
+            await append(journal, row)
+
+        async def schedule(run_id, seconds, work, emit):
+            self.assertEqual([r["number"] for r in records(self.output / "metrics.jsonl")], [-1])
+            await emit(dict(event="interval", started_monotonic_s=runner.time.monotonic()))
+            try:
+                await asyncio.Future()
+            finally:
+                stopped.set()
+
+        with (
+            patch.object(runner.Journal, "append", block_first),
+            patch.object(runner, "run_schedule", schedule),
+        ):
+            task = asyncio.create_task(self.run_fixture("RESOURCE_BUSY", tick=1, oom=1))
+            try:
+                await asyncio.wait_for(writing.wait(), 5)
+                await asyncio.wait_for(stopped.wait(), 3)
+                self.assertFalse(task.done())
+            finally:
+                release.set()
+                with self.assertRaises(ExceptionGroup) as raised:
+                    await asyncio.wait_for(task, 5)
+        self.assertIn("native peak or OOM", str(raised.exception.exceptions[0]))
+        rows = list(records(self.output / "metrics.jsonl"))
+        self.assertEqual([r["number"] for r in rows], [-1, 0, 1])
+        self.assertEqual(rows[-1]["events"]["oom_kill"], 1)
+
+    async def test_four_in_flight_including_writer_and_ordered_drain(self):
+        writing, release = asyncio.Event(), asyncio.Event()
+        saved = []
+
+        async def append(row):
+            writing.set()
+            await release.wait()
+            saved.append(row)
+
+        writer = runner.SampleWriter(SimpleNamespace(append=append), self.root / "progress.json")
+        for n in range(4):
+            await asyncio.wait_for(writer.slots.acquire(), 1)
+            writer.pending.put_nowait((n, None))
+        task = asyncio.create_task(writer.consume())
+        try:
+            await asyncio.wait_for(writing.wait(), 1)
+            self.assertTrue(writer.slots.locked())
+            self.assertEqual(writer.pending.qsize(), 3)
+        finally:
+            writer.pending.put_nowait(None)
+            release.set()
+            await task
+        self.assertEqual(saved, [0, 1, 2, 3])
+
+    async def test_partial_metric_write_never_appends_queued_rows(self):
+        append, tick = runner.Journal.append, runner.next_sample_tick
+        queued = asyncio.Event()
+        attempts = []
+
+        def next_tick(number, elapsed):
+            if number == 1:
+                queued.set()
+            return tick(number, elapsed)
+
+        async def partial(journal, row):
+            if row.get("event") == "sample" and row["number"] >= 0:
+                attempts.append(row["number"])
+                journal.file.write(b"{")
+                await asyncio.wait_for(queued.wait(), 3)
+                raise OSError("partial sample")
+            await append(journal, row)
+
+        with (
+            patch.object(runner.Journal, "append", partial),
+            patch.object(runner, "next_sample_tick", next_tick),
+            self.assertRaises(ExceptionGroup) as raised,
+        ):
+            await self.run_fixture("RESOURCE_BUSY")
+        self.assertIn("partial sample", str(raised.exception.exceptions[0]))
+        self.assertEqual(attempts, [0])
+        self.assertTrue((self.output / "metrics.jsonl").read_bytes().endswith(b"\n{"))
+        self.assertFalse((self.output / "result.json").exists())
+
+    async def test_background_write_error_fails_interval(self):
+        publish = runner.publish
+
+        def fail_progress(path, value):
+            if path.name == "progress.json":
+                raise OSError("progress write failed")
+            publish(path, value)
+
+        with (
+            patch.object(runner, "publish", fail_progress),
+            self.assertRaises(ExceptionGroup) as raised,
+        ):
+            await self.run_fixture("RESOURCE_BUSY")
+        self.assertIn("progress write failed", str(raised.exception.exceptions[0]))
+        self.assertEqual(json.loads((self.output / "state.json").read_text())["phase"], "failed")
+        self.assertFalse((self.output / "result.json").exists())
 
     async def test_busy_status_preserves_offers_independent_samples_and_workload_errors(
         self,

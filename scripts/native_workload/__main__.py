@@ -313,18 +313,54 @@ def assess(report, samples, seconds, target, peak, interval):
     )
 
 
-async def publish_progress(path, snapshot):
-    # Let clients run during fsync, but finish publication before the next sample or teardown.
-    pending = asyncio.create_task(asyncio.to_thread(publish, path, snapshot))
+async def finish_write(operation):
+    # Repeated cancellation must not close a journal underneath its writer.
+    pending = asyncio.create_task(operation)
     cancelled = None
     while not pending.done():
         try:
             await asyncio.shield(pending)
         except asyncio.CancelledError as error:
             cancelled = error
+    if pending.cancelled():
+        # TaskGroup treats a cancelled child as successful termination.
+        raise RuntimeError("sample write cancelled")
     pending.result()
     if cancelled is not None:
         raise cancelled
+
+
+class SampleWriter:
+    def __init__(self, metrics, path):
+        self.metrics = metrics
+        self.path = path
+        self.slots = asyncio.BoundedSemaphore(4)
+        self.pending = asyncio.Queue()
+        self.broken = False
+
+    async def save(self, row, progress):
+        try:
+            await self.metrics.append(row)
+        except BaseException:
+            # A failed append can leave a partial line or an uncertain chain head.
+            self.broken = True
+            raise
+        if progress is not None:
+            await asyncio.to_thread(publish, self.path, progress)
+
+    async def consume(self, *, draining=False):
+        errors = []
+        while (item := await self.pending.get()) is not None:
+            try:
+                await finish_write(self.save(*item))
+            except Exception as error:
+                if self.broken or not draining:
+                    raise
+                # Even a failed progress file must not discard later journal rows.
+                errors.append(error)
+            self.slots.release()
+        if errors:
+            raise ExceptionGroup("sample progress publication failed", errors)
 
 
 async def run(plan_path, config_path, root):
@@ -406,6 +442,7 @@ async def run(plan_path, config_path, root):
     started = time.monotonic()
     failure = None
     bounds = {}
+    writer = SampleWriter(metrics, root / "progress.json")
 
     async def emit(row):
         await requests.append(row)
@@ -421,6 +458,21 @@ async def run(plan_path, config_path, root):
             await run_schedule(plan["run_id"], seconds, work, emit)
         finally:
             done.set()
+
+    def progress_snapshot():
+        elapsed = time.monotonic() - started
+        completed = counts["outcome"] + counts["not_dispatched"]
+        return dict(
+            phase="interval_or_drain",
+            completed=completed,
+            total=admission["planned"],
+            elapsed_s=elapsed,
+            rate_per_s=completed / elapsed if completed else None,
+            eta_s=max(0, bounds["started_monotonic_s"] + seconds - time.monotonic()),
+            counts=dict(counts),
+            process=admission["process"],
+            config_epoch=admission["config_sha256"],
+        )
 
     async def sample(number, group_path=None):
         status_error = None
@@ -472,9 +524,10 @@ async def run(plan_path, config_path, root):
             group = native["daemon_group"]
             group_path = pathlib.Path(group["path"])
             group_rss = None if status_error else daemon_rss(status["resources"])
-        daemon, lookup = await asyncio.gather(
+        daemon, lookup, storage_free = await asyncio.gather(
             asyncio.to_thread(process_sample, plan["daemon"]),
             asyncio.to_thread(process_sample, plan["lookup"]),
+            asyncio.to_thread(storage_free_bytes, plan["daemon"]["pid"], data),
         )
         events = {
             key: int(value)
@@ -497,11 +550,16 @@ async def run(plan_path, config_path, root):
             events=events,
             client_peak_bytes=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * 1024,
             filesystem_free_bytes=shutil.disk_usage(root).free,
-            storage_free_bytes=await asyncio.to_thread(storage_free_bytes, plan["daemon"]["pid"], data),
+            storage_free_bytes=storage_free,
         )
         if status_error is not None:
             row["status_error"] = status_error
-        await metrics.append(row)
+        if number < 0:
+            await finish_write(writer.save(row, None))
+        else:
+            # The slot was reserved before sampling. Record a fatal observation too,
+            # then check all stop conditions without yielding to the writer.
+            writer.pending.put_nowait((row, progress_snapshot()))
         if status is not None:
             if not native["enforced"] or not native["complete"]:
                 raise RuntimeError("missing owned kernel limits")
@@ -531,6 +589,7 @@ async def run(plan_path, config_path, root):
         )
         group_path = await sample(-1)
         async with asyncio.TaskGroup() as running:
+            running.create_task(writer.consume())
             running.create_task(interval())
             await ready.wait()
             if concurrent:
@@ -540,8 +599,14 @@ async def run(plan_path, config_path, root):
                         lambda: exact(plan["daemon"]),
                     )
                 )
-            number = 0
+            number = None
             while not done.is_set():
+                # Include the active write in the bound. Skip windows closed under
+                # backpressure just as for a slow observation.
+                await writer.slots.acquire()
+                number = 0 if number is None else next_sample_tick(
+                    number, time.monotonic() - bounds["started_monotonic_s"]
+                )
                 due = bounds["started_monotonic_s"] + number
                 try:
                     await asyncio.wait_for(done.wait(), timeout=max(0.001, due - time.monotonic()))
@@ -550,25 +615,7 @@ async def run(plan_path, config_path, root):
                 if done.is_set():
                     break
                 group_path = await sample(number, group_path)
-                elapsed = time.monotonic() - started
-                completed = counts["outcome"] + counts["not_dispatched"]
-                progress = publish_progress(
-                    root / "progress.json",
-                    dict(
-                        phase="interval_or_drain",
-                        completed=completed,
-                        total=admission["planned"],
-                        elapsed_s=elapsed,
-                        rate_per_s=completed / elapsed if completed else None,
-                        eta_s=max(0, bounds["started_monotonic_s"] + seconds - time.monotonic()),
-                        counts=dict(counts),
-                        process=admission["process"],
-                        config_epoch=admission["config_sha256"],
-                    ),
-                )
-                # Let the group cancel dispatch immediately while the write drains.
-                await asyncio.shield(running.create_task(progress))
-                number = next_sample_tick(number, time.monotonic() - bounds["started_monotonic_s"])
+            writer.pending.put_nowait(None)
         if (
             sha(plan_path) != admission["plan_sha256"]
             or sha(config_path) != admission["config_sha256"]
@@ -586,7 +633,18 @@ async def run(plan_path, config_path, root):
                 raise RuntimeError("executing workload source changed")
     except BaseException as error:
         failure = dict(type=type(error).__name__, message=str(error)[:4000])
-        publish(root / "failure.json", failure)
+        try:
+            # TaskGroup has stopped dispatch and joined any in-flight write.
+            if not writer.broken and not writer.pending.empty():
+                writer.pending.put_nowait(None)
+                await finish_write(writer.consume(draining=True))
+        except asyncio.CancelledError:
+            # The drain completed. Preserve the original reason for stopping.
+            pass
+        except Exception as write_error:
+            raise BaseExceptionGroup("interval and sample drain failed", [error, write_error]) from None
+        finally:
+            publish(root / "failure.json", failure)
         raise
     finally:
         requests.close()

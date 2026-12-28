@@ -5,7 +5,7 @@ use crate::capture::{Capture, PendingReason};
 use crate::domain::{Domain, ReadContext, Scope};
 use crate::ipc::CaptureInput;
 use crate::storage::{
-    Change, CommitRequest, MAX_RECORD_CONTENT_BYTES, RecordKey, RecordKind, Revision, hash,
+    Change, CommitRequest, MAX_RECORD_CONTENT_BYTES, RecordKey, RecordKind, hash,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -2403,19 +2403,18 @@ impl Service {
     }
 
     fn job(&self, id: &str) -> Result<(u64, Job)> {
-        let (seq, job, _) = self.job_with_size(id, Storage::current)?;
+        let (seq, job, _) = self.job_with_size(id)?;
         Ok((seq, job))
     }
 
-    fn job_with_size(
-        &self,
-        id: &str,
-        read: impl FnOnce(&Storage, &RecordKey) -> crate::storage::Result<Option<Revision>>,
-    ) -> Result<(u64, Job, usize)> {
+    fn job_with_size(&self, id: &str) -> Result<(u64, Job, usize)> {
         if !ipc::identifier(id) {
             return Err(Error("INVALID_REQUEST"));
         }
-        let revision = read(&self.storage, &job_key(id))?.ok_or(Error("JOB_NOT_FOUND"))?;
+        let revision = self
+            .storage
+            .current_for_poll(&job_key(id))?
+            .ok_or(Error("JOB_NOT_FOUND"))?;
         let job: Job = serde_json::from_str(&revision.content)?;
         if job.schema_version != 1
             || job.id != id
@@ -2682,8 +2681,7 @@ impl Service {
             let mut rebuild_admitted = false;
             let mut sync_admitted = false;
             for id in &ids {
-                let (_, job, content_bytes) =
-                    service.job_with_size(id, Storage::current_for_poll)?;
+                let (_, job, content_bytes) = service.job_with_size(id)?;
                 sync_admitted |=
                     matches!(job.retrieval_plan, Some(crate::retrieval::Request::Sync));
                 rebuild_admitted |=
@@ -2896,8 +2894,8 @@ impl Service {
         };
         // Capture and pending retrieval jobs carry their complete visible state in one
         // committed revision. Check the live grant before returning that revision.
-        match self.job_with_size(id, Storage::current_for_poll) {
-            Ok((_, job, _))
+        match self.job(id) {
+            Ok((_, job))
                 if job.binding.is_some()
                     || (job.retrieval_plan.is_some()
                         && job.result.is_none()

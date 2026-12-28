@@ -21,7 +21,7 @@ use lance_index::{
     },
 };
 use lance_io::object_store::ObjectStore;
-use lance_select::{RowAddrMask, RowAddrTreeMap, RowSetOps};
+use lance_select::{NullableRowAddrMask, RowAddrMask, RowAddrTreeMap, RowSetOps};
 
 struct StatsKey(String);
 
@@ -84,6 +84,18 @@ impl FilterLoader for ScopeRows {
     async fn load(self: Box<Self>) -> lance::Result<RowAddrMask> {
         Ok(self.0)
     }
+}
+
+fn extend_scope(allowed: &mut RowAddrTreeMap, result: SearchResult) -> bool {
+    let SearchResult::Exact(rows) = result else {
+        return false;
+    };
+    // Consume each segment's TRUE rows and move new fragment bitmaps into the union.
+    let RowAddrMask::AllowList(set) = NullableRowAddrMask::AllowList(rows).drop_nulls() else {
+        return false;
+    };
+    allowed.extend([set]);
+    true
 }
 
 // The normal native scanner reconciles ambiguous, historic and overlay-backed indices.
@@ -241,14 +253,13 @@ pub(super) async fn segmented(
         let index = open_scalar_index(&dataset, "scope", &segment, &NoOpMetricsCollector)
             .await
             .map_err(index_error)?;
-        let SearchResult::Exact(rows) = index
+        let result = index
             .search(&equals, &NoOpMetricsCollector)
             .await
-            .map_err(index_error)?
-        else {
+            .map_err(index_error)?;
+        if !extend_scope(&mut allowed, result) {
             return Ok(None);
-        };
-        allowed |= rows.true_rows();
+        }
     }
     // The flat FTS input checks its scope directly. Only fill holes in the scope
     // mask for fragments whose postings will actually be searched.
@@ -565,6 +576,31 @@ pub(super) async fn segmented(
         .insert_with_key(&key, Arc::new(Ranking { snapshot, ids }))
         .await;
     Ok(Some(result))
+}
+
+#[test]
+fn scope_union_drops_nulls_before_merging_each_segment() {
+    let rows = |ids: &[u64]| ids.iter().copied().collect::<RowAddrTreeMap>();
+    let mut full = RowAddrTreeMap::new();
+    full.insert_fragment(1);
+    let mut expected = RowAddrTreeMap::new();
+    let mut allowed = RowAddrTreeMap::new();
+    for result in [
+        SearchResult::exact(rows(&[])),
+        SearchResult::exact(rows(&[1, 2, 1 << 32])),
+        SearchResult::exact(rows(&[1, 2, 3, 4])).with_nulls(rows(&[1, 3])),
+        SearchResult::exact(full),
+        SearchResult::exact(rows(&[1 << 32])),
+    ] {
+        expected |= result.row_addrs().true_rows();
+        assert!(extend_scope(&mut allowed, result));
+        assert_eq!(allowed, expected);
+    }
+    assert!(!extend_scope(
+        &mut allowed,
+        SearchResult::at_most(rows(&[5]))
+    ));
+    assert_eq!(allowed, expected);
 }
 
 #[test]
