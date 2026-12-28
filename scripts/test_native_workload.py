@@ -2,9 +2,10 @@ import asyncio
 import hashlib
 import json
 import tempfile
+import threading
 import unittest
 from pathlib import Path
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 from scripts.native_workload import __main__ as runner
 from scripts.native_workload.ipc import ProtocolError, TransportError
@@ -331,6 +332,49 @@ class WorkloadBounds(unittest.IsolatedAsyncioTestCase):
 
 
 class AdmissionEvidence(unittest.IsolatedAsyncioTestCase):
+    async def test_original_write_checks_capture_off_loop_and_rejects_replacement(self):
+        loop_thread = threading.get_ident()
+
+        def off_loop(operation):
+            def checked(*args):
+                self.assertNotEqual(threading.get_ident(), loop_thread)
+                return operation(*args)
+
+            return checked
+
+        data = b"a" * 4096 + b"middle" + b"b" * 4096
+        cursor = dict(
+            offset=len(data),
+            prefix_sha256=hashlib.sha256(data[:4096]).hexdigest(),
+            tail_sha256=hashlib.sha256(data[-4096:]).hexdigest(),
+        )
+        checkpoint = dict(cursor=json.dumps(cursor), pending=None, loss=False)
+        job = dict(result=dict(checkpoint=dict(checkpoint=checkpoint)))
+        ops = NativeOperations("unused")
+        ops.job = AsyncMock(return_value=job)
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "capture"
+
+            capture = Mock(open=off_loop(path.open), stat=off_loop(path.stat))
+            path.touch()
+            with self.assertRaisesRegex(ValueError, "capture file is empty"):
+                await ops.original_write(capture, "binding", "empty")
+            ops.job.assert_not_awaited()
+
+            path.write_bytes(data)
+            self.assertIs(await ops.original_write(capture, "binding", "one"), job)
+
+            replacement = Path(temp) / "replacement"
+            replacement.write_bytes(data)
+
+            async def replace_input(command, identity):
+                replacement.replace(path)
+                return job
+
+            ops.job = replace_input
+            with self.assertRaisesRegex(OperationError, "CAPTURE_INPUT_CHANGED"):
+                await ops.original_write(capture, "binding", "two")
+
     async def test_busy_or_timed_out_poll_resumes_the_same_job_until_terminal(self):
         ops = NativeOperations("unused", job_timeout_s=2)
         command = dict(op="reconcile", idempotency_key="one")

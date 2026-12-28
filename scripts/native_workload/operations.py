@@ -109,18 +109,21 @@ class NativeOperations:
         return job
 
     async def original_write(self, path, binding, identity):
-        with path.open("rb") as source:
-            before = os.fstat(source.fileno())
-            first = source.read(4096)
-            source.seek(max(0, before.st_size - 4096))
-            last = source.read(4096)
+        def read_capture():
+            with path.open("rb") as source:
+                before = os.fstat(source.fileno())
+                first = source.read(4096)
+                source.seek(max(0, before.st_size - 4096))
+                return before, first, source.read(4096)
+
+        before, first, last = await asyncio.to_thread(read_capture)
         if before.st_size == 0:
             raise ValueError("capture file is empty")
         job = await self.job(
             dict(op="reconcile", binding=binding, path=str(path), idempotency_key=identity),
             identity,
         )
-        after = path.stat()
+        after = await asyncio.to_thread(path.stat)
         if (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns) != (
             after.st_dev,
             after.st_ino,
