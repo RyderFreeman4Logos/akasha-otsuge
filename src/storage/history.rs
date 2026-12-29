@@ -407,9 +407,18 @@ impl Storage {
         if at > i64::MAX as u64 {
             return Err(StorageError::new("INVALID_READ_POINT"));
         }
+        self.begin_read_point(Some(at))
+    }
+
+    pub(crate) fn latest_read_point(&self) -> Result<ReadPoint> {
+        self.begin_read_point(None)
+    }
+
+    fn begin_read_point(&self, at: Option<u64>) -> Result<ReadPoint> {
         let tx = self.tree.begin()?;
         let validated_at_seq = sequence(tx.get(SEQUENCE)?)?;
-        if at > validated_at_seq {
+        let at = at.unwrap_or(validated_at_seq);
+        if at > validated_at_seq || at > i64::MAX as u64 {
             return Err(StorageError::new("INVALID_READ_POINT"));
         }
         Ok(ReadPoint {

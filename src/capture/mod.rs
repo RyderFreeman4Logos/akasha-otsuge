@@ -221,7 +221,7 @@ impl<'a> Capture<'a> {
                 if let Some(receipt) = self.storage.receipt(&request)? {
                     return Ok(CommitPlan::Reuse(receipt));
                 }
-                let existing = self.event(binding, &reference, self.storage.sequence()?)?;
+                let existing = self.current_event(binding, &reference)?;
                 let mut changes = Vec::new();
                 if let Some(old) = existing {
                     if old.event.fingerprint != record.fingerprint {
@@ -257,7 +257,7 @@ impl<'a> Capture<'a> {
             .await?;
         #[cfg(test)]
         crate::storage::crash_tests::checkpoint("capture-published");
-        self.event(binding, &reference, self.storage.sequence()?)?
+        self.current_event(binding, &reference)?
             .ok_or_else(|| error("CAPTURE_CORRUPT"))
     }
 
