@@ -445,7 +445,19 @@ async fn recall_selection_shares_one_snapshot_without_changing_revision_checks()
     draft.request_id = "current".into();
     draft.selected.push(approved.revision.clone());
     draft.status = RecallStatus::Found;
+    // A cold prepare and replay must not populate the live head cache.
+    let hits = store.head_hits().await;
     assert_eq!(begins(&draft).await, empty);
+    for _ in 0..2 {
+        domain.recall_receipt(&reader, "current").await.unwrap();
+    }
+    assert_eq!(store.head_hits().await, hits);
+
+    domain.get(&reader, "memory", None).await.unwrap();
+    let hits = store.head_hits().await;
+    draft.request_id = "warm".into();
+    assert_eq!(begins(&draft).await, empty);
+    assert_eq!(store.head_hits().await, hits + 1);
 
     let error_code = async |draft: &RecallDraft| {
         domain
@@ -455,6 +467,9 @@ async fn recall_selection_shares_one_snapshot_without_changing_revision_checks()
             .code
     };
     draft.request_id = "historical".into();
+    let mut missing = draft.clone();
+    missing.selected[0].key.id = "missing".into();
+    assert_eq!(error_code(&missing).await, "REVISION_NOT_FOUND");
     draft.retrieval_mode = RetrievalMode::HistoricalState;
     assert_eq!(error_code(&draft).await, "STALE_RECALL");
     draft.scope.project = Some("other".into());
@@ -481,6 +496,7 @@ async fn recall_selection_shares_one_snapshot_without_changing_revision_checks()
     // Revision history may include an unadopted proposal and the later approval.
     draft.retrieval_mode = RetrievalMode::RevisionHistory;
     assert_eq!(begins(&draft).await, empty);
+    assert_eq!(store.head_hits().await, hits + 1);
 
     let replay = async |request: &str, check_selected| {
         TRANSACTION_BEGINS
@@ -495,6 +511,8 @@ async fn recall_selection_shares_one_snapshot_without_changing_revision_checks()
     };
     let baseline = replay("empty", false).await;
     assert_eq!(replay("historical", false).await, baseline);
+    // Only the approval matches, not the earlier proposal with the same key.
+    assert_eq!(store.head_hits().await, hits + 2);
     let checked = replay("current", true).await;
     // Only the live adoption read point is additional.
     assert_eq!(checked, baseline + 1);
@@ -533,9 +551,15 @@ async fn recall_selection_shares_one_snapshot_without_changing_revision_checks()
         review_id: review.id,
         revision: domain.memory("memory").unwrap().unwrap().revision,
     };
-    draft.request_id = "mixed".into();
     draft.selected.remove(0);
     draft.retrieval_mode = RetrievalMode::CurrentState;
+    domain.get(&reader, "memory", None).await.unwrap();
+    let hits = store.head_hits().await;
+    draft.request_id = "older".into();
+    assert_eq!(begins(&draft).await, empty);
+    assert_eq!(replay("current", false).await, baseline);
+    assert_eq!(store.head_hits().await, hits);
+    draft.request_id = "mixed".into();
     domain
         .prepare_consult_recall(&reader, &draft, &[evidence])
         .await

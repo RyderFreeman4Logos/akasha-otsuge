@@ -110,6 +110,11 @@ sources, and rechecks live permission. `current_state` selections must still be
 active at the final check; historical selections resolve at the requested point.
 `revision_history` may cite a non-active immutable revision explicitly.
 
+Current-state preparation and receipt replay can reuse a verified Memory
+head from the same open store when the full key and commit sequence match.
+A different revision still requires a snapshot read. Reuse may delay detection
+of damage until a physical read. Authorization and source checks still run.
+
 `prepare_recall` writes the exact output once as immutable Evidence, and a compact
 `RecallRecord` as State, in one durable commit. Receipt ID equals request ID.
 The record includes original principal/binding/run, a canonical request hash,

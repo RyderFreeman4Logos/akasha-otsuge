@@ -27,7 +27,7 @@ use tokio::sync::Mutex;
 use crate::config::ResolvedConfig;
 
 pub use archive::ArchiveManifest;
-pub(crate) use history::{CurrentRead, ReadPoint};
+pub(crate) use history::{CurrentRead, ReadPoint, ReadState};
 pub use mempal::{MempalArchive, migrate_mempal, migrate_mempal_previous};
 use native::PinnedTree;
 
@@ -427,11 +427,27 @@ impl Storage {
         read()
     }
 
+    pub(crate) async fn read_with_heads<T>(
+        &self,
+        read: impl FnOnce(Option<&mut ReadState>) -> Result<T>,
+    ) -> Result<T> {
+        let mut writer = self.writer.lock().await;
+        // A replay may reconcile an interrupted commit. Preserve the uncached read path.
+        read(self.tree.can_cache_poll().then_some(&mut *writer))
+    }
+
     pub(crate) async fn commit_checked(
         &self,
         prepare: impl FnOnce() -> Result<CommitRequest>,
     ) -> Result<CommitReceipt> {
-        self.commit_or_reuse(|| prepare().map(CommitPlan::Write))
+        self.commit_with_heads(|_| prepare()).await
+    }
+
+    pub(crate) async fn commit_with_heads(
+        &self,
+        prepare: impl FnOnce(&mut ReadState) -> Result<CommitRequest>,
+    ) -> Result<CommitReceipt> {
+        self.commit_admitted(|heads| prepare(heads).map(CommitPlan::Write), false)
             .await
     }
 
@@ -439,7 +455,7 @@ impl Storage {
         &self,
         prepare: impl FnOnce() -> Result<CommitPlan>,
     ) -> Result<CommitReceipt> {
-        self.commit_admitted(prepare, false).await
+        self.commit_admitted(|_| prepare(), false).await
     }
 
     /// Persist admitted job transitions and notification delivery receipts under disk pressure.
@@ -447,18 +463,18 @@ impl Storage {
         &self,
         request: CommitRequest,
     ) -> Result<CommitReceipt> {
-        self.commit_admitted(|| Ok(CommitPlan::Write(request)), true)
+        self.commit_admitted(|_| Ok(CommitPlan::Write(request)), true)
             .await
     }
 
     async fn commit_admitted(
         &self,
-        prepare: impl FnOnce() -> Result<CommitPlan>,
+        prepare: impl FnOnce(&mut ReadState) -> Result<CommitPlan>,
         use_reserved_space: bool,
     ) -> Result<CommitReceipt> {
         let mut writer = self.writer.clone().lock_owned().await;
         self.tree.ready_for_commit()?;
-        let request = match prepare()? {
+        let request = match prepare(&mut writer)? {
             CommitPlan::Write(request) => request,
             CommitPlan::Reuse(receipt) => return Ok(receipt),
         };

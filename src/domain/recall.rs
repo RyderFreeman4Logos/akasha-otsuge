@@ -164,6 +164,7 @@ impl Domain<'_> {
         permission: &history::ReadPermission,
         draft: &RecallDraft,
         validated: u64,
+        heads: &mut crate::storage::ReadState,
     ) -> Result<Vec<SourceSpan>> {
         // The caller holds the writer lease and just read the current sequence.
         if draft.read_seq > validated {
@@ -187,8 +188,15 @@ impl Domain<'_> {
         let mut sources = Vec::new();
         let now = now_ms()?;
         for reference in &draft.selected {
-            let row = revision(&reference.key, reference.commit_seq)?
-                .ok_or_else(|| error("REVISION_NOT_FOUND"))?;
+            let row = if draft.retrieval_mode == RetrievalMode::CurrentState
+                && reference.commit_seq <= at
+                && let Some(row) = heads.cached_revision(&reference.key, reference.commit_seq)
+            {
+                row
+            } else {
+                revision(&reference.key, reference.commit_seq)?
+                    .ok_or_else(|| error("REVISION_NOT_FOUND"))?
+            };
             let memory = self.read_memory(row)?;
             let applicable_rule = draft.retrieval_mode == RetrievalMode::CurrentState
                 && memory.record.is_rule()
@@ -367,11 +375,11 @@ impl Domain<'_> {
             hash(&serde_json::to_vec(&(context, draft, proposals))?)
         };
         self.storage
-            .commit_checked(|| {
+            .commit_with_heads(|heads| {
                 let permission = self.read_permission(context)?;
                 let permission_revision = permission.check(Some(&draft.scope))?;
                 let validated = self.storage.sequence()?;
-                let sources = self.recall_selection(&permission, draft, validated)?;
+                let sources = self.recall_selection(&permission, draft, validated, heads)?;
                 for evidence in proposals {
                     let view = self.checked_candidate(&permission, &draft.scope, evidence)?;
                     if !view
@@ -465,7 +473,7 @@ impl Domain<'_> {
         check_selected: bool,
     ) -> Result<ReadResult<RecallReceipt>> {
         self.storage
-            .serialized_read(|| {
+            .read_with_heads(|mut heads| {
                 let permission = self.read_permission(context)?;
                 let data = self.read_recall(context, receipt)?;
                 permission.check(Some(&data.record.scope))?;
@@ -473,9 +481,16 @@ impl Domain<'_> {
                 // Older receipts do not validate the key kind or sequence on input.
                 let snapshot = self.storage.revision_snapshot()?;
                 let revision = |key: &RecordKey, seq| snapshot.revision(key, seq);
-                let memory = |reference: &RevisionRef| {
-                    let row = revision(&memory_key(&reference.key.id), reference.commit_seq)?
-                        .ok_or_else(|| error("REVISION_NOT_FOUND"))?;
+                let mut memory = |reference: &RevisionRef| {
+                    let key = memory_key(&reference.key.id);
+                    let seq = reference.commit_seq;
+                    let row = match heads
+                        .as_deref_mut()
+                        .and_then(|h| h.cached_revision(&key, seq))
+                    {
+                        Some(row) => row,
+                        None => revision(&key, seq)?.ok_or_else(|| error("REVISION_NOT_FOUND"))?,
+                    };
                     self.read_memory(row)
                 };
                 for reference in &data.record.selected {

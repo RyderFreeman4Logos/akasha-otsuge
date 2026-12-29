@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use surrealkv::{LSMIterator, Transaction};
 
 #[derive(Default)]
-pub(super) struct ReadState {
+pub(crate) struct ReadState {
     empty: EmptyStateRanges,
     members: StateMembers,
     rules: RuleFreePages,
@@ -19,13 +19,20 @@ pub(super) struct ReadState {
 }
 
 impl ReadState {
-    fn cached_head(&mut self, key: &RecordKey) -> Option<Revision> {
+    fn cached_head(&mut self, key: &RecordKey, seq: Option<u64>) -> Option<Revision> {
         let row = self.heads.get(key)?;
+        if seq.is_some_and(|seq| seq != row.commit_seq) {
+            return None;
+        }
         #[cfg(test)]
         {
             self.head_hits += 1;
         }
         Some(row.clone())
+    }
+
+    pub(crate) fn cached_revision(&mut self, key: &RecordKey, seq: u64) -> Option<Revision> {
+        self.cached_head(key, Some(seq))
     }
 
     fn charge(row: &Revision) -> usize {
@@ -91,7 +98,7 @@ impl CurrentRead<'_> {
         key: &RecordKey,
         load: impl FnOnce(&mut Self, &RecordKey) -> Result<Option<Revision>>,
     ) -> Result<Option<Revision>> {
-        if let Some(row) = self.state.cached_head(key) {
+        if let Some(row) = self.state.cached_head(key, None) {
             return Ok(Some(row));
         }
         let Some(row) = load(self, key)? else {
@@ -368,7 +375,7 @@ impl Storage {
             let Some(mut state) = self.try_poll_state() else {
                 return self.current(key);
             };
-            if let Some(row) = state.cached_head(key) {
+            if let Some(row) = state.cached_head(key, None) {
                 return Ok(Some(row));
             }
             state.invalidations

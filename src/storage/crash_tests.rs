@@ -362,6 +362,12 @@ fn published_sequence_clears_intent_before_reads_and_receipt_reuse() {
                 store.read_current(|_| Ok(())).await.unwrap_err().code,
                 "COMMIT_RESULT_UNKNOWN"
             );
+            assert!(
+                store
+                    .read_with_heads(|heads| Ok(heads.is_none()))
+                    .await
+                    .unwrap()
+            );
             assert_eq!(poll(), first.commit_seq);
             assert_eq!(marker.metadata().unwrap().len(), 64);
             tx.commit().await.unwrap();
