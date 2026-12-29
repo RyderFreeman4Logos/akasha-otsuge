@@ -3,8 +3,10 @@ import fcntl
 import hashlib
 import importlib.util
 import json
+import multiprocessing
 import os
 from pathlib import Path
+import signal
 import struct
 import sys
 import tempfile
@@ -46,7 +48,7 @@ class PrepareAnnOracleTests(unittest.TestCase):
     def setUp(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.script = root / script.name
-        for name in (script.name, "ann_oracle.rs", "prepare_query_population.py", "download.py", "scratch_space.py"):
+        for name in (script.name, "ann_oracle.rs", "prepare_query_population.py", "prepare_vectors.py", "download.py", "scratch_space.py"):
             (root / name).write_bytes(b"fixture")
         self.enterContext(patch.object(oracle, "__file__", str(self.script)))
         self.output = root / "oracle"
@@ -189,6 +191,73 @@ class PrepareAnnOracleTests(unittest.TestCase):
         self.assertEqual(self.first.read_bytes(), b"foreign")
         self.assertEqual(json.loads(self.state.read_text())["units"], {})
         self.assert_no_staging()
+
+    def check_termination(self, stage):
+        def prepare():
+            previous = signal.getsignal(signal.SIGTERM)
+            link, publish = os.link, oracle.publish
+
+            def batches(**_):
+                if stage == "write" and self.table.iter_batches.call_count == 2:
+                    def column(index):
+                        if index == 0:
+                            signal.raise_signal(signal.SIGTERM)
+                        return self.batch.column(index)
+                    yield SimpleNamespace(column=column)
+                    self.fail("read another batch after termination")
+                yield self.batch
+
+            def linked(src, dst):
+                link(src, dst)
+                if dst == self.second and stage == "link":
+                    signal.raise_signal(signal.SIGTERM)
+
+            def published(path, state):
+                publish(path, state)
+                if stage == "checkpoint" and path == self.state and "1" in state["units"]:
+                    signal.raise_signal(signal.SIGTERM)
+
+            self.table.iter_batches.side_effect = batches
+            with (
+                patch.object(oracle, "__name__", "__main__"),
+                patch.object(os, "link", linked),
+                patch.object(oracle, "publish", published),
+            ):
+                try:
+                    oracle.main()
+                finally:
+                    self.assertEqual(signal.getsignal(signal.SIGTERM), previous)
+
+        child = multiprocessing.get_context("fork").Process(target=prepare)
+        child.start()
+        try:
+            child.join(10)
+            self.assertEqual(child.exitcode, 128 + signal.SIGTERM)
+        finally:
+            if child.is_alive():
+                child.kill()
+                child.join()
+            child.close()
+        self.assert_no_staging()
+        committed = stage == "checkpoint"
+        self.assertEqual(list(json.loads(self.state.read_text())["units"]), ["0", "1"] if committed else ["0"])
+        self.assertEqual(self.first.read_bytes(), self.data)
+        self.assertEqual(self.second.exists(), committed)
+        sys.argv.append("--resume")
+        with self.assertRaisesRegex(RuntimeError, "exact cosine process failed"):
+            oracle.main()
+        self.assertEqual(self.table.iter_batches.call_count, 0 if committed else 1)
+        self.assertEqual(self.second.read_bytes(), self.data)
+        self.native.assert_called_once()
+
+    def test_termination_during_unit_write(self):
+        self.check_termination("write")
+
+    def test_termination_after_unit_link(self):
+        self.check_termination("link")
+
+    def test_termination_after_unit_checkpoint(self):
+        self.check_termination("checkpoint")
 
     def test_interrupted_link_rolls_back_only_our_unit(self):
         link = os.link

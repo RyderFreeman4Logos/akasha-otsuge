@@ -393,7 +393,7 @@ impl Domain<'_> {
             .read_current(|mut read| {
                 let permission =
                     self.memory_permission(context, memory, |key| read.live_head(key))?;
-                self.get_locked(&mut read, &permission, memory, at, None)
+                self.get_locked(&mut read, &permission, memory, at)
             })
             .await
     }
@@ -404,17 +404,13 @@ impl Domain<'_> {
         permission: &ReadPermission,
         memory: &str,
         at: Option<u64>,
-        validated: Option<u64>,
     ) -> Result<ReadResult<MemoryState>> {
         let current = read
             .current(&memory_key(memory))?
             .map(|row| self.read_memory(row))
             .transpose()?;
         let current = permission.check_memory(current)?;
-        let validated = match validated {
-            Some(seq) => seq,
-            None => self.storage.sequence()?,
-        };
+        let validated = read.latest()?.validated_at_seq;
         let read_seq = at.unwrap_or(validated);
         let adopted = match at {
             Some(point) => self.adopted_at(memory, point, current)?,
@@ -462,14 +458,11 @@ impl Domain<'_> {
                 .read_current(|mut read| {
                     let permission =
                         self.memory_permission(context, &first.0, |key| read.live_head(key))?;
-                    let mut validated = None;
                     for (memory, revision) in std::iter::once(first).chain(&mut ranked).take(8) {
                         if !id(&memory) {
                             return Err(error("INVALID_MEMORY"));
                         }
-                        let result =
-                            self.get_locked(&mut read, &permission, &memory, None, validated)?;
-                        validated = Some(result.validated_at_seq);
+                        let result = self.get_locked(&mut read, &permission, &memory, None)?;
                         if let MemoryState::Active(item) = result.data
                             && item.memory.revision.commit_seq == revision
                             && finished(item)

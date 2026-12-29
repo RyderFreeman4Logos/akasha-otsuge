@@ -20,6 +20,7 @@ import pyarrow.parquet as parquet
 
 from download import available_bytes, publish, verify
 from prepare_query_population import digest
+from prepare_vectors import defer_termination
 
 OWNER = 'akasha-otsuge MVP-003 owned exact ANN oracle\n'
 UNIT_STAGING_PREFIX = '.ann-unit-'
@@ -44,11 +45,16 @@ def prepare_unit(output, state, index, source, item):
         raise FileExistsError(f'unregistered vector unit, inspect before resume: {path}')
     verify(source, item)
     table = parquet.ParquetFile(source)
-    with tempfile.TemporaryDirectory(dir=output, prefix=UNIT_STAGING_PREFIX) as staging:
+    with (
+        defer_termination(cli=__name__ == "__main__") as check,
+        tempfile.TemporaryDirectory(dir=output, prefix=UNIT_STAGING_PREFIX) as staging,
+    ):
+        check()
         temporary = pathlib.Path(staging) / path.name
         with temporary.open('xb') as target:
             target.write(struct.pack('<I',table.metadata.num_rows));written=0
             for batch in table.iter_batches(batch_size=1024,columns=['_id','text-embedding-3-large-1536-embedding']):
+                check()
                 column=batch.column(1)
                 if column.null_count or pc.min_max(pc.list_value_length(column)).as_py()!={'min':1536,'max':1536}:
                     raise ValueError('invalid source vector dimensions')
@@ -60,13 +66,17 @@ def prepare_unit(output, state, index, source, item):
                     if not 0<len(key)<=256:raise ValueError('invalid source vector identity')
                     target.write(struct.pack('<BH',hashlib.sha256(key).digest()[0]%8,len(key))+key)
                     target.write(values.slice(ordinal*1536*4,1536*4));written+=1
+                check()
             if written!=table.metadata.num_rows:raise ValueError('vector stream lost rows')
             target.flush();os.fsync(target.fileno())
+        check()
         unit = {'sha256': digest(temporary), 'rows': written, 'source_sha256': item['sha256']}
         updated = dict(state, units={**state['units'], str(index): unit})
         state_path = output / 'state.json'
+        check()
         try:
             os.link(temporary, path)
+            check()
             publish(state_path, updated)
         except BaseException as error:
             # publish can fail after replacing state.json. Roll back only our
@@ -78,7 +88,8 @@ def prepare_unit(output, state, index, source, item):
             except Exception as failure:
                 error.add_note(f'could not safely roll back {path}: {failure}')
             raise
-        return updated
+    check()
+    return updated
 
 
 def main():
@@ -104,7 +115,7 @@ def main():
     identity = {'manifest_sha256':digest(manifest_path),'population_sha256':digest(queries_path),
         'binary_sha256':digest(binary),'script_sha256':digest(pathlib.Path(__file__)),
         'oracle_source_sha256':digest(pathlib.Path(__file__).with_name('ann_oracle.rs')),
-        'helper_sha256':{name:digest(pathlib.Path(__file__).with_name(name)) for name in ['prepare_query_population.py','download.py','scratch_space.py']},
+        'helper_sha256':{name:digest(pathlib.Path(__file__).with_name(name)) for name in ['prepare_query_population.py','prepare_vectors.py','download.py','scratch_space.py']},
         'config_sha256':hashlib.sha256(CONFIG.encode()).hexdigest(),
         'input':str(inputs),'selection':'sha256(ann-holdout-v1:key), first four per partition',
         'profile':'offline preparation, not engine acceptance','pyarrow':pa.__version__}

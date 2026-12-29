@@ -468,13 +468,20 @@ async fn recall_loads_one_live_grant_per_serialized_operation() {
                 (" ".into(), 1),
             ]
             .into_iter();
-            domain
-                .visit_ranked(&reader, &mut ranked, |found| {
-                    assert_eq!(found, item);
-                    true
+            use crate::storage::crash_tests::TRANSACTION_BEGINS;
+            TRANSACTION_BEGINS
+                .scope(std::cell::Cell::new(0), async {
+                    domain
+                        .visit_ranked(&reader, &mut ranked, |found| {
+                            assert_eq!(found, item);
+                            true
+                        })
+                        .await
+                        .unwrap();
+                    // One live import check and one snapshot for all three candidates.
+                    assert_eq!(TRANSACTION_BEGINS.with(std::cell::Cell::get), 2);
                 })
-                .await
-                .unwrap();
+                .await;
             assert_eq!(ranked.len(), 1, "read past the valid prefix");
             once();
             let draft = RecallDraft {

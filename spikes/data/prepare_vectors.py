@@ -17,7 +17,7 @@ import pyarrow.parquet as parquet
 
 
 @contextmanager
-def _defer_termination():
+def defer_termination(*, cli):
     requested = False
 
     def terminate(_signum, _frame):
@@ -29,7 +29,7 @@ def _defer_termination():
             raise SystemExit(128 + signal.SIGTERM)
 
     # Keep rollback and TemporaryDirectory cleanup safe from further SIGTERMs.
-    if __name__ != "__main__":
+    if not cli:
         yield check
         return
     previous = signal.signal(signal.SIGTERM, terminate)
@@ -57,7 +57,7 @@ def main():
     manifest_path = output.with_suffix(".manifest.json")
     if output.exists() or manifest_path.exists():
         raise FileExistsError("prepared output or manifest already exists")
-    with _defer_termination() as check, tempfile.TemporaryDirectory(dir=output.parent, prefix=".vectors-") as tmp:
+    with defer_termination(cli=__name__ == "__main__") as check, tempfile.TemporaryDirectory(dir=output.parent, prefix=".vectors-") as tmp:
         check()
         partial = pathlib.Path(tmp) / "vectors.jsonl"
         receipt = partial.with_suffix(".manifest.json")
