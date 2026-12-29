@@ -29,7 +29,7 @@ fn open_source(path: &Path) -> std::io::Result<File> {
 }
 
 fn resume_loss(
-    file: &mut File,
+    file: &File,
     metadata: &std::fs::Metadata,
     cursor: &FileCursor,
 ) -> Result<Option<LossReason>> {
@@ -52,32 +52,29 @@ fn confirmed_eof(path: &Path, checkpoint: &Checkpoint) -> Result<bool> {
         return Ok(false);
     }
     let cursor: FileCursor = serde_json::from_str(&checkpoint.cursor)?;
-    let mut file = open_source(path)?;
+    let file = open_source(path)?;
     let metadata = file.metadata()?;
     Ok(metadata.is_file()
         && metadata.len() == cursor.offset
-        && resume_loss(&mut file, &metadata, &cursor)?.is_none()
+        && resume_loss(&file, &metadata, &cursor)?.is_none()
         && file.read_at(&mut [0], cursor.offset)? == 0)
 }
 
-fn anchor_bytes(file: &mut File, offset: u64) -> Result<(Vec<u8>, Vec<u8>)> {
+fn anchor_bytes(file: &File, offset: u64) -> Result<(Vec<u8>, Vec<u8>)> {
     let size = offset.min(ANCHOR) as usize;
     let mut first = vec![0; size];
-    file.seek(SeekFrom::Start(0))?;
-    file.read_exact(&mut first)?;
+    file.read_exact_at(&mut first, 0)?;
     let mut last = vec![0; size];
-    file.seek(SeekFrom::Start(offset - size as u64))?;
-    file.read_exact(&mut last)?;
-    file.seek(SeekFrom::Start(offset))?;
+    file.read_exact_at(&mut last, offset - size as u64)?;
     Ok((first, last))
 }
 
-fn anchor(file: &mut File, offset: u64) -> Result<(String, String)> {
+fn anchor(file: &File, offset: u64) -> Result<(String, String)> {
     let (first, last) = anchor_bytes(file, offset)?;
     Ok((hash(&first), hash(&last)))
 }
 
-fn next_anchor(file: &mut File, cursor: &FileCursor, line: &[u8]) -> Result<(String, String)> {
+fn next_anchor(file: &File, cursor: &FileCursor, line: &[u8]) -> Result<(String, String)> {
     let (mut first, mut last) = anchor_bytes(file, cursor.offset)?;
     if hash(&first) != cursor.prefix_sha256 || hash(&last) != cursor.tail_sha256 {
         return Err(error("CAPTURE_SOURCE_CHANGED"));
@@ -219,7 +216,7 @@ impl Capture<'_> {
         if cursor.schema_version != 1 {
             return Err(error("INVALID_CAPTURE_CHECKPOINT"));
         }
-        let changed = resume_loss(&mut file, &metadata, &cursor)?;
+        let changed = resume_loss(&file, &metadata, &cursor)?;
         boundary("resume-validated");
         if let Some(loss) = changed {
             if !checkpoint.loss.contains(&loss) {
@@ -297,14 +294,13 @@ impl Capture<'_> {
             // Detect concurrent changes to the consumed boundary before publishing a cursor.
             let current = file.metadata()?;
             if current.len() < cursor.offset + line.len() as u64
-                || anchor(&mut file, cursor.offset)?
+                || anchor(&file, cursor.offset)?
                     != (cursor.prefix_sha256.clone(), cursor.tail_sha256.clone())
             {
                 return Err(error("CAPTURE_SOURCE_CHANGED"));
             }
-            file.seek(SeekFrom::Start(cursor.offset))?;
             let mut verify = vec![0; line.len()];
-            file.read_exact(&mut verify)?;
+            file.read_exact_at(&mut verify, cursor.offset)?;
             if verify != line {
                 return Err(error("CAPTURE_SOURCE_CHANGED"));
             }
@@ -314,7 +310,7 @@ impl Capture<'_> {
                 .offset
                 .checked_add(line.len() as u64)
                 .ok_or_else(|| error("CAPTURE_LIMIT"))?;
-            let (first, last) = next_anchor(&mut file, &cursor, &line)?;
+            let (first, last) = next_anchor(&file, &cursor, &line)?;
             next.prefix_sha256 = first;
             next.tail_sha256 = last;
             let mut next_checkpoint = checkpoint.clone();
@@ -456,12 +452,13 @@ mod tests {
                 hash(&accepted[..accepted.len().min(ANCHOR as usize)]),
                 hash(&accepted[accepted.len().saturating_sub(ANCHOR as usize)..]),
             );
-            assert_eq!(next_anchor(&mut file, &cursor, &line).unwrap(), expected);
+            assert_eq!(next_anchor(&file, &cursor, &line).unwrap(), expected);
+            assert_eq!(file.stream_position().unwrap(), (before + size) as u64);
             if before > 0 {
                 file.rewind().unwrap();
                 file.write_all(b"changed prefix").unwrap();
                 assert_eq!(
-                    next_anchor(&mut file, &cursor, &line).unwrap_err().code,
+                    next_anchor(&file, &cursor, &line).unwrap_err().code,
                     "CAPTURE_SOURCE_CHANGED"
                 );
             }

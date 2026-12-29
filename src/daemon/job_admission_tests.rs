@@ -36,13 +36,19 @@ async fn admission_reuses_queued_heads_until_claim() {
     assert_eq!(submit("second").await.unwrap_err().0, "RESOURCE_BUSY");
     let hits = service.storage.head_hits().await;
     assert_eq!(submit("second").await.unwrap_err().0, "RESOURCE_BUSY");
-    assert_eq!(service.storage.head_hits().await, hits + 2);
-    assert!(service.claim("first", 0).await.unwrap());
+    // Admission also reuses the active list. Claim only changes the job itself.
     assert_eq!(service.storage.head_hits().await, hits + 3);
+    assert!(service.claim("first", 0).await.unwrap());
+    assert_eq!(service.storage.head_hits().await, hits + 4);
+    assert_eq!(service.active().unwrap().1, ["first"]);
+    assert_eq!(service.storage.head_hits().await, hits + 5);
     assert_eq!(service.job("first").unwrap().1.state, "running");
     assert_eq!(submit("second").await.unwrap()["state"], "queued");
+    assert_eq!(service.active().unwrap().1, ["first", "second"]);
     service.cancel_job("first".into()).await.unwrap();
     assert!(service.job("first").unwrap().1.cancel_requested);
+    service.cancel_job("second".into()).await.unwrap();
+    assert_eq!(service.active().unwrap().1, ["first"]);
     service.storage.close().await.unwrap();
 }
 

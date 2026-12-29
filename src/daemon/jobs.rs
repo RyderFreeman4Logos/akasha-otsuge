@@ -2463,7 +2463,7 @@ impl Service {
         Ok((revision.commit_seq, job, revision.content.len()))
     }
     fn active(&self) -> Result<(Option<u64>, Vec<String>)> {
-        Self::decode_active(self.storage.current(&active_key())?)
+        Self::decode_active(self.storage.current_for_poll(&active_key())?)
     }
 
     fn decode_active(row: Option<crate::storage::Revision>) -> Result<(Option<u64>, Vec<String>)> {
