@@ -98,7 +98,7 @@ pub(super) async fn score(
     let Some(first) = batches.try_next().await.map_err(index_error)? else {
         return Ok(());
     };
-    let (first_hits, mut total) = flat(first, query, tokenizer, Some(base)).await?;
+    let (first_hits, mut total) = flat(first, query, tokenizer, Some(base.clone())).await?;
     let Some(second) = batches.try_next().await.map_err(index_error)? else {
         return keep(first_hits, limit, best).await;
     };
@@ -107,6 +107,10 @@ pub(super) async fn score(
     total = updated;
     while let Some(batch) = batches.try_next().await.map_err(index_error)? {
         (_, total) = flat(batch, query, tokenizer, Some(total)).await?;
+    }
+    // Every matching row increments a query term's document frequency.
+    if total.token_docs == base.token_docs {
+        return Ok(());
     }
     let mut batches = scan.try_into_stream().await.map_err(index_error)?;
     while let Some(batch) = batches.try_next().await.map_err(index_error)? {

@@ -158,20 +158,60 @@ with allocate(Path(sys.argv[1]), Path(sys.argv[2])) as (payload, release):
         self.assertTrue((payload / "data").exists())
         self.assertTrue(lease.exists())
 
-    def test_preflight_surfaces_failed_cleanup_without_creating_receipt(self):
-        from spikes import measure
-        receipt = self.base / "denied.jsonl"
+    def dedicated_group(self):
         files = {"cgroup.procs": str(os.getpid()), "memory.max": "4096",
-                 "memory.swap.max": "0", "memory.high": "max"}
+                 "memory.swap.max": "0", "memory.high": "max", "io.stat": "", "memory.events": "",
+                 "memory.current": "0", "memory.peak": "0"}
         read_text = Path.read_text
 
         def read(path, *args, **kwargs):
-            if path.is_relative_to(scratch.GROUPS) and path.name in files:
+            if path == Path("/proc/self/cgroup"):
+                return f"0::/{self.group.name}\n"
+            if path.parent == self.group and path.name in files:
                 return files[path.name]
             return read_text(path, *args, **kwargs)
 
+        return patch.object(Path, "read_text", read)
+
+    def test_runtime_scratch_reserve_stops_owned_worker_even_if_it_exits_zero(self):
+        from spikes import measure
+        floor = 30 * 1024**3
+        minimum = floor + 4_000_000_000
+        for name, final in (("short", floor - 1), ("unavailable", OSError("probe unavailable"))):
+            receipt = self.base / (name + ".jsonl")
+            with self.subTest(name=name), self.dedicated_group(), \
+                    patch.dict(os.environ, AKASHA_MEASURE_SCRATCH_MIN_BYTES=str(minimum)), \
+                    patch.object(sys, "argv", ["measure", str(receipt), "worker"]), \
+                    patch.object(measure, "executable_event", return_value={"event": "executable"}), \
+                    patch.object(measure, "available_bytes", side_effect=[minimum, floor, final]) as probe, \
+                    patch.object(measure.time, "sleep", side_effect=[None, AssertionError("still writing")]), \
+                    patch.object(measure.subprocess, "Popen") as spawn, \
+                    patch.object(scratch, "live_members", return_value=[]), \
+                    patch.object(scratch, "guard_consumers", return_value=set()):
+                child = spawn.return_value
+                child.poll.return_value = None
+                child.wait.side_effect = lambda **kw: setattr(child.poll, "return_value", 0)
+                with self.assertRaises(SystemExit) as stopped:
+                    measure.main()
+                self.assertEqual(stopped.exception.code, 1)
+                child.terminate.assert_called_once()
+                child.wait.assert_called_once_with(timeout=5)
+                start, _, good, bad, outcome, exit_row = map(json.loads, receipt.read_text().splitlines())
+                payload = Path(start["native_environment"]["TMPDIR"])
+                self.assertEqual([c.args[0] for c in probe.call_args_list], [payload] * 3)
+                self.assertEqual(good["scratch_available_bytes"], floor)
+                self.assertEqual(bad.get("scratch_available_bytes"), floor - 1 if name == "short" else None)
+                self.assertEqual(outcome["native_code"], 0)
+                self.assertTrue(outcome["scratch_error"])
+                self.assertEqual(exit_row["code"], 1)
+                self.assertTrue(exit_row["scratch_cleanup"]["removed"])
+                self.assertFalse(payload.exists())
+
+    def test_preflight_surfaces_failed_cleanup_without_creating_receipt(self):
+        from spikes import measure
+        receipt = self.base / "denied.jsonl"
         with patch.dict(os.environ, AKASHA_MEASURE_SCRATCH_MIN_BYTES="1"), \
-                patch.object(Path, "read_text", read), patch.object(measure, "available_bytes", return_value=0), \
+                self.dedicated_group(), patch.object(measure, "available_bytes", return_value=0), \
                 patch.object(sys, "argv", ["measure", str(receipt), "false"]), \
                 patch.object(scratch, "finish", return_value=dict(removed=False, reason="busy")) as finish, \
                 patch.object(measure.subprocess, "Popen") as spawn:

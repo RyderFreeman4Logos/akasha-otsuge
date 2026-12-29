@@ -243,7 +243,13 @@ For new runs, `spikes/measure.py` creates a private `.akasha-scratch` directory
 beside the sample receipt. Set `AKASHA_SCRATCH_ROOT` to an absolute, symlink-free
 path on the desired measurement filesystem to share a root across runs. The
 observer checks the actual scratch directory against the run’s disk reserve before
-starting a worker with a disk plan. It records a lease under `leases/`. It includes the owner PID and start
+starting a worker with a disk plan. Each sample rechecks the temporary volume.
+The worker can consume its planned workspace. If the available space drops below
+30 GiB (or the initial minimum, if lower), or the probe fails, the observer stops
+its worker and records a failed run even if the worker exits successfully.
+Space can still fall between samples.
+
+The observer records a lease under `leases/`. It includes the owner PID and start
 time, service cgroup, receipt path, expiry and optional `AKASHA_SCRATCH_ISSUE`
 label. Keep archives, packages, and receipts outside run directories.
 
