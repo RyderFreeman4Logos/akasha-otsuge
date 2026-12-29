@@ -3766,26 +3766,37 @@ async fn segmented_keyword_defers_only_unique_rows_on_the_same_snapshot() {
     let cold = index.keyword_page("pine", &own, 3, 1).await.unwrap();
     assert_eq!(cold.rows, expected);
     assert!(cold.tail.is_none());
+    // A request wider than the cached first page must still project the full ranking.
     assert_eq!(index.keyword("pine", &own, 3).await.unwrap(), expected);
     let smaller = index.keyword_page("pine", &own, 2, 1).await.unwrap();
     assert_eq!(smaller.rows, expected[..2]);
     assert!(smaller.tail.is_none());
+    let wrapper = index.table.dataset().unwrap();
+    let saved = wrapper.get().await.unwrap();
     #[cfg(target_os = "linux")]
-    let tail_reads = {
-        let dataset = index.table.dataset().unwrap().get().await.unwrap();
-        let last = dataset.manifest().fragments.last().unwrap();
-        reader_counts(vec![
-            fixture
-                .0
-                .join("data/search")
-                .join(format!("{}.lance/data", index.table.name()))
-                .join(&last.files[0].path),
-        ])
+    let data_reads = {
+        let data = fixture
+            .0
+            .join("data/search")
+            .join(format!("{}.lance/data", index.table.name()));
+        saved.session().file_metadata_cache().clear().await;
+        reader_counts(
+            saved
+                .iter_fragments()
+                .map(|f| data.join(&f.files[0].path))
+                .collect(),
+        )
     };
     let warm = index.keyword_page("pine", &own, 3, 1).await.unwrap();
     assert_eq!(warm.rows, expected[..1]);
     #[cfg(target_os = "linux")]
-    assert_eq!(tail_reads(), (0, 0, 1));
+    assert_eq!(data_reads(), (0, 0, 3));
+    // Replacing the snapshot at the same URI and version invalidates the prefix too.
+    wrapper.update((*saved).clone());
+    drop(saved);
+    let replaced = index.keyword_page("pine", &own, 3, 1).await.unwrap();
+    assert_eq!(replaced.rows, expected);
+    assert!(replaced.tail.is_none());
     index.table.delete("revision = 3").await.unwrap();
     assert_eq!(warm.tail.unwrap().project().await.unwrap(), expected[1..]);
     let changed = index.keyword_page("pine", &own, 3, 1).await.unwrap();

@@ -1,4 +1,4 @@
-use super::ranking::{Ranking, RankingKey, project};
+use super::ranking::{Ranking, RankingKey, bounded_prefix, project};
 use super::*;
 mod tail;
 use lance::{
@@ -285,7 +285,10 @@ pub(super) async fn segmented_page(
         && hit.snapshot.ptr_eq(&snapshot)
     {
         let offset = first.min(hit.ids.len());
-        let rows = project(&dataset, &hit.ids[..offset], limit).await?;
+        let rows = match hit.prefix.get(..offset) {
+            Some(rows) => rows.to_vec(),
+            None => project(&dataset, &hit.ids[..offset], limit).await?,
+        };
         let tail = (offset < hit.ids.len()).then_some(RemainingRows {
             dataset,
             ranking: hit,
@@ -680,8 +683,20 @@ pub(super) async fn segmented_page(
     // Fusion keeps the last lexical rank of a repeated key. Only a unique
     // ranking can be consumed in order without first projecting its tail.
     if rows.iter().collect::<std::collections::BTreeSet<_>>().len() == rows.len() {
+        let prefix = bounded_prefix(
+            &rows,
+            first,
+            search_cache.capacity_bytes().unwrap_or(0) / 32,
+        );
         search_cache
-            .insert_with_key(&key, Arc::new(Ranking { snapshot, ids }))
+            .insert_with_key(
+                &key,
+                Arc::new(Ranking {
+                    snapshot,
+                    ids,
+                    prefix,
+                }),
+            )
             .await;
     }
     Ok(Some(Page { rows, tail: None }))

@@ -21,12 +21,33 @@ impl CacheKey for RankingKey {
 pub(super) struct Ranking {
     pub(super) snapshot: std::sync::Weak<Dataset>,
     pub(super) ids: Box<[u64]>,
+    // The first lexical page's physical columns, before any authority checks.
+    pub(super) prefix: Box<[(String, u64)]>,
+}
+
+fn prefix_bytes(rows: &[(String, u64)]) -> usize {
+    size_of_val(rows) + rows.iter().map(|(id, _)| id.capacity()).sum::<usize>()
+}
+
+pub(super) fn bounded_prefix(
+    rows: &[(String, u64)],
+    first: usize,
+    budget: usize,
+) -> Box<[(String, u64)]> {
+    let prefix = &rows[..first.min(rows.len())];
+    if prefix_bytes(prefix) > budget {
+        return Box::default();
+    }
+    prefix.into()
 }
 
 impl DeepSizeOf for Ranking {
     fn deep_size_of_children(&self, _: &mut Context) -> usize {
         // A weak reference retains the Arc allocation after the dataset is dropped.
-        size_of::<Dataset>() + 2 * size_of::<usize>() + size_of_val(&*self.ids)
+        size_of::<Dataset>()
+            + 2 * size_of::<usize>()
+            + size_of_val(&*self.ids)
+            + prefix_bytes(&self.prefix)
     }
 }
 
@@ -49,4 +70,24 @@ pub(super) async fn project(
     let mut result = Vec::new();
     collect_candidates(&rows, limit, &mut result)?;
     Ok(result)
+}
+
+#[test]
+fn oversized_prefix_keeps_only_the_row_addresses() {
+    let rows = [
+        ("one".to_owned(), 1),
+        ("two".to_owned(), 2),
+        ("tail".to_owned(), 3),
+    ];
+    let bytes = size_of_val(&rows[..2]) + rows[0].0.capacity() + rows[1].0.capacity();
+    let mut ranking = Ranking {
+        snapshot: std::sync::Weak::new(),
+        ids: Box::new([10, 20, 30]),
+        prefix: bounded_prefix(&rows, 2, bytes - 1),
+    };
+    assert!(ranking.prefix.is_empty());
+    let base = ranking.deep_size_of();
+    ranking.prefix = bounded_prefix(&rows, 2, bytes);
+    assert_eq!(ranking.prefix.as_ref(), &rows[..2]);
+    assert_eq!(ranking.deep_size_of() - base, bytes);
 }

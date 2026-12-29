@@ -125,12 +125,20 @@ The selection is an indexing boundary; existing read permissions still apply.
 Search takes candidates in fused rank order, up to `max_candidates`. It checks
 each against the current authoritative Memory revision, scope, lifecycle, read
 grant and validity window. Without a reranker, it stops fetching candidates
-once rules and distinct valid hits fill `top_k`. For a cached, distinct segmented
-keyword ranking without fusion or reranking, search projects the first `top_k`
-rows and reads the rest from the same snapshot only if needed after rechecking
-permission. This leaves any read errors
-in the unvisited tail undetected by that search. With a reranker, search
+once rules and distinct valid hits fill `top_k`. With a reranker, search
 checks the entire bounded ranking before sending eligible candidates for scoring.
+
+For a segmented keyword ranking with distinct candidates, the search cache
+can keep the first page of Memory IDs and revisions alongside the row addresses.
+The page contains up to `top_k` rows without fusion or reranking and up to
+`max_candidates` otherwise. If it exceeds 1/32 of the search cache, the
+ranking retains only row addresses. A repeat search can reuse the IDs and
+revisions only on the same Lance snapshot and only when the cached page
+covers the request. Each candidate still goes through current authority
+checks. To fill a short page, search rechecks permission and reads the rest
+from the same snapshot. A cache hit or an unvisited tail can delay detection
+of file damage until a later read. Vector searches always read the IDs and
+revisions from the snapshot.
 
 Stale physical rows cannot make retired or corrected records current.
 Publication rechecks the selected
