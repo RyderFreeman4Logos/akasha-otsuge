@@ -1886,6 +1886,25 @@ async fn maintenance_keeps_unindexed_reads_and_authority_progress() {
     store.close().await.unwrap();
 }
 
+#[test]
+fn incomplete_prune_preserves_the_last_successful_version() {
+    use lance::dataset::cleanup::RemovalStats;
+
+    let mut previous = Some((TABLE.to_owned(), 3));
+    let partial = RemovalStats {
+        old_versions: 1,
+        failed_deletes: 1,
+        ..Default::default()
+    };
+    for stats in [None, Some(partial)] {
+        let error = Index::record_prune(&mut previous, TABLE, 4, stats).unwrap_err();
+        assert_eq!(error.code, "INDEX_PRUNE_INCOMPLETE");
+        assert_eq!(previous, Some((TABLE.to_owned(), 3)));
+    }
+    Index::record_prune(&mut previous, TABLE, 4, Some(RemovalStats::default())).unwrap();
+    assert_eq!(previous, Some((TABLE.to_owned(), 4)));
+}
+
 #[tokio::test]
 async fn maintenance_keeps_the_writer_generation_when_a_reader_replaces_the_cache() {
     use arrow_array::{FixedSizeListArray, types::Float32Type};

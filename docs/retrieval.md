@@ -256,6 +256,9 @@ Maintenance and version cleanup use the same writer table. Switching back
 to a vector generation reuses its live handle, so readers see updates even
 when cleanup must wait. Only the current handle stays cached after its
 last user leaves. Lexical-only synchronization leaves the vector table alone.
+If Lance omits cleanup statistics or reports failed deletions, the cleanup
+job returns `INDEX_PRUNE_INCOMPLETE`. The last successful cleanup version
+stays unchanged and a pending rebuild remains available for retry.
 
 `index status` reports requested-generation progress, its model identity and
 dimension, any explicit `embedding_scopes`, the active vector

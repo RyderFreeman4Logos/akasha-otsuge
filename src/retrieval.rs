@@ -1035,6 +1035,20 @@ impl Index {
         Ok(())
     }
 
+    fn record_prune(
+        previous: &mut Option<(String, u64)>,
+        name: &str,
+        version: u64,
+        stats: Option<lance::dataset::cleanup::RemovalStats>,
+    ) -> Result<()> {
+        if stats.is_none_or(|s| s.failed_deletes != 0) {
+            // INDEX_IO would mark a healthy rebuild as damaged and discard it.
+            return Err(error("INDEX_PRUNE_INCOMPLETE"));
+        }
+        *previous = Some((name.to_owned(), version));
+        Ok(())
+    }
+
     // The daemon holds the cache lock and proves no query owns this index before pruning.
     pub(crate) async fn prune_versions(
         &self,
@@ -1057,7 +1071,7 @@ impl Index {
             }
             // Reading the version awaited I/O; check the lease at the deletion boundary.
             authorize()?;
-            table
+            let stats = table
                 .optimize(lancedb::table::OptimizeAction::Prune {
                     older_than: Some(chrono::Duration::zero()),
                     delete_unverified: Some(false),
@@ -1065,7 +1079,7 @@ impl Index {
                 })
                 .await
                 .map_err(index_error)?;
-            *previous = Some((table.name().to_owned(), version));
+            Self::record_prune(previous, table.name(), version, stats.prune)?;
         }
         Ok(())
     }
