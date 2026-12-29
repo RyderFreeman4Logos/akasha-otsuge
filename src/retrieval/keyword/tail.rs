@@ -94,7 +94,12 @@ pub(super) async fn score(
     limit: usize,
     best: &mut Vec<ScoredDoc>,
 ) -> Result<()> {
-    let mut batches = scan.try_into_stream().await.map_err(index_error)?;
+    let open = || {
+        #[cfg(test)]
+        let _ = crate::retrieval::tests::TAIL_SCANS.try_with(|n| n.set(n.get() + 1));
+        scan.try_into_stream()
+    };
+    let mut batches = open().await.map_err(index_error)?;
     let Some(first) = batches.try_next().await.map_err(index_error)? else {
         return Ok(());
     };
@@ -112,7 +117,7 @@ pub(super) async fn score(
     if total.token_docs == base.token_docs {
         return Ok(());
     }
-    let mut batches = scan.try_into_stream().await.map_err(index_error)?;
+    let mut batches = open().await.map_err(index_error)?;
     while let Some(batch) = batches.try_next().await.map_err(index_error)? {
         // The native scorer adds its current batch to the supplied base. Exclude
         // this batch's contribution so every row is scored against exactly total.

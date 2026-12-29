@@ -442,7 +442,7 @@ impl Storage {
         request.validate()?;
         let mut tx = self.tree.begin()?;
         let mut pending = None;
-        let receipt = self.stage(&mut tx, request, &mut pending, use_reserved_space)?;
+        let receipt = self.stage(&mut tx, request, &mut pending, use_reserved_space, None)?;
         if let Some((last, _)) = pending {
             for revision in &receipt.revisions {
                 writer.invalidate(&revision.key);
@@ -479,7 +479,8 @@ impl Storage {
                 continue;
             }
             check_id(&change.key.id)?;
-            if let Some(old) = Self::current_in(&tx, &change.key)? {
+            let head = tx.get_for_update(change.key.head().as_bytes())?;
+            if let Some(old) = Self::current_in(&tx, &change.key, head)? {
                 if old.content != change.content {
                     return Err(StorageError::new("IMMUTABLE_EVIDENCE"));
                 }
@@ -504,7 +505,7 @@ impl Storage {
             };
             request.validate()?;
             let before = pending;
-            let receipt = self.stage(&mut tx, request, &mut pending, false)?;
+            let receipt = self.stage(&mut tx, request, &mut pending, false, Some(&change.key))?;
             if pending == before {
                 // An immutable head cannot disappear while its receipt survives.
                 return Err(StorageError::new("INVALID_EVIDENCE_RECEIPT"));
@@ -526,6 +527,7 @@ impl Storage {
         mut request: CommitRequest,
         pending: &mut Option<(u64, usize)>,
         use_reserved_space: bool,
+        vacant_evidence: Option<&RecordKey>,
     ) -> Result<CommitReceipt> {
         request.changes.sort_by(|a, b| a.key.cmp(&b.key));
         let (request_hash, bytes) = {
@@ -558,7 +560,15 @@ impl Storage {
         #[cfg(test)]
         crash_tests::checkpoint("before-stage");
         for change in &request.changes {
-            let previous = number(tx.get_for_update(change.key.head().as_bytes())?)?;
+            // commit_evidence already read this missing head for update in the same transaction.
+            let previous = if request.changes.len() == 1
+                && change.key.kind == RecordKind::Evidence
+                && vacant_evidence == Some(&change.key)
+            {
+                0
+            } else {
+                number(tx.get_for_update(change.key.head().as_bytes())?)?
+            };
             if (previous != 0).then_some(previous) != change.expected_revision {
                 return Err(StorageError::new("REVISION_CONFLICT"));
             }
@@ -680,16 +690,46 @@ impl Storage {
     }
 
     pub fn outbox(&self, seq: u64) -> Result<Option<OutboxEntry>> {
-        record(&self.tree.begin()?, format!("outbox/{seq:020}").as_bytes())
+        Self::outbox_in(&self.tree.begin()?, seq)
+    }
+
+    fn outbox_in(tx: &Transaction, seq: u64) -> Result<Option<OutboxEntry>> {
+        record(tx, format!("outbox/{seq:020}").as_bytes())
+    }
+
+    // Scan a committed prefix. Release the snapshot before any Memory work can await.
+    pub(crate) fn memory_outbox(&self) -> impl FnMut(u64) -> Result<Vec<RevisionRef>> + '_ {
+        let mut snapshot = None;
+        move |seq| {
+            let tx = match &snapshot {
+                Some(tx) => tx,
+                None => snapshot.insert(self.tree.begin()?),
+            };
+            let mut entry =
+                Self::outbox_in(tx, seq)?.ok_or_else(|| StorageError::new("OUTBOX_GAP"))?;
+            if entry.commit_seq != seq || entry.revisions.iter().any(|r| r.commit_seq != seq) {
+                return Err(StorageError::new("STORAGE_CORRUPT"));
+            }
+            entry.revisions.retain(|r| r.key.kind == RecordKind::Memory);
+            if !entry.revisions.is_empty() || seq.is_multiple_of(32) {
+                snapshot = None;
+            }
+            Ok(entry.revisions)
+        }
     }
 
     pub fn current(&self, key: &RecordKey) -> Result<Option<Revision>> {
         check_id(&key.id)?;
-        Self::current_in(&self.tree.begin()?, key)
+        let tx = self.tree.begin()?;
+        Self::current_in(&tx, key, tx.get(key.head().as_bytes())?)
     }
 
-    fn current_in(tx: &Transaction, key: &RecordKey) -> Result<Option<Revision>> {
-        let seq = number(tx.get(key.head().as_bytes())?)?;
+    fn current_in(
+        tx: &Transaction,
+        key: &RecordKey,
+        head: Option<Vec<u8>>,
+    ) -> Result<Option<Revision>> {
+        let seq = number(head)?;
         if seq == 0 {
             return Ok(None);
         }

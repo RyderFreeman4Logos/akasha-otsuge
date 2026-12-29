@@ -1,6 +1,18 @@
 use super::*;
 use crate::domain::{Coverage, RecallDraft, RecallStatus, RetrievalMode, Truncation};
 
+fn lexical_page_size(
+    retrieval: &crate::config::Retrieval,
+    pinned: &crate::config::Retrieval,
+    scope: &Scope,
+) -> usize {
+    if retrieval.reranker.is_none() && (pinned.embedding.is_none() || !pinned.embeds_scope(scope)) {
+        retrieval.top_k
+    } else {
+        retrieval.max_candidates
+    }
+}
+
 impl Service {
     async fn search_read<T: Send + 'static>(
         &self,
@@ -55,26 +67,28 @@ impl Service {
         let retrieval = &config.resolved().config().retrieval;
         let limit = retrieval.max_candidates;
         let top_k = retrieval.top_k;
-        let keyword = {
-            let index = index.clone();
-            let query = query.clone();
-            let scope = scope.clone();
-            async move { index.keyword(&query, &scope, limit).await }
-        };
-        let lexical = self.search_read(id, workflow, keyword).await?;
-        let mut model_calls = Vec::new();
-        let mut gaps = Vec::new();
-        let mut mode = "keyword";
-        let mut ranked = std::collections::BTreeMap::new();
-        for (rank, key) in lexical.into_iter().enumerate() {
-            ranked.insert(key, 1.0 / (60.0 + rank as f64));
-        }
         let vector_config = match vector_generation {
             Some(generation) if generation != config.generation() => {
                 self.retrieval_snapshot(generation)?
             }
             _ => config.clone(),
         };
+        let pinned = &vector_config.resolved().config().retrieval;
+        let first = lexical_page_size(retrieval, pinned, &scope);
+        let keyword = {
+            let index = index.clone();
+            let query = query.clone();
+            let scope = scope.clone();
+            async move { index.keyword_page(&query, &scope, limit, first).await }
+        };
+        let lexical = self.search_read(id, workflow, keyword).await?;
+        let mut model_calls = Vec::new();
+        let mut gaps = Vec::new();
+        let mut mode = "keyword";
+        let mut ranked = std::collections::BTreeMap::new();
+        for (rank, key) in lexical.rows.into_iter().enumerate() {
+            ranked.insert(key, 1.0 / (60.0 + rank as f64));
+        }
         let pinned_vector = Index::status(&self.storage, vector_config.resolved())?.vector;
         if progress.vector.as_ref().map(|v| &v.generation)
             != pinned_vector.as_ref().map(|v| &v.generation)
@@ -83,12 +97,7 @@ impl Service {
         }
         progress.vector = pinned_vector;
         if let Some(vector) = &progress.vector {
-            if !vector_config
-                .resolved()
-                .config()
-                .retrieval
-                .embeds_scope(&scope)
-            {
+            if !pinned.embeds_scope(&scope) {
                 gaps.push("vector_scope_excluded".to_owned());
             } else if vector.watermark == 0 {
                 gaps.push("vector_generation_pending".to_owned());
@@ -98,13 +107,7 @@ impl Service {
                     .call_guarded(
                         vector_config.resolved(),
                         &crate::provider::Call {
-                            profile: vector_config
-                                .resolved()
-                                .config()
-                                .retrieval
-                                .embedding
-                                .clone()
-                                .unwrap(),
+                            profile: pinned.embedding.clone().unwrap(),
                             input: crate::provider::Input::Embedding {
                                 texts: vec![query.clone()],
                             },
@@ -173,10 +176,11 @@ impl Service {
         let mut selected: Vec<_> = rules.iter().map(|r| r.memory.revision.clone()).collect();
         // Only a reranker can promote a later hit above an already valid prefix.
         let full = |count| retrieval.reranker.is_none() && count >= top_k;
-        if !full(selected.len()) {
-            let candidates = ranked.into_iter().take(limit).map(|(key, _)| key);
+        let mut candidates: Vec<_> = ranked.into_iter().take(limit).map(|(key, _)| key).collect();
+        let mut tail = lexical.tail;
+        while !full(selected.len()) {
             domain
-                .visit_ranked(&context, candidates, |timed| {
+                .visit_ranked(&context, candidates.into_iter(), |timed| {
                     if timed.memory.revision.commit_seq <= read_seq
                         && scope.contains(&timed.memory.record.draft.scope)
                         && timed.memory.record.draft.valid_at(now)
@@ -188,7 +192,24 @@ impl Service {
                     full(selected.len())
                 })
                 .await?;
+            // Only an unfused, unique lexical ranking has a deferred suffix.
+            let Some(remaining) = tail.take().filter(|_| !full(selected.len())) else {
+                break;
+            };
+            let index = index.clone();
+            let storage = self.storage.clone();
+            let context = context.clone();
+            let scope = scope.clone();
+            candidates = self
+                .search_read(id, workflow, async move {
+                    // Keep retirement and pruning behind even a detached native read.
+                    let _index = index;
+                    Domain::new(&storage).permission(&context, Some(&scope))?;
+                    remaining.project().await
+                })
+                .await?;
         }
+        drop(tail);
         if let Some(profile) = &retrieval.reranker {
             let mut scores = Vec::new();
             let mut offset = 0;
@@ -308,15 +329,9 @@ impl Service {
         if read_seq.saturating_sub(watermark) > 256 {
             gaps.push("index_lag".to_owned());
         } else {
+            let mut memory_outbox = self.storage.memory_outbox();
             for seq in watermark + 1..=read_seq {
-                if self
-                    .storage
-                    .outbox(seq)?
-                    .ok_or(Error("OUTBOX_GAP"))?
-                    .revisions
-                    .iter()
-                    .any(|r| r.key.kind == RecordKind::Memory)
-                {
+                if !memory_outbox(seq)?.is_empty() {
                     gaps.push("index_lag".to_owned());
                     break;
                 }
@@ -498,6 +513,73 @@ mod tests {
     async fn claim_read(service: &Arc<Service>, id: &str, plan: RetrievalRequest) {
         service.submit_retrieval(id.into(), plan).await.unwrap();
         assert!(service.claim(id, 0).await.unwrap());
+    }
+
+    #[test]
+    fn lexical_prefix_requires_no_reranker_and_no_pinned_vector_search() {
+        let scope = owner_scope();
+        let mut requested = crate::config::Retrieval {
+            top_k: 1,
+            max_candidates: 3,
+            max_original_chars: 1024,
+            embedding: None,
+            embedding_scopes: None,
+            reranker: None,
+            extraction: None,
+        };
+        let mut pinned = requested.clone();
+        assert_eq!(lexical_page_size(&requested, &pinned, &scope), 1);
+        pinned.embedding = Some("e".into());
+        assert_eq!(lexical_page_size(&requested, &pinned, &scope), 3);
+        pinned.embedding_scopes = Some(vec![Scope {
+            project: Some("other".into()),
+            ..scope.clone()
+        }]);
+        assert_eq!(lexical_page_size(&requested, &pinned, &scope), 1);
+        requested.reranker = Some("r".into());
+        assert_eq!(lexical_page_size(&requested, &pinned, &scope), 3);
+    }
+
+    #[tokio::test]
+    async fn stale_keyword_prefix_is_refilled_before_publication() -> Result<()> {
+        let (_root, service, binding) =
+            fixture("keyword-refill", "[retrieval]\ntop_k=1\nmax_candidates=3\n").await;
+        let id = "refill";
+        let scope = binding.scope;
+        claim_read(
+            &service,
+            id,
+            RetrievalRequest::Search {
+                query: "pine".into(),
+                scope: scope.clone(),
+            },
+        )
+        .await;
+        let clock = Deadline::start(Layer::Workflow, Duration::from_secs(30), None).unwrap();
+        let index = service.retrieval_index(id, &clock).await?;
+        index
+            .seed_stale_keyword_prefix(&service.storage, &scope)
+            .await;
+        let rows = index.keyword("pine", &scope, 3).await?;
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[2].0, "live");
+        assert!(
+            index
+                .keyword_page("pine", &scope, 3, 1)
+                .await?
+                .tail
+                .is_some()
+        );
+        drop(index);
+        let result = service.retrieval_result(id, &clock).await?;
+        let context = service.job_read_context(&service.job(id)?.1)?;
+        let receipt = Domain::new(&service.storage)
+            .read_recall_receipt(&context, result["receipt_id"].as_str().unwrap(), true)
+            .await?;
+        let selected = receipt.data.record.selected;
+        assert_eq!(selected.len(), 1);
+        assert_eq!(selected[0].key.id, "live");
+        service.close(Ok(())).await
     }
 
     #[tokio::test]

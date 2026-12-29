@@ -221,7 +221,26 @@ impl Service {
                 .try_acquire_many_owned(MAX_RUNNING as u32)
                 .map_err(|_| Error("RESOURCE_BUSY"))?;
             if pending.discarding {
-                Index::resume_discard(&self.storage, &owner, &config, &authorize).await?;
+                let prior_config = |generation, before| {
+                    let key = RecordKey {
+                        kind: RecordKind::State,
+                        id: format!("daemon/config-generation/{generation:020}"),
+                    };
+                    let Some(row) = self.storage.current(&key)? else {
+                        return Ok(None);
+                    };
+                    if row.previous.is_some()
+                        || row.commit_seq >= before
+                        || !self.storage.locally_written(row.commit_seq)?
+                    {
+                        return Ok(None);
+                    }
+                    self.retrieval_snapshot(generation)
+                        .map(Some)
+                        .map_err(|e| crate::storage::StorageError::new(e.0))
+                };
+                Index::resume_discard(&self.storage, &owner, &config, prior_config, &authorize)
+                    .await?;
                 return Ok(());
             }
             cache.published = None;
@@ -591,10 +610,144 @@ mod tests {
     use super::super::tests::{fixture, service_at};
     use super::*;
 
+    const EMBEDDING: &str = "[retrieval]\nembedding='e'\n[models.e]\nkind='embedding'\nmodel='fixture'\nendpoint='http://127.0.0.1:1/v1'\ndimension=2\nlocal=true";
+
+    #[tokio::test]
+    async fn idle_discard_finishes_interrupted_embedding_switch_after_restart() -> Result<()> {
+        let switched = EMBEDDING.replace("model='fixture'", "model='replacement'");
+        for after_vector_drop in [false, true] {
+            let (fixture, service, _) = fixture("discard-switch", EMBEDDING).await;
+            let a = service.config.pin();
+            let store = &service.storage;
+            let owner = service
+                .search_index
+                .lock()
+                .await
+                .owner(a.resolved())
+                .await?;
+            let active =
+                Index::open_generation(owner.clone(), crate::retrieval::status(store)?, false)
+                    .await?;
+            active
+                .sync_batch(store, store.sequence()?, a.generation(), &|| Ok(()))
+                .await?;
+            let published = Index::status(store, a.resolved())?;
+            let active_vector = active.vector_index(store, a.resolved()).await?;
+            crate::retrieval::activate_vector(store, &published, &a, 0, &|| Ok(())).await?;
+            let search = fixture.0.join("data/search");
+            let active_lexical = search.join("memory_lexical_v1.lance");
+            let vector_path = |id: &str| search.join(format!("memory_vector_{id}.lance"));
+            let active_vector_path = vector_path(&active_vector.generation);
+            drop((active, active_vector));
+
+            let pending =
+                Index::start_rebuild(store, "candidate", a.generation(), &|| Ok(())).await?;
+            let lexical = search.join(format!(
+                "memory_lexical_v1_{}.lance",
+                hash(pending.generation.as_bytes())
+            ));
+            let candidate =
+                Index::open_candidate(store, &owner, &a, pending, "candidate", true, &|| Ok(()))
+                    .await?;
+            let vector = vector_path(
+                &candidate
+                    .vector_index(store, a.resolved())
+                    .await?
+                    .generation,
+            );
+            candidate
+                .sync_batch(store, store.sequence()?, a.generation(), &|| Ok(()))
+                .await?;
+            drop(candidate);
+            assert!(lexical.is_dir() && vector.is_dir());
+
+            let input = std::fs::read_to_string(&service.config_path)?;
+            std::fs::write(&service.config_path, input.replace(EMBEDDING, &switched))?;
+            assert_eq!(service.reload().await?["status"], "applied");
+            let b = service.config.pin();
+            let pending = crate::retrieval::pending_rebuild(store)?.unwrap();
+            let interrupted =
+                Index::open_candidate(store, &owner, &b, pending, "switch", false, &|| {
+                    if crate::retrieval::pending_rebuild(store)?.is_some_and(|p| p.discarding)
+                        && (!after_vector_drop || !vector.exists())
+                    {
+                        return Err(crate::storage::StorageError::new("CANCELLED"));
+                    }
+                    Ok(())
+                })
+                .await;
+            assert_eq!(interrupted.err().unwrap().code, "CANCELLED");
+            assert!(lexical.is_dir());
+            assert_eq!(vector.is_dir(), !after_vector_drop);
+            // A matching generation number alone cannot establish vector ownership.
+            let wrong = crate::config::ConfigManager::new(
+                a.generation(),
+                b.resolved().clone(),
+                |_| Ok(()),
+            )?
+            .pin();
+            for prior in [None, Some(wrong)] {
+                Index::resume_discard(store, &owner, &b, |_, _| Ok(prior), &|| Ok(())).await?;
+                assert!(lexical.is_dir());
+                assert_eq!(vector.is_dir(), !after_vector_drop);
+            }
+            drop(owner);
+            service.close(Ok(())).await?;
+            drop(service);
+
+            let (reopened, _) = service_at(&fixture.0, &switched).await;
+            assert_eq!(reopened.config.pin().generation(), b.generation());
+            let pause = std::sync::atomic::AtomicBool::new(false);
+            let reader = reopened.native_index_slots.acquire().await.unwrap();
+            assert_eq!(
+                reopened
+                    .resume_index_retirement(&pause)
+                    .await
+                    .unwrap_err()
+                    .0,
+                "RESOURCE_BUSY"
+            );
+            assert!(lexical.is_dir());
+            drop(reader);
+            let before = reopened.storage.sequence()?;
+            for _ in 0..2 {
+                reopened.resume_index_retirement(&pause).await?;
+                assert!(!lexical.exists() && !vector.exists());
+                assert!(active_lexical.is_dir() && active_vector_path.is_dir());
+                assert_eq!(reopened.storage.sequence()?, before);
+                assert!(
+                    crate::retrieval::pending_rebuild(&reopened.storage)?
+                        .unwrap()
+                        .discarding
+                );
+                assert_eq!(
+                    crate::retrieval::status(&reopened.storage)?.generation,
+                    published.generation
+                );
+            }
+
+            let id = "resume";
+            reopened
+                .submit_retrieval(id.into(), RetrievalRequest::Sync)
+                .await?;
+            assert!(reopened.claim(id, 0).await?);
+            reopened.clone().execute_job(id.into()).await?;
+            let job = reopened.job(id)?.1;
+            assert_eq!(job.state, "succeeded", "{:?}", job.error);
+            assert!(crate::retrieval::pending_rebuild(&reopened.storage)?.is_none());
+            assert_ne!(
+                crate::retrieval::status(&reopened.storage)?.generation,
+                published.generation
+            );
+            assert!(!active_lexical.exists() && !active_vector_path.exists());
+            reopened.close(Ok(())).await?;
+        }
+        Ok(())
+    }
+
     #[tokio::test]
     async fn idle_discard_retries_after_reloading_the_original_embedding() -> Result<()> {
-        let embedding = "[retrieval]\nembedding='e'\n[models.e]\nkind='embedding'\nmodel='fixture'\nendpoint='http://127.0.0.1:1/v1'\ndimension=2\nlocal=true";
-        let (fixture, service, _) = fixture("discard-reload", embedding).await;
+        let (fixture, service, _) = fixture("discard-reload", EMBEDDING).await;
         let config = service.config.pin();
         let store = &service.storage;
         let owner = service
@@ -624,6 +777,16 @@ mod tests {
         );
         drop(candidate);
         let input = std::fs::read_to_string(&service.config_path)?;
+        // A later model change cannot retroactively authorize an earlier damage marker.
+        std::fs::write(
+            &service.config_path,
+            input.replace("model='fixture'", "model='other'"),
+        )?;
+        assert_eq!(service.reload().await?["status"], "applied");
+        service
+            .resume_index_retirement(&std::sync::atomic::AtomicBool::new(false))
+            .await?;
+        assert!(path.is_dir());
         std::fs::write(&service.config_path, input.replace("embedding='e'", ""))?;
         assert_eq!(service.reload().await?["status"], "applied");
         let epoch = service.index_epoch.load(Ordering::Acquire);

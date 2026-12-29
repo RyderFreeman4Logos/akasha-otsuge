@@ -188,6 +188,73 @@ async fn state_pages_reuse_the_live_grant_head_and_recheck_local_authority() {
 }
 
 #[tokio::test]
+async fn rule_selection_reads_one_grant_then_rechecks_each_allowed_scope() {
+    use futures::FutureExt;
+    use history::GRANT_READS;
+    let root = std::env::temp_dir().join(format!("akasha-rule-grant-{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    let _fixture = Fixture(root.clone());
+    let store = Storage::open(&config(&root)).await.unwrap();
+    let domain = Domain::new(&store);
+    let reader = context();
+    let project = Scope {
+        project: Some("alpha".into()),
+        ..scope()
+    };
+    let full = Scope {
+        branch_or_version: Some("main".into()),
+        session: Some("session".into()),
+        ..project.clone()
+    };
+    let at = domain
+        .set_read_grant("grant", "operator", Some(&scope()), None, 1)
+        .await
+        .unwrap()
+        .commit_seq;
+    let rules = || domain.applicable_rules(&reader, &full, at, 0, 8);
+    let reads = || GRANT_READS.with(|n| n.replace(0));
+    GRANT_READS
+        .scope(std::cell::Cell::new(0), async {
+            // A branch requires a project, so only six of the eight scopes are valid.
+            assert_eq!(rules().await.unwrap(), (vec![], true));
+            assert_eq!(reads(), 1 + 6);
+            let narrow = domain
+                .set_read_grant("narrow", "operator", Some(&project), Some(at), 1)
+                .await
+                .unwrap()
+                .commit_seq;
+            assert_eq!(rules().await.unwrap(), (vec![], true));
+            assert_eq!(reads(), 1 + 4);
+            domain
+                .applicable_rules(&reader, &project, at, 0, 8)
+                .await
+                .unwrap();
+            assert_eq!(reads(), 1 + 1);
+
+            // Queue revocation between scope selection and the first page.
+            let mut visit = std::pin::pin!(rules());
+            let mut revoke =
+                std::pin::pin!(domain.set_read_grant("revoke", "operator", None, Some(narrow), 1));
+            store
+                .serialized_read(|| {
+                    assert!(visit.as_mut().now_or_never().is_none());
+                    assert!(revoke.as_mut().now_or_never().is_none());
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            let (result, changed) = tokio::join!(visit, revoke);
+            changed.unwrap();
+            assert_eq!(result.unwrap_err().code, "READ_DENIED");
+            assert_eq!(reads(), 2);
+            assert_eq!(rules().await.unwrap_err().code, "READ_DENIED");
+            assert_eq!(reads(), 1);
+        })
+        .await;
+    store.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn recall_loads_one_live_grant_per_serialized_operation() {
     use futures::FutureExt;
     use history::GRANT_READS;

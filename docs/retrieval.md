@@ -65,6 +65,11 @@ candidate work. A new `index rebuild` request also resumes a healthy candidate.
 If a candidate table cannot be opened, an explicit rebuild reclaims the
 candidate's tables and starts a replacement. Selecting a different embedding
 generation for an unfinished candidate also starts a replacement.
+If that switch is interrupted during cleanup, the idle daemon can finish
+deleting the discarded candidate after restart. It checks that the new
+embedding configuration is still active, verifies the local build and discard
+receipts, and uses the saved original configuration to identify the candidate's
+vector table. A later sync creates the replacement.
 
 Published reads, candidate writes and table retirement use one daemon Lance
 session and spill allowance. Once both prefixes cover the job's target,
@@ -115,7 +120,10 @@ The selection is an indexing boundary; existing read permissions still apply.
 Search takes candidates in fused rank order, up to `max_candidates`. It checks
 each against the current authoritative Memory revision, scope, lifecycle, read
 grant and validity window. Without a reranker, it stops fetching candidates
-once rules and distinct valid hits fill `top_k`. This leaves any read errors
+once rules and distinct valid hits fill `top_k`. For a cached, distinct segmented
+keyword ranking without fusion or reranking, search projects the first `top_k`
+rows and reads the rest from the same snapshot only if needed after rechecking
+permission. This leaves any read errors
 in the unvisited tail undetected by that search. With a reranker, search
 checks the entire bounded ranking before sending eligible candidates for scoring.
 
@@ -256,6 +264,9 @@ Maintenance and version cleanup use the same writer table. Switching back
 to a vector generation reuses its live handle, so readers see updates even
 when cleanup must wait. Only the current handle stays cached after its
 last user leaves. Lexical-only synchronization leaves the vector table alone.
+If Lance omits cleanup statistics or reports failed deletions, the cleanup
+job returns `INDEX_PRUNE_INCOMPLETE`. The last successful cleanup version
+stays unchanged and a pending rebuild remains available for retry.
 
 `index status` reports requested-generation progress, its model identity and
 dimension, any explicit `embedding_scopes`, the active vector

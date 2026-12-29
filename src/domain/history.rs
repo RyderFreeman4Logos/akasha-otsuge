@@ -628,35 +628,42 @@ impl Domain<'_> {
         now_ms: i64,
         limit: usize,
     ) -> Result<(Vec<TimedMemory>, bool)> {
-        self.permission(context, Some(scope))?;
-        let mut scopes = Vec::new();
-        for mask in 0..8 {
-            let ancestor = Scope {
-                user: scope.user.clone(),
-                project: if mask & 1 == 0 {
-                    scope.project.clone()
-                } else {
-                    None
-                },
-                branch_or_version: if mask & 2 == 0 {
-                    scope.branch_or_version.clone()
-                } else {
-                    None
-                },
-                session: if mask & 4 == 0 {
-                    scope.session.clone()
-                } else {
-                    None
-                },
-            };
-            if ancestor.contains(scope) && !scopes.contains(&ancestor) {
-                match self.permission(context, Some(&ancestor)) {
-                    Ok(_) => scopes.push(ancestor),
-                    Err(e) if e.code == "READ_DENIED" => (),
-                    Err(e) => return Err(e),
+        let scopes = self
+            .storage
+            .read_current(|mut read| {
+                let permission = self.read_permission_with(context, |key| read.live_head(key))?;
+                permission.check(Some(scope))?;
+                let mut scopes = vec![scope.clone()];
+                for mask in 1..8 {
+                    let ancestor = Scope {
+                        user: scope.user.clone(),
+                        project: if mask & 1 == 0 {
+                            scope.project.clone()
+                        } else {
+                            None
+                        },
+                        branch_or_version: if mask & 2 == 0 {
+                            scope.branch_or_version.clone()
+                        } else {
+                            None
+                        },
+                        session: if mask & 4 == 0 {
+                            scope.session.clone()
+                        } else {
+                            None
+                        },
+                    };
+                    if ancestor.contains(scope) && !scopes.contains(&ancestor) {
+                        match permission.check(Some(&ancestor)) {
+                            Ok(_) => scopes.push(ancestor),
+                            Err(e) if e.code == "READ_DENIED" => (),
+                            Err(e) => return Err(e),
+                        }
+                    }
                 }
-            }
-        }
+                Ok(scopes)
+            })
+            .await?;
         let mut items = Vec::new();
         let mut examined = 0;
         let mut complete = true;

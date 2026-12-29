@@ -783,10 +783,18 @@ async fn evidence_conflict_rolls_back_every_staged_chunk() {
             1
         );
     }
+    let mut ordinary = request("ordinary");
+    ordinary.changes = vec![a.clone()];
     assert_eq!(
         store.commit_evidence(&[a.clone(), b, a], 2).await.unwrap(),
         [2, 1, 2]
     );
+    assert_eq!(
+        store.commit(&ordinary).await.unwrap_err().code,
+        "REVISION_CONFLICT"
+    );
+    assert_eq!(store.sequence().unwrap(), 2);
+    assert!(store.receipt("ordinary").unwrap().is_none());
     store.close().await.unwrap();
 }
 
@@ -827,6 +835,49 @@ async fn invalid_evidence_receipt_rolls_back_the_preceding_chunk() {
         drop(tx);
         store.close().await.unwrap();
     }
+}
+
+#[tokio::test]
+async fn memory_outbox_keeps_order_and_releases_its_snapshot_before_memory_work() {
+    let root = std::env::temp_dir().join(format!("akasha-memory-outbox-{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    let _fixture = OwnedFixture(root.clone());
+    let store = Storage::open(&config(&root)).await.unwrap();
+    let mut mixed = request("mixed");
+    mixed.changes.push(request("before").changes.remove(1));
+    store.commit_evidence(&chunks(), 1).await.unwrap();
+    store.commit(&mixed).await.unwrap();
+    let mut read = store.memory_outbox();
+    assert!(read(1).unwrap().is_empty());
+    assert!(read(2).unwrap().is_empty());
+    let ids: Vec<_> = read(3).unwrap().into_iter().map(|r| r.key.id).collect();
+    assert_eq!(ids, ["before", "mixed"]);
+    store.commit(&request("after")).await.unwrap();
+    assert_eq!(read(4).unwrap()[0].key.id, "after");
+    assert_eq!(read(5).unwrap_err().code, "OUTBOX_GAP");
+    drop(read);
+
+    let mut tx = store.tree.begin().unwrap();
+    let mut wrong = store.outbox(4).unwrap().unwrap();
+    for seq in [5, 6] {
+        if seq == 6 {
+            wrong.commit_seq = seq;
+        }
+        tx.set(
+            format!("outbox/{seq:020}").as_bytes(),
+            serde_json::to_vec(&wrong).unwrap(),
+        )
+        .unwrap();
+    }
+    tx.commit().await.unwrap();
+    drop(tx);
+    for seq in [5, 6] {
+        assert_eq!(
+            store.memory_outbox()(seq).unwrap_err().code,
+            "STORAGE_CORRUPT"
+        );
+    }
+    store.close().await.unwrap();
 }
 
 #[tokio::test]
