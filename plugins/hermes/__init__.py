@@ -391,7 +391,7 @@ def register(ctx):
     from functools import partial
     decision = ctx.register_tool(name='akasha_decision',toolset='akasha',
                       handler=partial(consume,'akasha_decision'),
-                      schema={'name':'akasha_decision','description':'Recall an existing project decision using action recall with project and query. Use grillme for a new unattended decision, with optional project and query (the design question). To correct a decision, pass correct, claim, and either memory_id with revision or the complete grill_group from grill answers. In qualifiers, supply only the conditions or assumptions lists to replace.',
+                      schema={'name':'akasha_decision','description':'Use recall with project and query for current decisions. Use grillme for an unattended Grill (optional project and question as query). Use correct with a full claim and either memory_id plus revision or a complete grill_group from grill answers. In qualifiers, supply only conditions or assumptions lists to replace. Call directly in this user turn without current_turn.',
                               'parameters':{'type':'object','required':['action'],'properties':{
                                   'action':{'enum':['recall','grillme','correct']},'project':{'type':'string'},'query':{'type':'string'},'memory_id':{'type':'string'},
                                   'revision':{'type':'integer','minimum':1},'claim':{'type':'string'},
