@@ -25,8 +25,12 @@ impl Storage {
         Ok(())
     }
 
+    pub(crate) fn check_authority_space(&self) -> Result<()> {
+        require_space(self.authority_space()?, 0)
+    }
+
     pub(crate) fn check_index_space(&self, data_dir: &Path) -> Result<()> {
-        require_space(self.authority_space()?, 0)?;
+        self.check_authority_space()?;
         // A separately mounted index must preserve its own headroom. Before its
         // first build the prospective search directory inherits the parent volume.
         let stats = match statvfs(data_dir.join("search")) {

@@ -31,14 +31,18 @@ def cli(*args, error=None):
         assert result.returncode == 4 and observed["retry_when"] == "capacity_available"
 
 
-def terminal_job(key):
+def wait_job(key, ready):
     end = time.monotonic() + 20
     while time.monotonic() < end:
         record = cli("job", "show", key)
-        if record["state"] in ("failed", "succeeded", "cancelled"):
+        if ready(record) or record["state"] in ("failed", "succeeded", "cancelled"):
             return record
         time.sleep(0.05)
     raise TimeoutError(key)
+
+
+def terminal_job(key):
+    return wait_job(key, lambda _: False)
 
 
 def job(verb, key):
@@ -47,12 +51,76 @@ def job(verb, key):
     assert record["state"] == "succeeded", record
 
 
+def capture(key, *, error=None):
+    return cli(
+        "capture", "reconcile", "/work/source.json", "/work/events.jsonl",
+        "--idempotency-key", key, error=error,
+    )
+
+
+def capture_between_batches(*, exhaust=False):
+    def frame(key):
+        event = dict(
+            event_id=key, source_version="1", runtime_instance="test", branch="main",
+            parent=None, fork_cutoff=None, event_time_ms=None, observed_time_ms=1,
+            visibility="user", kind=dict(kind="resume"), text="original",
+        )
+        return json.dumps(dict(schema_version=1, event=event, raw_hex="726177")) + "\n"
+
+    path = Path("/work/source.json")
+    binding = json.loads(path.read_bytes())
+    key = "exhaust" if exhaust else "resume"
+    binding["source"].update(adapter="hermes", agent="main", thread=key, session=key)
+    binding.update(host="hermes", stream="hermes-native-background-v1",
+                   coverage="visible_text", until_event="second")
+    path.write_text(json.dumps(binding))
+    events = Path("/work/events.jsonl")
+    # Each physical batch consumes one frame. Drain a backlog, then wait for EOF growth.
+    events.write_text(frame("initial") + frame("first"))
+    capture(key)
+
+    def at_eof(job):
+        if job["state"] != "running" or not job.get("result"):
+            return False
+        cursor = job["result"]["checkpoint"]["checkpoint"]["cursor"]
+        return json.loads(cursor)["offset"] == events.stat().st_size
+
+    for attempt in (1, 2, 3) if exhaust else (1,):
+        running = wait_job(key, at_eof)
+        assert (running["state"], running["attempt"]) == ("running", attempt), running
+        checkpoint = running["result"]["checkpoint"]
+        filler = fill_to_one_mib("/data")
+        try:
+            paused = wait_job(key, lambda job: job["state"] == "queued")
+            assert paused["attempt"] == attempt and paused["result"]["checkpoint"] == checkpoint
+            if attempt == 3:
+                assert (paused["state"], paused["error"]) == ("failed", "RESOURCE_BUSY"), paused
+                assert capture(key) == paused
+                return
+            assert paused["state"] == "queued", paused
+            if not exhaust:
+                with events.open("a") as out:
+                    out.write(frame("second"))
+            assert capture(key) == paused
+        finally:
+            filler.unlink()
+    final = terminal_job(key)
+    assert (final["state"], final["attempt"]) == ("succeeded", 2), final
+    assert final["execution_deadline_ms"] == running["execution_deadline_ms"]
+    assert (final["result"]["processed"], final["result"]["deduplicated"]) == (1, 0)
+    end = final["result"]["checkpoint"]
+    assert end["revision"] > checkpoint["revision"]
+    assert json.loads(end["checkpoint"]["cursor"])["offset"] == events.stat().st_size
+    assert capture(key) == final
+
+
 def fill_to_one_mib(path):
     stats = os.statvfs(path)
     filler = Path(path) / "owned-filler"
     with filler.open("xb") as f:
         os.posix_fallocate(f.fileno(), 0, stats.f_bavail * stats.f_frsize - 1024**2)
-    assert os.statvfs(path).f_bavail * stats.f_frsize == 1024**2
+    # A running capture may persist a checkpoint or requeue during fallocate.
+    assert 0 < os.statvfs(path).f_bavail * stats.f_frsize < 8 * 1024**2
     return filler
 
 
@@ -147,10 +215,13 @@ def model_jobs_under_pressure(read_history):
                 return cli("search", query, "--scope", scope, "--idempotency-key", key)
 
             big_search = search("reserve-large-search", "\x01" * 2048, "\x01" * 256)
+            pending = capture("pending-capture")
+            assert pending["state"] == "queued"
             search("reserve-small-search", "fact", "p0")
             prior = read_history()
             filler = fill_to_one_mib("/data")
             try:
+                assert capture("pending-capture") == pending
                 release.set()
                 failed = terminal_job("large-result")
                 assert (failed["state"], failed["error"], failed["result"]) == (
@@ -174,10 +245,13 @@ def model_jobs_under_pressure(read_history):
                 assert waiting == queued and waiting["started_at_ms"] is None
                 small = terminal_job("reserve-small-search")
                 assert (small["state"], small["attempt"]) == ("succeeded", 1), small
+                assert cli("job", "show", "pending-capture") == pending
                 assert cli("job", "show", "reserve-large-search") == big_search
                 cli("job", "cancel", "reserve-large-search")
             finally:
                 filler.unlink()
+            complete = terminal_job("pending-capture")
+            assert (complete["state"], complete["attempt"]) == ("succeeded", 1), complete
             resumed = terminal_job("resume-large")
             assert (
                 resumed["state"],
@@ -259,6 +333,7 @@ def check(volume):
         path.chmod(0o700)
     Path("/work/config.toml").write_text(
         '[paths]\ndata_dir="/data"\nsocket_path="/work/socket"\n'
+        '[access]\nread_roots=["/work"]\n'
     )
     row = {
         "key": "low-disk",
@@ -286,6 +361,12 @@ def check(volume):
     if volume == "delivery":
         check_delivery(key, original)
         return
+    Path("/work/source.json").write_text(json.dumps(dict(
+        source=dict(adapter="fixture", profile="test", session="session", thread="thread", agent="agent"),
+        scope=dict(user=f"uid:{os.geteuid()}", project="p0"),
+        stream="live", coverage="available_payloads",
+    )))
+    Path("/work/events.jsonl").touch()
     cli("daemon", "start")
 
     def memory(*args):
@@ -325,6 +406,11 @@ def check(volume):
     )
     if volume == "/data":
         cli(*fresh, error="RESOURCE_BUSY")
+        capture("small-capture", error="RESOURCE_BUSY")
+        cli("job", "show", "small-capture", error="JOB_NOT_FOUND")
+    else:
+        capture("small-capture")
+        assert terminal_job("small-capture")["state"] == "succeeded"
     for verb in ("rebuild", "sync"):
         cli("index", verb, "--idempotency-key", verb, error="RESOURCE_BUSY")
         cli("job", "show", verb, error="JOB_NOT_FOUND")
@@ -337,6 +423,8 @@ def check(volume):
     )
 
     filler.unlink()
+    capture("small-capture")
+    assert terminal_job("small-capture")["state"] == "succeeded"
     accepted = cli(*fresh)
     for verb in ("rebuild", "sync"):
         job(verb, verb)
@@ -354,6 +442,8 @@ def check(volume):
     assert memory("--at", original)["record"]["draft"] == draft
     if volume == "/data":
         model_jobs_under_pressure(lambda: memory("--at", original))
+        capture_between_batches()
+        capture_between_batches(exhaust=True)
     cli("daemon", "stop")
 
 

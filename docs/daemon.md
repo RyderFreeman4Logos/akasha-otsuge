@@ -57,7 +57,13 @@ Stop and production shutdown signals still end the daemon. See
 ## Low disk space
 
 A new authority commit of at least 16 KiB (serialized request) must leave
-8 MiB available to the daemon user on the authority volume. Index sync and
+8 MiB available to the daemon user on the authority volume. Capture jobs can
+make many smaller commits. The daemon checks for 8 MiB free on that volume
+before accepting a new capture job, claiming it and starting each batch.
+An accepted capture waits in the queue while the reserve is low. If a running
+capture encounters pressure, it can requeue and resume from its checkpoint.
+The original deadlines and attempt limit still apply. Replaying the job ID
+returns its recorded state. Index sync and
 rebuild require 8 MiB free on both the authority and search volumes. The daemon
 checks these volumes before queuing a new build, after acquiring its builder
 slot and before each indexing window. A refused submission returns
@@ -193,9 +199,10 @@ Existing workers keep their slots until they finish.
 Running jobs persist lease owner, expiry, attempt and original execution deadline.
 Restart holds the sole daemon lock before reclaiming old leases. Only this
 idempotent capture operation is recoverable here; ambiguous external model or
-process effects are not automatically replayed. Capture source-change/revision
-conflicts have at most three total attempts with bounded backoff; restart does
-not reset the original deadline. After a physical batch finishes, the original
+process effects are not automatically replayed. Source changes, revision conflicts
+and disk pressure during capture share a limit of three total attempts with
+bounded backoff. Restart does not reset the original deadline. After a physical
+batch finishes, the original
 deadline is checked again before success; a late batch retains its committed
 checkpoint/result but the job records `JOB_TIMEOUT`. A completed reconcile can still report a partial
 tail, unavailable source, rotation/truncation loss or invalid frame. Inspect the

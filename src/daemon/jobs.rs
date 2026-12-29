@@ -2666,6 +2666,10 @@ impl Service {
                 service.authorize_job(&job)?;
                 return Ok(serde_json::to_value(job)?);
             }
+            // Even a small reconciliation can generate many sub-threshold commits.
+            if binding.is_some() {
+                service.storage.check_authority_space()?;
+            }
             let live = service.config.pin();
             let snapshot = match &consult_plan {
                 Some(plan) => service.retrieval_snapshot(plan.config_generation)?,
@@ -3317,6 +3321,15 @@ impl Service {
             };
             return Ok(false);
         }
+        if job.binding.is_some()
+            && let Err(error) = self.storage.check_authority_space()
+        {
+            // A fixed host job ID must remain resumable without spending an attempt.
+            if error.code == "RESOURCE_BUSY" {
+                return Ok(false);
+            }
+            return Err(error.into());
+        }
         if job.grill_plan.is_some()
             && let Err(error) = self.authorize_job(&job)
         {
@@ -3437,6 +3450,7 @@ impl Service {
             #[cfg(test)]
             let gate = self.batch_gate.lock().await.take();
             let result = tokio::task::spawn_blocking(move || {
+                storage.check_authority_space()?;
                 let capture = Capture::new(&storage);
                 let result = if input.host == Some(crate::config::Host::Codex) {
                     runtime.block_on(crate::adapter::codex::reconcile_transcript(
@@ -3558,8 +3572,10 @@ impl Service {
                     (revision, job) = self.job(&id)?;
                 }
                 Err(error)
-                    if matches!(error.code, "CAPTURE_SOURCE_CHANGED" | "REVISION_CONFLICT")
-                        && job.attempt < MAX_ATTEMPTS =>
+                    if matches!(
+                        error.code,
+                        "CAPTURE_SOURCE_CHANGED" | "REVISION_CONFLICT" | "RESOURCE_BUSY"
+                    ) && job.attempt < MAX_ATTEMPTS =>
                 {
                     job.state = "queued".into();
                     job.retry_at_ms = ipc::now_ms()?.saturating_add(100 * (1 << job.attempt));
