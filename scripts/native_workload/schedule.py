@@ -5,6 +5,8 @@ import collections
 import math
 import time
 
+from .journal import JournalError
+
 ROLES = (
     (60, "original_write", 5),
     (12, "current", 5),
@@ -80,6 +82,8 @@ async def run_schedule(run_id, seconds, execute, emit, selected=None):
                 outcome = await execute(client, ordinal, identity)
                 if outcome.get("status") not in ("success", "conflict", "error"):
                     raise ValueError("invalid operation outcome")
+            except JournalError:
+                raise
             except Exception as error:
                 outcome = dict(
                     status="error",

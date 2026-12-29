@@ -9,7 +9,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 from scripts.native_workload import __main__ as runner
-from scripts.native_workload.journal import records
+from scripts.native_workload.journal import JournalError, records
 from scripts.native_workload.operations import OperationError
 
 UNAVAILABLE = {
@@ -25,7 +25,7 @@ class WorkloadMonitor(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
-        self.root = Path(directory.name)
+        self.root = Path(directory.name).resolve()
         work = self.root / ".spike-work"
         work.mkdir()
         self.output = work / "native-workload-test"
@@ -74,7 +74,7 @@ class WorkloadMonitor(unittest.IsolatedAsyncioTestCase):
             with self.subTest(previous=previous, elapsed=elapsed):
                 self.assertEqual(runner.next_sample_tick(previous, elapsed), expected)
 
-    async def run_fixture(self, code, *, tick=0, oom=0, available=None):
+    async def run_fixture(self, code, *, tick=0, oom=0, available=None, native=False):
         seen = set()
 
         async def request(_, command, request_id):
@@ -119,6 +119,8 @@ class WorkloadMonitor(unittest.IsolatedAsyncioTestCase):
             if command["op"] == "job_show":
                 self.assertEqual(command["id"], "test/concurrent-index-sync")
                 return {"id": command["id"]}
+            if command["op"] == "memory_show":
+                return self.correction_snapshot
             self.assertEqual(command, {"op": "index_status", "include_queue": True})
             queued = 2 if request_id == "test/metrics/0/indexes" else 0
             return {
@@ -141,7 +143,7 @@ class WorkloadMonitor(unittest.IsolatedAsyncioTestCase):
         with (
             patch.object(runner, "REPO", self.root),
             patch.object(runner.NativeOperations, "request", request),
-            patch.object(runner, "NativeWorkload", side_effect=workload),
+            patch.object(runner, "NativeWorkload", runner.NativeWorkload if native else workload),
             patch.object(runner, "available_bytes", side_effect=available or (lambda path: 32 * 1024**3)),
             patch.object(runner.shutil, "disk_usage") as disk,
             patch.object(runner.resource, "getrusage") as usage,
@@ -171,7 +173,7 @@ class WorkloadMonitor(unittest.IsolatedAsyncioTestCase):
                 await publishing.wait()
             await append(journal, row)
             if row["event"] == "offered":
-                # emit() increments the counter before yielding to this callback.
+                # The request counter is committed before this callback runs.
                 loop.call_soon(offered.set)
 
         with (
@@ -181,6 +183,178 @@ class WorkloadMonitor(unittest.IsolatedAsyncioTestCase):
             await self.run_fixture("RESOURCE_BUSY")
         self.assertEqual(snapshots, [{"interval": 1}])
         self.execute.assert_awaited()
+
+    async def test_cancel_during_request_fsync_counts_the_durable_row(self):
+        loop = asyncio.get_running_loop()
+        writing, release = asyncio.Event(), threading.Event()
+        fsync = runner.os.fsync
+        requests = self.output / "requests.jsonl"
+
+        def blocked(fd):
+            if Path(f"/proc/self/fd/{fd}").readlink() == requests.resolve():
+                loop.call_soon_threadsafe(writing.set)
+                self.assertTrue(release.wait(5))
+            fsync(fd)
+
+        async def schedule(run_id, seconds, work, emit):
+            await emit(dict(event="outcome", outcome={"status": "error"}))
+            self.fail("continued dispatch after cancellation")
+
+        with patch.object(runner.os, "fsync", blocked), patch.object(runner, "run_schedule", schedule):
+            task = asyncio.create_task(self.run_fixture("RESOURCE_BUSY"))
+            try:
+                await asyncio.wait_for(writing.wait(), 5)
+                task.cancel()
+                await asyncio.sleep(0)
+                task.cancel()
+                await asyncio.sleep(0)
+                self.assertFalse(task.done())
+            finally:
+                release.set()
+                with self.assertRaises(asyncio.CancelledError):
+                    await asyncio.wait_for(task, 5)
+        self.assertEqual(list(records(requests)), [dict(event="outcome", outcome={"status": "error"})])
+        state = self.assert_failed("CancelledError")
+        self.assertEqual(state["counts"], {"outcome": 1, "error": 1})
+
+    async def test_failed_fsync_stops_waiting_append_even_after_repeated_cancellation(self):
+        loop = asyncio.get_running_loop()
+        writing, release = asyncio.Event(), threading.Event()
+        committed = []
+        path = self.root / "journal"
+        journal = runner.Journal(path, on_commit=committed.append)
+        self.addCleanup(journal.close)
+
+        def fail(fd):
+            loop.call_soon_threadsafe(writing.set)
+            self.assertTrue(release.wait(5))
+            raise OSError("failed sync")
+
+        with patch.object(runner.os, "fsync", fail):
+            first = asyncio.create_task(journal.append(1))
+            try:
+                await asyncio.wait_for(writing.wait(), 5)
+                second = asyncio.create_task(journal.append(2))
+                for _ in range(2):
+                    first.cancel()
+                    await asyncio.sleep(0)
+                    self.assertFalse(first.done() or second.done())
+            finally:
+                release.set()
+            with self.assertRaisesRegex(JournalError, "failed sync"):
+                await first
+            with self.assertRaisesRegex(JournalError, "previously failed"):
+                await second
+        self.assertEqual(committed, [])
+        self.assertEqual(list(records(path)), [1])
+
+    async def test_short_writes_complete_the_record_before_commit(self):
+        path = self.root / "journal"
+        journal = runner.Journal(path)
+        self.addCleanup(journal.close)
+        write = journal.file.write
+        with patch.object(journal.file, "write", lambda b: write(b[:7])):
+            await journal.append(1)
+            await journal.append(2)
+        self.assertEqual(list(records(path)), [1, 2])
+
+    def assert_failed(self, reason):
+        state = json.loads((self.output / "state.json").read_bytes())
+        failure = json.loads((self.output / "failure.json").read_bytes())
+        self.assertEqual(state["phase"], "failed")
+        self.assertEqual(state["failure"], failure)
+        self.assertEqual(failure["type"], reason)
+        self.assertFalse((self.output / "result.json").exists())
+        return state
+
+    async def assert_preparation_failure(self, kind):
+        plan = json.loads(self.plan.read_text())
+        plan["oracles"] = {role: [{}] for role in runner.MINIMUMS}
+        plan["oracles"]["corrections"] = [dict(id=str(i), scope={}) for i in range(4)]
+        self.plan.write_text(json.dumps(plan))
+        client = next(c for c in runner.clients() if c["kind"] == kind)
+        with (
+            patch("scripts.native_workload.schedule.clients", return_value=[client]),
+            patch.object(runner.NativeOperations, kind) as dispatch,
+            self.assertRaises(ExceptionGroup) as raised,
+        ):
+            await self.run_fixture("RESOURCE_BUSY", native=True)
+        dispatch.assert_not_awaited()
+        self.assertIsNotNone(raised.exception.subgroup(JournalError))
+        events = [r["event"] for r in records(self.output / "requests.jsonl")]
+        self.assertEqual(events, ["interval", "offered", "admitted"])
+        self.assert_failed("ExceptionGroup")
+
+    async def test_stalled_preparation_write_stops_dispatch(self):
+        append = runner.Journal.append
+
+        async def stall(journal, row):
+            if Path(journal.file.name).name != "preparations.jsonl":
+                return await append(journal, row)
+            write = journal.file.write
+
+            def partial(data):
+                return write(data[:1]) if not journal.file.tell() else 0
+
+            with patch.object(journal.file, "write", partial):
+                await append(journal, row)
+
+        with patch.object(runner.Journal, "append", stall):
+            await self.assert_preparation_failure("original_write")
+        self.assertEqual((self.output / "preparations.jsonl").read_bytes(), b"{")
+        self.assertFalse(any((self.output / "transcripts").iterdir()))
+
+    async def test_correction_encoding_failure_stops_dispatch(self):
+        memory = dict(
+            revision=dict(key=dict(id="0"), commit_seq=1),
+            record=dict(draft=dict(scope={}, source_spans=[float("nan")])),
+        )
+        self.correction_snapshot = dict(data=dict(state="active", revision=dict(memory=memory)))
+        await self.assert_preparation_failure("correction")
+        self.assertEqual((self.output / "preparations.jsonl").read_bytes(), b"")
+
+    async def test_close_error_still_closes_other_journals_and_records_failure(self):
+        closed = []
+        close = runner.Journal.close
+
+        def close_one(journal):
+            close(journal)
+            closed.append(journal.file.closed)
+            if len(closed) == 1:
+                raise OSError("close failed")
+
+        with patch.object(runner.Journal, "close", close_one), self.assertRaises(ExceptionGroup):
+            await self.run_fixture("RESOURCE_BUSY")
+        self.assertEqual(closed, [True, True, True])
+        self.assert_failed("OSError")
+
+    async def test_close_and_publication_errors_keep_the_original_cancellation(self):
+        cancelled = asyncio.CancelledError()
+        close, publish = runner.Journal.close, runner.publish
+
+        def fail(journal):
+            close(journal)
+            raise OSError("close failed")
+
+        def fail_publication(path, value):
+            if path.name == "failure.json":
+                raise OSError("publication failed")
+            publish(path, value)
+
+        with (
+            patch.object(runner, "check_transcript_directory", side_effect=cancelled),
+            patch.object(runner.Journal, "close", fail),
+            patch.object(runner, "publish", fail_publication),
+            self.assertRaises(BaseExceptionGroup) as raised,
+        ):
+            await self.run_fixture("RESOURCE_BUSY")
+        primary, *errors = raised.exception.exceptions
+        self.assertIs(primary, cancelled)
+        self.assertEqual([str(e) for e in errors], ["close failed"] * 3 + ["publication failed"])
+        state = json.loads((self.output / "state.json").read_bytes())
+        self.assertEqual(state["failure"]["type"], "CancelledError")
+        self.assertEqual(state["phase"], "failed")
+        self.assertFalse((self.output / "result.json").exists())
 
     async def test_cancellation_stops_dispatch_before_blocked_progress_finishes(self):
         loop = asyncio.get_running_loop()

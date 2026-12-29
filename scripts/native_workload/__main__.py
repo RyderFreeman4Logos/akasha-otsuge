@@ -11,6 +11,7 @@ import pathlib
 import re
 import resource
 import shutil
+import sys
 import time
 import tomllib
 
@@ -18,7 +19,7 @@ from spikes.data.scratch_space import available_bytes, daemon_path
 from spikes.helix.run_case import digest as sha
 from spikes.helix.run_case import process_identity, publish
 
-from .journal import Journal, records
+from .journal import Journal, finish_write, records
 from .ipc import TransportError
 from .operations import NativeOperations, OperationError
 from .operations_by_role import NativeWorkload
@@ -315,23 +316,6 @@ def assess(report, samples, seconds, target, peak, interval):
     )
 
 
-async def finish_write(operation):
-    # Repeated cancellation must not close a journal underneath its writer.
-    pending = asyncio.create_task(operation)
-    cancelled = None
-    while not pending.done():
-        try:
-            await asyncio.shield(pending)
-        except asyncio.CancelledError as error:
-            cancelled = error
-    if pending.cancelled():
-        # TaskGroup treats a cancelled child as successful termination.
-        raise RuntimeError("sample write cancelled")
-    pending.result()
-    if cancelled is not None:
-        raise cancelled
-
-
 class SampleWriter:
     def __init__(self, metrics, path):
         self.metrics = metrics
@@ -434,20 +418,14 @@ async def run(plan_path, config_path, root):
         acceptance="Native interval only. Offline accepted-event, full corpus, ANN recall and recovery oracles are separate.",
     )
     publish(root / "admission.json", admission)
-    requests, preparations, metrics = (
-        Journal(root / name) for name in ("requests.jsonl", "preparations.jsonl", "metrics.jsonl")
-    )
-    work = NativeWorkload(root, plan["run_id"], plan["oracles"], ops, preparations.append)
     counts = collections.Counter()
     done = asyncio.Event()
     ready = asyncio.Event()
     started = time.monotonic()
     failure = None
     bounds = {}
-    writer = SampleWriter(metrics, root / "progress.json")
 
-    async def emit(row):
-        await requests.append(row)
+    def count_request(row):
         counts[row["event"]] += 1
         if row["event"] == "interval":
             bounds.update(row)
@@ -455,9 +433,15 @@ async def run(plan_path, config_path, root):
         if row["event"] == "outcome":
             counts[row["outcome"]["status"]] += 1
 
+    requests = Journal(root / "requests.jsonl", on_commit=count_request)
+    preparations = Journal(root / "preparations.jsonl")
+    metrics = Journal(root / "metrics.jsonl")
+    work = NativeWorkload(root, plan["run_id"], plan["oracles"], ops, preparations.append)
+    writer = SampleWriter(metrics, root / "progress.json")
+
     async def interval():
         try:
-            await run_schedule(plan["run_id"], seconds, work, emit)
+            await run_schedule(plan["run_id"], seconds, work, requests.append)
         finally:
             done.set()
 
@@ -645,24 +629,42 @@ async def run(plan_path, config_path, root):
             pass
         except Exception as write_error:
             raise BaseExceptionGroup("interval and sample drain failed", [error, write_error]) from None
-        finally:
-            publish(root / "failure.json", failure)
         raise
     finally:
-        requests.close()
-        preparations.close()
-        metrics.close()
-        publish(
-            root / "state.json",
-            dict(
-                phase="failed" if failure else "awaiting_oracle",
-                failure=failure,
-                counts=counts,
-                process=admission["process"],
-                elapsed_s=time.monotonic() - started,
-                admission_sha256=sha(root / "admission.json"),
-            ),
-        )
+        primary = sys.exception() if failure else None
+        errors = []
+        for journal in (requests, preparations, metrics):
+            try:
+                journal.close()
+            except OSError as error:
+                errors.append(error)
+        if errors and failure is None:
+            failure = dict(type="OSError", message=str(errors[0])[:4000])
+        if failure:
+            try:
+                publish(root / "failure.json", failure)
+            except OSError as error:
+                errors.append(error)
+        try:
+            publish(
+                root / "state.json",
+                dict(
+                    phase="failed" if failure else "awaiting_oracle",
+                    failure=failure,
+                    counts=counts,
+                    process=admission["process"],
+                    elapsed_s=time.monotonic() - started,
+                    admission_sha256=sha(root / "admission.json"),
+                ),
+            )
+        except OSError as error:
+            if not failure:
+                raise
+            errors.append(error)
+        if errors:
+            if primary is not None:
+                errors.insert(0, primary)
+            raise BaseExceptionGroup("workload finalization failed", errors) from None
     report = summarize(
         records(root / "requests.jsonl"),
         seconds,
