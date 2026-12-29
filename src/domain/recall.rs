@@ -469,16 +469,20 @@ impl Domain<'_> {
                 let permission = self.read_permission(context)?;
                 let data = self.read_recall(context, receipt)?;
                 permission.check(Some(&data.record.scope))?;
-                for reference in &data.record.selected {
-                    let memory = self
-                        .revision(&reference.key.id, reference.commit_seq)?
+                // Replay exact revisions, even when publication was later than read_seq.
+                // Older receipts do not validate the key kind or sequence on input.
+                let snapshot = self.storage.revision_snapshot()?;
+                let revision = |key: &RecordKey, seq| snapshot.revision(key, seq);
+                let memory = |reference: &RevisionRef| {
+                    let row = revision(&memory_key(&reference.key.id), reference.commit_seq)?
                         .ok_or_else(|| error("REVISION_NOT_FOUND"))?;
-                    permission.check(Some(&memory.record.draft.scope))?;
+                    self.read_memory(row)
+                };
+                for reference in &data.record.selected {
+                    permission.check(Some(&memory(reference)?.record.draft.scope))?;
                 }
                 for evidence in &data.record.proposals {
-                    let proposal = self
-                        .revision(&evidence.revision.key.id, evidence.revision.commit_seq)?
-                        .ok_or_else(|| error("REVISION_NOT_FOUND"))?;
+                    let proposal = memory(&evidence.revision)?;
                     if proposal.revision != evidence.revision
                         || !data.record.scope.contains(&proposal.record.draft.scope)
                     {
@@ -487,18 +491,32 @@ impl Domain<'_> {
                     permission.check(Some(&proposal.record.draft.scope))?;
                 }
                 for span in &data.record.sources {
-                    permission.check(Some(&self.span(span)?.payload.scope))?;
+                    permission.check(Some(&Self::span_with(span, revision)?.payload.scope))?;
                 }
-                let validated_at_seq = self.storage.sequence()?;
+                let validated_at_seq = snapshot.sequence()?;
                 if check_selected {
                     let now = now_ms()?;
+                    let mut point = None;
                     for reference in &data.record.selected {
-                        if !id(&reference.key.id) {
+                        let memory_id = &reference.key.id;
+                        if !id(memory_id) {
                             return Err(error("INVALID_MEMORY"));
                         }
-                        let loaded = self.granted_memory(&permission, &reference.key.id)?;
-                        let current =
-                            self.adopted_at(&reference.key.id, validated_at_seq, loaded)?;
+                        let loaded = snapshot
+                            .current(&memory_key(memory_id))?
+                            .map(|row| self.read_memory(row))
+                            .transpose()?;
+                        let loaded = permission.check_memory(loaded)?;
+                        let point = match &point {
+                            Some(point) => point,
+                            None => point.insert(self.storage.read_point(validated_at_seq)?),
+                        };
+                        let current = point
+                            .get(&adoption_key(memory_id))?
+                            .map(|state| {
+                                self.resolve_adoption_with(state, memory_id, loaded, revision)
+                            })
+                            .transpose()?;
                         if !current.is_some_and(|memory| {
                             memory.revision == *reference
                                 && memory.record.lifecycle == Lifecycle::Active

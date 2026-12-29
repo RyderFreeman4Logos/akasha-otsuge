@@ -173,7 +173,7 @@ impl ReadPermission {
         Ok(self.revision)
     }
 
-    fn check_memory(&self, current: Option<MemoryView>) -> Result<Option<MemoryView>> {
+    pub(super) fn check_memory(&self, current: Option<MemoryView>) -> Result<Option<MemoryView>> {
         self.check(current.as_ref().map(|v| &v.record.draft.scope))?;
         Ok(current)
     }
@@ -302,18 +302,30 @@ impl Domain<'_> {
         memory_id: &str,
         loaded: Option<MemoryView>,
     ) -> Result<MemoryView> {
+        self.resolve_adoption_with(state, memory_id, loaded, |key, seq| {
+            self.storage.revision(key, seq)
+        })
+    }
+
+    pub(super) fn resolve_adoption_with(
+        &self,
+        state: Revision,
+        memory_id: &str,
+        loaded: Option<MemoryView>,
+        read: impl FnOnce(&RecordKey, u64) -> Result<Option<Revision>>,
+    ) -> Result<MemoryView> {
         let head: AdoptionHead = serde_json::from_str(&state.content)?;
+        let key = memory_key(memory_id);
         // A newer proposal may be pending. Only reuse the exact revision read in this operation.
         let memory = match loaded {
             Some(view)
-                if view.revision.commit_seq == state.commit_seq
-                    && view.revision.key == memory_key(memory_id) =>
+                if view.revision.commit_seq == state.commit_seq && view.revision.key == key =>
             {
                 view
             }
-            _ => self
-                .revision(memory_id, state.commit_seq)?
-                .ok_or_else(|| error("DOMAIN_CORRUPT"))?,
+            _ => self.read_memory(
+                read(&key, state.commit_seq)?.ok_or_else(|| error("DOMAIN_CORRUPT"))?,
+            )?,
         };
         Self::check_adoption(&state, &head, memory)
     }

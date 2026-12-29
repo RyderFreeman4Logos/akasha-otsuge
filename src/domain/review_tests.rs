@@ -343,11 +343,72 @@ async fn recall_selection_shares_one_snapshot_without_changing_revision_checks()
 
     draft.read_seq = approved.revision.commit_seq;
     draft.selected = vec![proposed, approved.revision];
-    draft.sources = approved.record.draft.source_spans;
+    draft.sources = approved.record.draft.source_spans.clone();
     assert_eq!(error_code(&draft).await, "STALE_RECALL");
     // Revision history may include an unadopted proposal and the later approval.
     draft.retrieval_mode = RetrievalMode::RevisionHistory;
     assert_eq!(begins(&draft).await, empty);
+
+    let replay = async |request: &str, check_selected| {
+        TRANSACTION_BEGINS
+            .scope(std::cell::Cell::new(0), async {
+                domain
+                    .read_recall_receipt(&reader, request, check_selected)
+                    .await
+                    .unwrap();
+                TRANSACTION_BEGINS.with(std::cell::Cell::get)
+            })
+            .await
+    };
+    let baseline = replay("empty", false).await;
+    assert_eq!(replay("historical", false).await, baseline);
+    let checked = replay("current", true).await;
+    // Only the live adoption read point is additional.
+    assert_eq!(checked, baseline + 1);
+    assert_eq!(
+        domain
+            .read_recall_receipt(&reader, "historical", true)
+            .await
+            .unwrap_err()
+            .code,
+        "STALE_RECALL"
+    );
+
+    // A newer pending proposal is the live head, but the receipt still selects the adoption.
+    let pending = domain
+        .propose(
+            &MemoryWrite {
+                request_id: "pending".into(),
+                memory_id: "memory".into(),
+                expected_revision: Some(draft.read_seq),
+                draft: approved.record.draft,
+            },
+            &Ingress::tool("compiler", "controlled-fixture", scope()).unwrap(),
+            &policy(),
+        )
+        .await
+        .unwrap();
+    let review = domain
+        .review_list(&reader, &scope(), None)
+        .await
+        .unwrap()
+        .items
+        .into_iter()
+        .find(|item| item.proposal_revision == pending.commit_seq)
+        .unwrap();
+    let evidence = CandidateEvidence {
+        review_id: review.id,
+        revision: domain.memory("memory").unwrap().unwrap().revision,
+    };
+    draft.request_id = "mixed".into();
+    draft.selected.remove(0);
+    draft.retrieval_mode = RetrievalMode::CurrentState;
+    domain
+        .prepare_consult_recall(&reader, &draft, &[evidence])
+        .await
+        .unwrap();
+    assert_eq!(replay("mixed", false).await, baseline);
+    assert_eq!(replay("mixed", true).await, checked);
     store.close().await.unwrap();
 }
 
