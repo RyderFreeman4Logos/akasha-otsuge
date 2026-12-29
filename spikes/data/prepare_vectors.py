@@ -2,16 +2,46 @@
 """Prepare one checksum-pinned public vector shard for a diagnostic import."""
 
 import collections
+from contextlib import contextmanager
 import hashlib
 import json
 import math
 import os
 import pathlib
+import signal
 import struct
 import sys
 import tempfile
 
 import pyarrow.parquet as parquet
+
+
+@contextmanager
+def _defer_termination():
+    requested = False
+
+    def terminate(_signum, _frame):
+        nonlocal requested
+        requested = True
+
+    def check():
+        if requested:
+            raise SystemExit(128 + signal.SIGTERM)
+
+    # Keep rollback and TemporaryDirectory cleanup safe from further SIGTERMs.
+    if __name__ != "__main__":
+        yield check
+        return
+    previous = signal.signal(signal.SIGTERM, terminate)
+    try:
+        yield check
+    except SystemExit as error:
+        # CPython suppresses exception notes on an integer SystemExit.
+        if error.code == 128 + signal.SIGTERM and (notes := getattr(error, "__notes__", None)):
+            raise SystemExit("SIGTERM cleanup failed\n" + "\n".join(notes)) from None
+        raise
+    finally:
+        signal.signal(signal.SIGTERM, previous)
 
 
 def main():
@@ -27,15 +57,19 @@ def main():
     manifest_path = output.with_suffix(".manifest.json")
     if output.exists() or manifest_path.exists():
         raise FileExistsError("prepared output or manifest already exists")
-    with tempfile.TemporaryDirectory(dir=output.parent, prefix=".vectors-") as tmp:
+    with _defer_termination() as check, tempfile.TemporaryDirectory(dir=output.parent, prefix=".vectors-") as tmp:
+        check()
         partial = pathlib.Path(tmp) / "vectors.jsonl"
         receipt = partial.with_suffix(".manifest.json")
-        text = json.dumps(prepare(source, partial, inventory, expected), indent=2)
+        text = json.dumps(prepare(source, partial, inventory, expected, check), indent=2)
         with receipt.open("x", encoding="utf-8") as stream:
             stream.write(text + "\n")
+        check()
         try:
             os.link(partial, output)
+            check()
             os.link(receipt, manifest_path)
+            check()
         except BaseException as error:
             # An interrupt may arrive after either link has already taken effect.
             for staged, published in ((receipt, manifest_path), (partial, output)):
@@ -50,13 +84,14 @@ def main():
     print(text)
 
 
-def prepare(source, partial, inventory, expected):
+def prepare(source, partial, inventory, expected, check=lambda: None):
     output_hash = hashlib.sha256()
     partitions = collections.Counter()
     seen_content, seen_vectors = set(), set()
     count = content_bytes = unique_content_bytes = 0
     with partial.open("xb") as target:
         for batch in parquet.ParquetFile(source).iter_batches(batch_size=64):
+            check()
             for row in batch.to_pylist():
                 vector = row["text-embedding-3-large-1536-embedding"]
                 if len(vector) != 1536 or not all(map(math.isfinite, vector)) or not any(vector):
@@ -79,6 +114,7 @@ def prepare(source, partial, inventory, expected):
                 partitions[partition] += 1
                 count += 1
                 content_bytes += len(encoded)
+            check()
     return {
         "status": "diagnostic_shard_not_full_acceptance",
         "repository": inventory["repository"], "revision": inventory["revision"],
