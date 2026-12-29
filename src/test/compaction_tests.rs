@@ -1155,7 +1155,7 @@ fn test_l1_to_l2_table_selection() {
 fn prefer_a_smaller_merge_when_the_largest_sources_span_a_dense_target() {
 	let mut env = TestEnv::new();
 	Arc::get_mut(&mut env.options).unwrap().target_file_size = 1024;
-	let strategy = Strategy::from_options(env.options.clone());
+	let strategy = Strategy::from_options(Arc::clone(&env.options));
 	let mut source = Level::default();
 	for (id, prefix, count) in [(1, "a", 60), (2, "b", 50), (3, "c", 40)] {
 		source.insert_sorted_by_key(

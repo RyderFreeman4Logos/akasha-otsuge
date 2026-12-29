@@ -2017,6 +2017,30 @@ async fn an_immediate_commit_fsyncs_the_vlog_file_eventual_commits_rolled_over_f
 	crash(Arc::try_unwrap(tree).ok().expect("no other owner"));
 }
 
+/// An inline commit must cover unsynced values from earlier groups. Once they are
+/// durable, the next inline commit only needs to sync the WAL.
+#[test(tokio::test)]
+async fn inline_immediate_commits_only_sync_a_dirty_vlog() {
+	let dir = TempDir::new("wal_group_crash").unwrap();
+	let live = dir.path().join("live");
+	let (tree, seen) = rolled_over_and_watched(&live).await;
+	put(&tree, "first", b"inline", Durability::Immediate).await;
+	assert_eq!(seen.lock().unwrap().len(), 1);
+	assert_vlog_fsynced_before_wal(&seen, "first inline commit");
+	let synced = fsynced_vlog_files(&live);
+
+	put(&tree, "second", b"inline", Durability::Immediate).await;
+	assert_eq!(seen.lock().unwrap().len(), 2);
+	assert_eq!(fsynced_vlog_files(&live), synced);
+
+	let mut present: Vec<_> = (0..3).map(|i| (format!("e{i}"), payload(i, 40_000))).collect();
+	for key in ["first", "second"] {
+		present.push((key.to_string(), b"inline".to_vec()));
+	}
+	assert_power_loss_image(&live, &dir.path().join("image"), &present);
+	crash(Arc::try_unwrap(tree).ok().expect("no other owner"));
+}
+
 /// `flush_wal(true)` fsyncs every vlog file with values that the WAL points into, not only the
 /// active one.
 #[test(tokio::test)]

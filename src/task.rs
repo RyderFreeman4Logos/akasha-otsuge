@@ -268,7 +268,8 @@ impl TaskManager {
 						let mut retry_wait = COMPACTION_RETRY_MIN;
 						loop {
 							#[cfg(not(target_arch = "wasm32"))]
-							let Some(result) = merge_level(core.clone(), strategy.clone()).await
+							let Some(result) =
+								merge_level(Arc::clone(&core), Arc::clone(&strategy)).await
 							else {
 								// A panic can interrupt manifest publication. Do not retry an
 								// unknown outcome, even if another wakeup is pending.
@@ -790,8 +791,11 @@ mod tests {
 	async fn stop_can_run_between_level_merges() {
 		let core = Arc::new(MockCoreInner::with_delays(0, 0));
 		core.level_backlog.store(8, Ordering::SeqCst);
-		let tasks =
-			TaskManager::new(core.clone(), Arc::new(Options::default()), test_write_stall());
+		let tasks = TaskManager::new(
+			Arc::clone(&core) as Arc<dyn CompactionOperations>,
+			Arc::new(Options::default()),
+			test_write_stall(),
+		);
 		tasks.wake_up_level();
 		while core.level_compactions.load(Ordering::SeqCst) == 0 {
 			tokio::task::yield_now().await;
@@ -803,9 +807,12 @@ mod tests {
 	#[test(tokio::test(flavor = "current_thread"))]
 	async fn stop_can_run_before_a_retained_level_wakeup() {
 		let core = Arc::new(MockCoreInner::with_delays(0, 0));
-		let tasks =
-			TaskManager::new(core.clone(), Arc::new(Options::default()), test_write_stall());
-		*core.wake_during_compaction.lock().unwrap() = Some(tasks.level.clone());
+		let tasks = TaskManager::new(
+			Arc::clone(&core) as Arc<dyn CompactionOperations>,
+			Arc::new(Options::default()),
+			test_write_stall(),
+		);
+		*core.wake_during_compaction.lock().unwrap() = Some(Arc::clone(&tasks.level));
 		tasks.wake_up_level();
 		while core.level_attempts.load(Ordering::SeqCst) == 0 {
 			tokio::task::yield_now().await;

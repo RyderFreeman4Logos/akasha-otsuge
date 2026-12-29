@@ -1258,7 +1258,7 @@ impl CommitPipeline {
 		// failed sync fails the group before the WAL has been touched.
 		if let Some(vlog_inst) = vlog {
 			if sync {
-				vlog_inst.sync()?;
+				vlog_inst.sync_dirty()?;
 			} else {
 				vlog_inst.flush()?;
 			}
