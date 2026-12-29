@@ -574,10 +574,13 @@ async fn exchange(
             return Err(Error("PROTOCOL_VERSION"));
         }
         if greeting["error"]["code"] == "RESOURCE_BUSY" {
-            return Ok((
-                stream,
-                response(Some(&request.request_id), Err(Error("RESOURCE_BUSY"))),
-            ));
+            let mut reply = response(Some(&request.request_id), Err(Error("RESOURCE_BUSY")));
+            if let Some(reason @ ("client_limit" | "slot_timeout" | "service_transition")) =
+                greeting["error"]["admission"].as_str()
+            {
+                reply["error"]["admission"] = json!(reason);
+            }
+            return Ok((stream, reply));
         }
         write(&mut stream, request).await?;
         *request_sent = true;

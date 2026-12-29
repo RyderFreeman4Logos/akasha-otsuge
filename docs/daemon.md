@@ -87,8 +87,11 @@ Each frame is a four-byte unsigned big-endian byte length followed by UTF-8 JSON
 The server first sends `protocol_version`, `capabilities`, and
 `max_message_bytes` (2 MiB). The daemon accepts up to 100 client connections.
 Sixteen can exchange frames concurrently. Other clients wait up to one second
-for a slot before the daemon reads a frame. A full pool, an expired wait or a
-storage reopen returns `RESOURCE_BUSY` in the greeting. The ten-second
+for a slot before the daemon reads a frame. A busy greeting carries
+`RESOURCE_BUSY` and an optional `error.admission` field. The values
+`client_limit`, `slot_timeout` and `service_transition` identify a full connection
+pool, an expired slot wait and a service transition such as storage reopen.
+These refusals happen before the daemon reads the request. The ten-second
 management exchange timeout includes the wait. At most 16 mutation operations can
 remain owned, including requests whose clients disconnected; excess work returns
 `RESOURCE_BUSY`. Long jobs return durable handles;

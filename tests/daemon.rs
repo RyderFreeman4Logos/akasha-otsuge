@@ -602,7 +602,10 @@ fn private_daemon_lifecycle_and_bounded_versioned_protocol() {
         "{}",
         String::from_utf8_lossy(&busy.stderr)
     );
-    assert!(String::from_utf8_lossy(&busy.stderr).contains("RESOURCE_BUSY"));
+    let busy: Value = serde_json::from_slice(&busy.stderr).unwrap();
+    assert_eq!(busy["error"]["code"], "RESOURCE_BUSY");
+    assert_eq!(busy["error"]["retry_when"], "capacity_available");
+    assert_eq!(busy["error"]["admission"], "slot_timeout");
     let mut waiting = daemon.connect();
     waiting
         .set_read_timeout(Some(Duration::from_millis(100)))
