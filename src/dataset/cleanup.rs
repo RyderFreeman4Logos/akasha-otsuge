@@ -292,6 +292,31 @@ fn remove_prefix(path: &Path, prefix: &Path) -> Path {
     Path::from_iter(relative_parts.unwrap())
 }
 
+// A flat directory of retained files needs no per-file timestamps or sizes.
+async fn all_data_retained(dir: &str, retained: &HashSet<Path>) -> std::io::Result<bool> {
+    if !tokio::fs::symlink_metadata(dir).await?.is_dir() {
+        return Ok(false);
+    }
+    let mut entries = tokio::fs::read_dir(dir).await?;
+    while let Some(entry) = entries.next_entry().await? {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            return Ok(false);
+        };
+        if !name.ends_with(".lance") || !entry.file_type().await?.is_file() {
+            return Ok(false);
+        }
+        // The filesystem name is already literal. Joining a string would escape it again.
+        let Ok(part) = object_store::path::PathPart::parse(name) else {
+            return Ok(false);
+        };
+        if !retained.contains(&Path::from(super::DATA_DIR).join(part)) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 #[derive(Clone, Debug)]
 struct CleanupTask<'a> {
     dataset: &'a Dataset,
@@ -334,6 +359,41 @@ struct CleanupInspection {
 }
 
 impl CleanupInspection {
+    async fn retains_local_data(&self, dataset: &Dataset) -> bool {
+        let retained = &self.referenced_files.data_paths;
+        if !cfg!(target_os = "linux")
+            || !dataset.session.local_data_cleanup
+            || !dataset.object_store.has_direct_local_paths()
+            || !self.verified_files.data_paths.is_subset(retained)
+        {
+            return false;
+        }
+        let params = dataset.store_params.as_deref().cloned().unwrap_or_default();
+        #[allow(deprecated)]
+        if params.object_store_wrapper.is_some() || params.object_store.is_some() {
+            return false;
+        }
+        // with_object_store can replace the binding without updating store_params.
+        let Ok((store, base)) = ObjectStore::from_uri_and_params(
+            dataset.session.store_registry(),
+            &dataset.uri,
+            &params,
+        )
+        .await
+        else {
+            return false;
+        };
+        if base != dataset.base || !std::sync::Arc::ptr_eq(&store, &dataset.object_store) {
+            return false;
+        }
+        all_data_retained(
+            &lance_io::local::to_local_path(&dataset.data_dir()),
+            retained,
+        )
+        .await
+        .unwrap_or(false)
+    }
+
     /// Cutoff for `read_dir_all(..., unmodified_since)`.
     ///
     /// Listing only files with `last_modified <= earliest_retained` is valid
@@ -766,10 +826,18 @@ impl<'a> CleanupTask<'a> {
         } else {
             unmodified_since.map(|cutoff| cutoff.max(verification_threshold))
         };
+        let data_files = stream::once(async {
+            if inspection.retains_local_data(self.dataset).await {
+                return stream::empty().boxed();
+            }
+            build_listing_stream(self.dataset.data_dir(), data_unmodified_since)
+        })
+        .flatten()
+        .boxed();
         let streams = vec![
             build_listing_stream(self.dataset.versions_dir(), unmodified_since),
             build_listing_stream(self.dataset.transactions_dir(), unmodified_since),
-            build_listing_stream(self.dataset.data_dir(), data_unmodified_since),
+            data_files,
             // Index UUIDs from manifests being removed are proof that their files are
             // safe to delete. Scan every index artifact while that proof is available;
             // a retained-manifest cutoff can otherwise skip newer artifacts and lose
@@ -2270,6 +2338,84 @@ mod tests {
             vec![Ok(batch)].into_iter(),
             schema,
         ))
+    }
+
+    #[tokio::test]
+    async fn local_data_shortcut_requires_exact_retained_regular_files() {
+        let root = TempStrDir::default();
+        let dir = std::path::Path::new(root.as_str());
+        let keep = HashSet::from([
+            Path::from("data/live.lance"),
+            Path::parse("data/x%231.lance").unwrap(),
+        ]);
+        let check = || all_data_retained(root.as_str(), &keep);
+        std::fs::write(dir.join("live.lance"), []).unwrap();
+        assert!(check().await.unwrap());
+        for name in ["orphan.lance", "x#1.lance", "other.blob"] {
+            std::fs::write(dir.join(name), []).unwrap();
+            assert!(!check().await.unwrap());
+            std::fs::remove_file(dir.join(name)).unwrap();
+        }
+        let extra = dir.join("x%231.lance");
+        std::fs::write(&extra, []).unwrap();
+        assert!(check().await.unwrap());
+        std::fs::remove_file(&extra).unwrap();
+        std::fs::create_dir(&extra).unwrap();
+        assert!(!check().await.unwrap());
+        #[cfg(unix)]
+        {
+            std::fs::remove_dir(&extra).unwrap();
+            assert!(
+                all_data_retained(extra.to_str().unwrap(), &keep)
+                    .await
+                    .is_err()
+            );
+            std::os::unix::fs::symlink("live.lance", &extra).unwrap();
+            assert!(!check().await.unwrap());
+            std::fs::remove_file(&extra).unwrap();
+            let empty = TempStrDir::default();
+            std::os::unix::fs::symlink(empty.as_str(), &extra).unwrap();
+            assert!(
+                !all_data_retained(extra.to_str().unwrap(), &keep)
+                    .await
+                    .unwrap()
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn local_cleanup_requires_the_original_plain_store_and_preserves_orphan_gc() {
+        use crate::{dataset::InsertBuilder, session::Session};
+
+        let dir = TempStrDir::default();
+        let batch = arrow_array::record_batch!(("i", Int32, [1, 2, 3])).unwrap();
+        let plain = InsertBuilder::new(dir.as_str())
+            .execute(vec![batch])
+            .await
+            .unwrap();
+        let dataset = DatasetBuilder::from_uri(dir.as_str())
+            .with_session(Arc::new(Session::default().with_local_data_cleanup()))
+            .load()
+            .await
+            .unwrap();
+        let task = CleanupTask::new(&dataset, CleanupPolicy::default(), CleanupAction::Execute);
+        let inspection = task.process_manifests(&HashSet::new()).await.unwrap();
+        assert!(!inspection.retains_local_data(&plain).await);
+        assert!(inspection.retains_local_data(&dataset).await);
+        let rebound = dataset.with_object_store(plain.object_store.clone(), None);
+        assert!(!inspection.retains_local_data(&rebound).await);
+
+        let path = std::path::Path::new(dir.as_str()).join("data/orphan.lance");
+        std::fs::write(&path, []).unwrap();
+        assert!(!inspection.retains_local_data(&dataset).await);
+        let stats = dataset
+            .cleanup_old_versions(TimeDelta::zero(), Some(true), None)
+            .await
+            .unwrap();
+        assert_eq!(stats.data_files_removed, 1);
+        assert!(!path.try_exists().unwrap());
+        assert_eq!(dataset.count_rows(None).await.unwrap(), 3);
     }
 
     #[tokio::test]

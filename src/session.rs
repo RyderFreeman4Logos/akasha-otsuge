@@ -74,6 +74,8 @@ pub struct Session {
     store_registry: Arc<ObjectStoreRegistry>,
 
     spill_store: Arc<dyn SpillStore>,
+
+    pub(crate) local_data_cleanup: bool,
 }
 
 impl DeepSizeOf for Session {
@@ -138,6 +140,7 @@ impl Session {
             index_extensions: HashMap::new(),
             store_registry,
             spill_store: Arc::new(LocalSpillStore::default()),
+            local_data_cleanup: false,
         }
     }
 
@@ -159,6 +162,7 @@ impl Session {
             index_extensions: HashMap::new(),
             store_registry,
             spill_store: Arc::new(LocalSpillStore::default()),
+            local_data_cleanup: false,
         }
     }
 
@@ -176,6 +180,14 @@ impl Session {
     /// ```
     pub fn with_spill_store(mut self, store: Arc<dyn SpillStore>) -> Self {
         self.spill_store = store;
+        self
+    }
+
+    /// Allow cleanup to check retained data file names directly on Linux.
+    /// Only enable this when local stores in this session use the default filesystem
+    /// provider and no custom mapping or listing behavior.
+    pub fn with_local_data_cleanup(mut self) -> Self {
+        self.local_data_cleanup = true;
         self
     }
 
@@ -238,6 +250,7 @@ impl Session {
             index_extensions: HashMap::new(),
             store_registry,
             spill_store: Arc::new(LocalSpillStore::default()),
+            local_data_cleanup: false,
         }
     }
 
