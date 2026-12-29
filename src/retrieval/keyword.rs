@@ -22,6 +22,7 @@ use lance_index::{
 };
 use lance_io::object_store::ObjectStore;
 use lance_select::{NullableRowAddrMask, RowAddrMask, RowAddrTreeMap, RowSetOps};
+use sha2::{Digest, Sha256};
 
 struct StatsKey(String);
 
@@ -42,9 +43,32 @@ impl CacheKey for StatsKey {
 struct SegmentStats {
     store: std::sync::Weak<ObjectStore>,
     rows: Box<[Counts]>,
+    indexed: Option<IndexedScores>,
 }
 
-#[derive(Clone)]
+// Only the indexed branch uses fixed corpus statistics. The flat tail is
+// always scored separately on the current snapshot, including new matches.
+struct IndexedScores {
+    version: u64,
+    missing: usize,
+    binding: [u8; 32],
+    hits: Box<[(u64, f32)]>,
+}
+
+struct MaskDigest(Sha256);
+
+impl std::io::Write for MaskDigest {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.update(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[derive(Clone, PartialEq)]
 struct Counts {
     segment: u128,
     total_tokens: u64,
@@ -57,6 +81,10 @@ impl DeepSizeOf for SegmentStats {
         size_of::<ObjectStore>()
             + 2 * size_of::<usize>()
             + size_of_val(&*self.rows)
+            + self
+                .indexed
+                .as_ref()
+                .map_or(0, |prefix| size_of_val(&*prefix.hits))
             + self
                 .rows
                 .iter()
@@ -449,19 +477,6 @@ pub(super) async fn segmented(
                 .ok_or_else(|| error("INDEX_CORRUPT"))?;
         }
     }
-    if !retained.is_empty()
-        && let Some((stats_key, objects)) = binding
-    {
-        search_cache
-            .insert_with_key(
-                &stats_key,
-                Arc::new(SegmentStats {
-                    store: objects,
-                    rows: retained.into_boxed_slice(),
-                }),
-            )
-            .await;
-    }
     let mut filter = DatasetPreFilter::new(
         dataset.clone(),
         &body,
@@ -473,6 +488,39 @@ pub(super) async fn segmented(
     let filter = Arc::new(filter);
     filter.wait_for_ready().await.map_err(index_error)?;
     let mut best = Vec::new();
+    let version = dataset.version().version;
+    let missing = missing_body.len();
+    // The stats key binds the store and term set. Also bind the exact ordered
+    // query, scope, limit, scoring segments and current live row addresses.
+    let indexed = if wide
+        && retained.len() == body.len()
+        && !dataset.manifest().uses_stable_row_ids()
+        && let RowAddrMask::AllowList(rows) = filter.mask().as_ref()
+    {
+        let mut digest = MaskDigest(Sha256::new());
+        digest.0.update(key.0.as_bytes());
+        digest.0.update(matching.len().to_le_bytes());
+        for (segment, _) in &matching {
+            digest.0.update(segment.uuid.as_bytes());
+        }
+        rows.serialize_into(&mut digest).map_err(index_error)?;
+        let binding = digest.0.finalize().into();
+        if let Some(stats) = &previous
+            && stats.rows.as_ref() == retained
+            && let Some(saved) = &stats.indexed
+            && saved.version < version
+            && saved.missing < missing
+            && saved.binding == binding
+        {
+            best.extend(saved.hits.iter().map(|&(id, score)| {
+                lance_index::scalar::inverted::builder::ScoredDoc::new(id, score)
+            }));
+            matching.clear();
+        }
+        Some(binding)
+    } else {
+        None
+    };
     for (segment, mut read) in matching {
         let (store, segment_cache) = body_store(&dataset, segment, &cache).await?;
         // Resolve ordered IDs only while scoring this segment. Its plan drops
@@ -560,6 +608,25 @@ pub(super) async fn segmented(
         best.extend(docs);
         best.sort_by_key(|doc| std::cmp::Reverse(doc.score));
         best.truncate(limit);
+    }
+    if !retained.is_empty()
+        && let Some((stats_key, objects)) = binding
+    {
+        search_cache
+            .insert_with_key(
+                &stats_key,
+                Arc::new(SegmentStats {
+                    store: objects,
+                    rows: retained.into_boxed_slice(),
+                    indexed: indexed.map(|binding| IndexedScores {
+                        version,
+                        missing,
+                        binding,
+                        hits: best.iter().map(|doc| (doc.row_id, doc.score.0)).collect(),
+                    }),
+                }),
+            )
+            .await;
     }
     if let Some(tokenizer) = tail_tokenizer {
         let scan = tail::scan(&dataset, missing_body, scope, "body")?;

@@ -3912,6 +3912,9 @@ async fn cold_scoped_keyword_matches_native_global_bm25_across_segments() {
         ..scope()
     };
     assert!(index.keyword(query, &none, 20).await.unwrap().is_empty());
+    // These two wide queries share the statistics key, but not the ranking key.
+    let prior = index.keyword(&changed_order, &own, 61).await.unwrap();
+    assert_eq!(prior.len(), 61);
     append_lexical_texts(
         &index,
         3072..3073,
@@ -3919,6 +3922,12 @@ async fn cold_scoped_keyword_matches_native_global_bm25_across_segments() {
         ["unindexedtoken".into()].into_iter(),
     )
     .await;
+    #[cfg(target_os = "linux")]
+    let readers = body_reader_counts(&index, &fixture.0, b"_invert.lance").await;
+    let ordered = index.keyword(&oversized, &own, 61).await.unwrap();
+    #[cfg(target_os = "linux")]
+    assert_eq!(readers(), (5, 5, 6), "reused scores across token orders");
+    assert_native_bm25(&index, &oversized, &key, &ordered).await;
     drop(index);
     let index = Index::open(&config, &store).await.unwrap();
     #[cfg(target_os = "linux")]
@@ -3932,6 +3941,7 @@ async fn cold_scoped_keyword_matches_native_global_bm25_across_segments() {
     );
     #[cfg(target_os = "linux")]
     assert!(verify_readers() > 0);
+    let before_tail = index.keyword(&oversized, &own, 65).await.unwrap();
     let range = 3073..3230;
     let texts = range.clone().map(|n| {
         let text = match n % 5 {
@@ -3944,6 +3954,19 @@ async fn cold_scoped_keyword_matches_native_global_bm25_across_segments() {
         format!("{text}{}", " alder".repeat((n / 5 % 4) as usize))
     });
     append_lexical_texts(&index, range, &own, texts).await;
+    #[cfg(target_os = "linux")]
+    let readers = body_reader_counts(&index, &fixture.0, b"_invert.lance").await;
+    let with_tail = index.keyword(&oversized, &own, 65).await.unwrap();
+    #[cfg(target_os = "linux")]
+    assert_eq!(readers(), (0, 0, 6), "rescored an unchanged indexed prefix");
+    assert!(with_tail.iter().any(|(_, rev)| *rev >= 3073));
+    let removed = with_tail
+        .iter()
+        .find(|row| before_tail.contains(row))
+        .unwrap();
+    let cold = Index::open(&config, &store).await.unwrap();
+    assert_eq!(cold.keyword(&oversized, &own, 65).await.unwrap(), with_tail);
+    drop(cold);
     append_lexical_texts(
         &index,
         3230..3240,
@@ -3953,9 +3976,21 @@ async fn cold_scoped_keyword_matches_native_global_bm25_across_segments() {
     .await;
     index
         .table
-        .delete("revision = 3073 OR revision = 3081")
+        .delete(&format!(
+            "revision = 3073 OR revision = 3081 OR revision = {}",
+            removed.1
+        ))
         .await
         .unwrap();
+    #[cfg(target_os = "linux")]
+    let readers = body_reader_counts(&index, &fixture.0, b"_invert.lance").await;
+    let fresh = index.keyword(&oversized, &own, 65).await.unwrap();
+    #[cfg(target_os = "linux")]
+    assert_eq!(readers(), (5, 5, 6), "ignored a changed deletion mask");
+    assert!(!fresh.contains(removed));
+    let cold = Index::open(&config, &store).await.unwrap();
+    assert_eq!(cold.keyword(&oversized, &own, 65).await.unwrap(), fresh);
+    drop(cold);
     #[cfg(target_os = "linux")]
     let tail_reads = {
         let dataset = index.table.dataset().unwrap().get().await.unwrap();
