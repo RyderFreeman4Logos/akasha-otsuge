@@ -1897,6 +1897,43 @@ async fn maintenance_keeps_unindexed_reads_and_authority_progress() {
     store.close().await.unwrap();
 }
 
+#[tokio::test]
+async fn final_prune_rechecks_untracked_files_without_a_version_change() {
+    let fixture = Fixture::new();
+    let config = fixture.config();
+    let store = Storage::open(&config).await.unwrap();
+    let index = Index::open(&config, &store).await.unwrap();
+    append_lexical_fragment(&index, 1, &scope()).await;
+    let mut pruned = [None, None];
+    let version = index.table.version().await.unwrap();
+    let mut sweep = async || {
+        index
+            .prune_versions(None, &mut pruned, true, &|| Ok(()))
+            .await
+            .unwrap()
+    };
+    sweep().await;
+    let orphan = fixture
+        .0
+        .join("data/search")
+        .join(format!("{}.lance/data/orphan.lance", index.table.name()));
+    std::fs::write(&orphan, []).unwrap();
+    sweep().await;
+    assert!(orphan.is_file());
+    std::fs::File::options()
+        .write(true)
+        .open(&orphan)
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(8 * 86400))
+        .unwrap();
+    sweep().await;
+    assert!(!orphan.try_exists().unwrap());
+    assert_eq!(pruned[0], Some((index.table.name().to_owned(), version)));
+    assert_eq!(index.table.count_rows(None).await.unwrap(), 1);
+    drop(index);
+    store.close().await.unwrap();
+}
+
 #[test]
 fn incomplete_prune_preserves_the_last_successful_version() {
     use lance::dataset::cleanup::RemovalStats;

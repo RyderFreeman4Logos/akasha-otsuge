@@ -6,8 +6,10 @@ import contextlib
 import hashlib
 import itertools
 import json
+import math
 import os
 import pathlib
+import re
 import shutil
 import subprocess
 import tempfile
@@ -65,6 +67,36 @@ def check_baseline(args):
     return previous
 
 
+def read_baseline(args):
+    def valid_digest(value):
+        return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value)
+
+    previous = check_baseline(args)
+    seed = json.loads((previous / "seed.json").read_text())
+    require(isinstance(seed, dict) and type(seed.get("rows")) is int and seed["rows"] == args.rows
+            and type(seed.get("vectors")) is int and 0 <= seed["vectors"] <= args.rows
+            and type(seed.get("indexed_text_bytes")) is int and seed["indexed_text_bytes"] >= 0
+            and valid_digest(seed.get("acknowledgements_sha256")),
+            "invalid baseline seed receipt")
+    receipt = previous / "baseline/result.json"
+    raw = receipt.read_bytes()
+    result = json.loads(raw)
+    require(isinstance(result, dict), "invalid baseline result receipt")
+    witnesses = result.get("reopened_scope_witnesses")
+    ratio = result.get("write_bytes_per_logical_byte")
+    require(type(result.get("rows")) is int and result["rows"] == args.rows
+            and type(result.get("vectors")) is int and result["vectors"] == seed["vectors"]
+            and valid_digest(result.get("pair_multiset_sha256"))
+            and type(ratio) in (int, float) and 0 <= ratio < math.inf
+            and isinstance(witnesses, list) and len(witnesses) == 8
+            and all(isinstance(w, dict) and isinstance(w.get("partition"), str)
+                    and isinstance(w.get("id"), str) and w["id"]
+                    and type(w.get("revision")) is int and w["revision"] > 0 for w in witnesses)
+            and {w["partition"] for w in witnesses} == {f"p{i}" for i in range(8)},
+            "invalid baseline result receipt")
+    return seed, result, {"receipt": str(receipt), "sha256": hashlib.sha256(raw).hexdigest()}
+
+
 def prepare(args):
     inventory = json.loads(pathlib.Path(__file__).with_name("sources.json").read_text())["sources"][0]
     sources = []
@@ -83,7 +115,7 @@ def prepare(args):
                     "repository": inventory["repository"], "revision": inventory["revision"], "sources": sources}
     publish(args.output / "inputs.json", manifest)
     if args.reuse_baseline:
-        check_baseline(args)
+        read_baseline(args)
     binding = args.output / "binding.json"
     publish(binding, {"source_manifest_sha256": sha(args.output / "inputs.json"), "observed_time_ms": 1})
     seed = args.output / "seed"
@@ -384,17 +416,16 @@ def main():
             results = {}
             if args.reuse_baseline:
                 # Recheck the external baseline after the potentially long seed build.
-                previous = check_baseline(args)
-                prior_seed = json.loads((previous / "seed.json").read_text())
+                prior_seed, baseline, provenance = read_baseline(args)
                 seed = json.loads((args.output / "seed.json").read_text())
                 require(all(prior_seed[key] == seed[key] for key in ("acknowledgements_sha256", "rows", "vectors",
                                                                      "indexed_text_bytes")), "different closed seed")
-                receipt = previous / "baseline/result.json"
-                baseline = results["baseline"] = json.loads(receipt.read_text())
-                require(len(baseline["reopened_scope_witnesses"]) == 8
-                        and baseline["pair_multiset_sha256"] == hashlib.sha256(b"".join(sorted(pairs.elements()))).hexdigest(),
+                require(baseline["pair_multiset_sha256"] == hashlib.sha256(b"".join(sorted(pairs.elements()))).hexdigest()
+                        and all((w["id"], w["revision"]) == witnesses[w["partition"]][1:]
+                                for w in baseline["reopened_scope_witnesses"]),
                         "missing baseline recovery witnesses")
-                publish(args.output / "reused-baseline.json", {"receipt": str(receipt), "sha256": sha(receipt)})
+                results["baseline"] = baseline
+                publish(args.output / "reused-baseline.json", provenance)
             labels = ("candidate", "baseline") if args.first == "candidate" else ("baseline", "candidate")
             for label in labels:
                 if label not in results:

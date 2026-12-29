@@ -37,6 +37,13 @@ prepared hashes. A shard manifest explicitly says indexes and the full acceptanc
 have not run. FineWeb conversion, global corpus deduplication, full lexical/vector
 coverage and the historical oracle are still required before the scale gate.
 
+The converter handles SIGTERM at batch and publication boundaries. Before
+publication finishes, it removes its temporary directory and rolls back links
+that still point to its own files. Allow the current I/O to return. If a link
+cannot be removed, the converter reports its path on stderr and exits with
+status 1. A forced kill or power loss can leave a partial output. Check for
+both files and verify the recorded hash before reuse.
+
 Downloads use immutable `resolve/REVISION/PATH` URLs from this inventory, verify
 size and SHA-256 before renaming a `.part` file, and reserve at least 30 GiB of
 filesystem free space. Never count compressed Parquet bytes as original UTF-8

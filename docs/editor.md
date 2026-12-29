@@ -42,9 +42,21 @@ a new patch against the current head, preserving all earlier revisions.
 
 ## Apply a correction from the current conversation
 
-Capture the user's correction in its own native turn. Call `akasha_current_turn({})` in Pi or Hermes, `mcp__akasha-otsuge__current_turn({})` in Claude Code, or `akasha-otsuge current-turn` via the Codex hook. Use the returned `invocation_id`. An earlier capture continues to identify its original turn.
+Use the `memory_id` and current `revision` from the Grill choice or a fresh
+[recall](#use-the-corrected-decision-in-later-work). Supply the complete revised
+claim, preserving any parts the user left unchanged.
 
-Get the target's `memory_id` and `revision` from the Grill choice or from a fresh `decision recall`. Supply the complete revised claim. For example, preserve the existing application-client format when the user changes the operations spreadsheet:
+In the user's correction turn, call `akasha_decision` in Pi or Hermes, or
+`mcp__akasha-otsuge__decision` in Claude Code. The action captures the
+correction directly.
+
+```json
+{"action":"correct","memory_id":"report-format","revision":42,"claim":"Use TSV for the operations spreadsheet and JSON for application clients."}
+```
+
+In Codex, run `akasha-otsuge current-turn` via the installed hook in the
+correction turn. Use the returned `invocation_id` as `TURN_ID` in the regular
+shell. An earlier capture still identifies its original turn.
 
 ```sh
 akasha-otsuge decision correct TURN_ID MEMORY_ID --revision 42 \
@@ -70,6 +82,11 @@ key if that repair also fails.
 For a shared Grill correction, pass `action: "correct"`, the new `claim` and the complete `grill_group` from `grill answers` to the decision tool. The group supplies each target’s ID and expected revision. Each target keeps its own evidence and qualifiers unless the correction replaces those qualifiers. The CLI can take the group directly. [Correct a resolved question](grill.md#correct-a-resolved-question)
 
 ### Use the corrected decision in later work
+
+After compaction or in a new session, recall the current revision before
+applying a remembered decision. In Pi, Hermes or Claude Code, use the same
+decision tool with `{"action":"recall","project":"cache-reports","query":"spreadsheet export format"}`.
+For the CLI, use a fresh key.
 
 ```sh
 akasha-otsuge decision recall 'spreadsheet export format' --project cache-reports --idempotency-key lookup-43

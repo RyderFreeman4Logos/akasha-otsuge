@@ -9,10 +9,27 @@ impl Capture<'_> {
         reference: &EventRef,
         at: u64,
     ) -> Result<Option<EventView>> {
+        Self::event_with(binding, reference, |key| self.storage.at(key, at))
+    }
+
+    pub(super) fn current_event(
+        &self,
+        binding: &CaptureBinding,
+        reference: &EventRef,
+    ) -> Result<Option<EventView>> {
+        let point = self.storage.latest_read_point()?;
+        Self::event_with(binding, reference, |key| point.get(key))
+    }
+
+    fn event_with(
+        binding: &CaptureBinding,
+        reference: &EventRef,
+        read: impl FnOnce(&RecordKey) -> Result<Option<crate::storage::Revision>>,
+    ) -> Result<Option<EventView>> {
         if !valid_ref(reference) {
             return Err(error("INVALID_CAPTURE_EVENT"));
         }
-        let Some(revision) = self.storage.at(&event_key(reference)?, at)? else {
+        let Some(revision) = read(&event_key(reference)?)? else {
             return Ok(None);
         };
         let event: EventRecord = serde_json::from_str(&revision.content)?;

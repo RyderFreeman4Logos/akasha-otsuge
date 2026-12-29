@@ -64,11 +64,10 @@ or mixed attachment returns an error.
 
 ## Start a Grill or correct a working decision
 
-In Pi or Hermes, call `akasha_decision`. In Claude Code, call
-`mcp__akasha-otsuge__decision`. Both actions use the original user message
-from the native call in which the action runs. The `grillme` action starts
-an unattended Grill. The `correct` action requires the existing decision
-and its expected revision.
+Call `akasha_decision` in Pi or Hermes, or `mcp__akasha-otsuge__decision` in
+Claude Code. Each action reads the original user turn directly. Skip the
+separate `current_turn` call. Use `grillme` to start an unattended Grill or
+`correct` with the existing decision and its expected revision.
 
 ```json
 {"action":"grillme","project":"reports"}
@@ -80,18 +79,27 @@ and its expected revision.
 
 For `grillme`, the current user turn supplies the sources and the default question. Pass `query` to ask a specific design question about those sources.
 
-To recover an existing choice for an implementation task, use the same native tool.
+To recover a current decision after compaction or in a new task, use the same tool.
 
 ```json
 {"action":"recall","project":"reports","query":"report format"}
 ```
 
-Recall returns the grant-checked decision or a pending job with a command for checking it. The other actions return the Grill job or the correction receipt. A correction waits briefly for the updated decision to be indexed. A succeeded sync is ready for recall. If `sync_pending` is true, run the returned `resume_command` argument list to wait for the same revision and sync job. A failed sync includes `sync_error`. Read the candidates
-with `akasha-otsuge grill answers JOB_ID`. In a later task, use
-`akasha-otsuge decision recall QUERY --project PROJECT --idempotency-key ID`
-to retrieve current decisions. Apply an active choice when its scope and conditions fit the task. A later correction can supersede the initial Grill recommendation. When original evidence matters, the recall result gives exact source IDs, revisions and byte ranges.
+- `grillme` returns a job ID. Run its `resume_command` (`akasha-otsuge grill answers JOB_ID`)
+  to compare both recommendations before [choosing a decision](grill.md#record-an-agents-working-decision).
+- `correct` returns a receipt after a brief wait for index sync. A successful
+  sync is ready for recall. If `sync_pending` is true, run the returned
+  `resume_command` argument list to check the same revision and sync job.
+  A failed sync includes `sync_error`.
+- `recall` returns current decisions checked against the live grant, or a
+  pending job with a command for checking it. A correction can supersede a
+  Grill recommendation. Apply an active choice where its scope and conditions
+  fit. The result gives exact source IDs, revisions and byte ranges.
 
-For a checkout with a search scope file, `akasha-otsuge decision recall QUERY --scope scope.json --idempotency-key ID` reads its project and any branch or session restrictions in one call.
+If compaction prevents binding a native call to a user turn, use CLI recall
+from an authorized shell. Run `akasha-otsuge decision recall QUERY --project PROJECT --idempotency-key NEW_KEY`
+with a fresh key. If the checkout supplies a search scope file, use `--scope scope.json`
+in place of `--project PROJECT` to preserve its branch and session restrictions.
 
 In Codex, run `akasha-otsuge current-turn`, then pass its invocation ID to
 `akasha-otsuge grill start` or `akasha-otsuge decision correct` in the

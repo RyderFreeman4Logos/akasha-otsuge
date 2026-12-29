@@ -42,14 +42,30 @@ See the [review policy](review.md#policy-and-applicability).
 
 ## Start from the current request
 
-Call `akasha_current_turn({})` in Pi or Hermes, `mcp__akasha-otsuge__current_turn({})` in Claude Code, or `akasha-otsuge current-turn` through the installed Codex hook. Use the returned `invocation_id` as `TURN_ID`. The daemon reads the original user message and its verified source spans. A later correction starts with a new capture in that user's turn.
+In the user's turn, call `akasha_decision` in Pi or Hermes, or
+`mcp__akasha-otsuge__decision` in Claude Code. The action captures the original
+message and verified source spans. It uses that message as the question unless
+you supply `query`.
+
+```json
+{"action":"grillme","project":"cache-reports"}
+```
+
+In Codex, run `akasha-otsuge current-turn` through the installed hook. Use the
+returned `invocation_id` as `TURN_ID` in the regular shell. Add `--question` to
+focus the discussion.
 
 ```sh
 akasha-otsuge grill start TURN_ID --project cache-reports --idempotency-key design-42
 akasha-otsuge grill answers design-42
 ```
 
-The first command starts the discussion and returns its job ID. Both this command and the native `grillme` action include the second command as an argument list in `resume_command`. Run it to wait for the latest expert and reviewer answers, question IDs, citations, conditions and objections. The agent can supply an explicit `--question` to focus the discussion. The daemon checks the bound scope, each original and the grant. For explicit original ranges, `grill run PLAN_JSON --idempotency-key ID` accepts 1–8 spans totaling up to 12 KiB and a question up to 4,096 UTF-8 bytes.
+Both `grillme` and `grill start` return a job ID and the `grill answers` argument
+list in `resume_command`. Run it to wait for the latest expert and reviewer answers,
+question IDs, citations, conditions and objections. Use your job ID wherever the examples
+show `design-42`. The daemon checks the bound scope, each original and the grant.
+For explicit original ranges, `grill run PLAN_JSON --idempotency-key ID` accepts
+1–8 spans totaling up to 12 KiB and a question up to 4,096 UTF-8 bytes.
 
 Use `job cancel JOB_ID` to stop an active discussion. To continue a terminal discussion with a saved checkpoint, run `grill resume JOB_ID --idempotency-key NEW_KEY`. If cancellation came before the first checkpoint, start again with the original inputs and a new key.
 
@@ -126,9 +142,9 @@ usual domain restrictions. Manual and policy modes put this decision in review.
 
 The same key and input replay the original selection. A competing selection
 for the same scoped question and original inputs conflicts, including after
-`grill resume`. Subsequent corrections use `decision correct`
-on the returned ID with its current revision and the correction's original
-source. See [Apply a correction from the current conversation](editor.md#apply-a-correction-from-the-current-conversation).
+`grill resume`. In the user's correction turn, use `correct` or `decision correct`
+with the returned ID and its current revision. See
+[Apply a correction from the current conversation](editor.md#apply-a-correction-from-the-current-conversation).
 The correction schedules index sync for later searches. Its receipt includes the new revision and sync state. [Search and index progress](retrieval.md)
 
 ### Correct a resolved question
@@ -137,9 +153,10 @@ Automatic policy can adopt the expert and reviewer decisions for a resolved
 question. In `grill answers JOB_ID`, `correction_groups` lists the two roles'
 current claims, IDs and revisions. A group includes an active working choice
 for the same question and original inputs, including one made before
-`grill resume`. Review the listed decisions. To apply the same user correction
-to all of them, use `--correction-group` to output just the named group as JSON.
-Pass that group to the correction command.
+`grill resume`. Review the listed decisions. To correct all of them together,
+pass the complete group as `grill_group` to the native `correct` action.
+For the CLI, capture a fresh `TURN_ID` in the correction turn.
+`--correction-group` outputs just the named group as JSON.
 
 ```sh
 group=$(akasha-otsuge grill answers design-42 --correction-group format) &&

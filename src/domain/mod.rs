@@ -448,13 +448,21 @@ impl<'a> Domain<'a> {
     }
 
     pub fn source(&self, event_id: &str, revision: u64) -> Result<SourceRecord> {
+        Self::source_with(event_id, revision, |key, seq| {
+            self.storage.revision(key, seq)
+        })
+    }
+
+    fn source_with(
+        event_id: &str,
+        revision: u64,
+        read: impl FnOnce(&RecordKey, u64) -> Result<Option<Revision>>,
+    ) -> Result<SourceRecord> {
         if !id(event_id) || revision == 0 {
             return Err(error("INVALID_EVIDENCE"));
         }
-        let stored = self
-            .storage
-            .revision(&source_key(event_id), revision)?
-            .ok_or_else(|| error("INVALID_EVIDENCE"))?;
+        let stored =
+            read(&source_key(event_id), revision)?.ok_or_else(|| error("INVALID_EVIDENCE"))?;
         let source: SourceRecord = serde_json::from_str(&stored.content)?;
         if source.schema_version != 1
             || source.payload.event_id != event_id
@@ -468,7 +476,14 @@ impl<'a> Domain<'a> {
     }
 
     pub(crate) fn span(&self, span: &SourceSpan) -> Result<SourceRecord> {
-        let source = self.source(&span.event_id, span.revision)?;
+        Self::span_with(span, |key, seq| self.storage.revision(key, seq))
+    }
+
+    fn span_with(
+        span: &SourceSpan,
+        read: impl FnOnce(&RecordKey, u64) -> Result<Option<Revision>>,
+    ) -> Result<SourceRecord> {
+        let source = Self::source_with(&span.event_id, span.revision, read)?;
         if span.content_sha256 != source.content_sha256
             || span.start >= span.end
             || source.payload.text.get(span.start..span.end).is_none()

@@ -316,13 +316,12 @@ impl Capture<'_> {
             let mut next_checkpoint = checkpoint.clone();
             next_checkpoint.cursor = serde_json::to_string(&next)?;
             let duplicate = if let Some(frame) = &frame {
-                self.event(
+                self.current_event(
                     binding,
                     &EventRef {
                         source: binding.source.clone(),
                         event_id: frame.event.event_id.clone(),
                     },
-                    self.storage.sequence()?,
                 )?
                 .is_some()
             } else {

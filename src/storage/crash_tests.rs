@@ -8,6 +8,10 @@ use crate::config::{Paths, resolve};
 mod incremental;
 pub(crate) mod native_open;
 
+tokio::task_local! {
+    pub(crate) static TRANSACTION_BEGINS: std::cell::Cell<usize>;
+}
+
 pub(crate) fn checkpoint(phase: &str) {
     if std::env::var("AKASHA_TEST_CRASH_PHASE").as_deref() != Ok(phase) {
         return;
@@ -1157,6 +1161,41 @@ fn capture_input() -> (
         },
     };
     (binding, event, ingress, advance)
+}
+
+#[tokio::test]
+async fn single_frame_capture_reads_each_current_event_in_one_snapshot() {
+    use crate::capture::{Capture, CaptureFrame, EventKind, Visibility, encode_hex};
+    let root = std::env::temp_dir().join(format!("akasha-event-point-{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    let _fixture = OwnedFixture(root.clone());
+    let store = Storage::open(&config(&root)).await.unwrap();
+    let (binding, mut event, _, _) = capture_input();
+    event.kind = EventKind::Execution;
+    event.visibility = Visibility::Tool;
+    event.text = "x".repeat(4096);
+    let mut frame = serde_json::to_vec(&CaptureFrame {
+        schema_version: 1,
+        raw_hex: encode_hex(event.text.as_bytes()),
+        event,
+    })
+    .unwrap();
+    frame.push(b'\n');
+    let path = root.canonicalize().unwrap().join("events.jsonl");
+    std::fs::write(&path, frame).unwrap();
+    TRANSACTION_BEGINS
+        .scope(std::cell::Cell::new(0), async {
+            let report = Capture::new(&store)
+                .reconcile_jsonl(&binding, &path, 1, 1)
+                .await
+                .unwrap();
+            assert_eq!((report.processed, report.deduplicated), (1, 0));
+            assert_eq!(report.checkpoint.checkpoint.pending, None);
+            // Three event reads, four checkpoint reads, two receipt reads and three writes.
+            assert_eq!(TRANSACTION_BEGINS.with(std::cell::Cell::get), 12);
+        })
+        .await;
+    store.close().await.unwrap();
 }
 
 #[test]

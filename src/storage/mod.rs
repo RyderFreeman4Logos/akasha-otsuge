@@ -306,7 +306,30 @@ fn read_revision(tx: &Transaction, key: &RecordKey, seq: u64) -> Result<Option<R
         .transpose()
 }
 
+/// Exact revisions and live heads from one snapshot, without a historical cutoff.
+pub(crate) struct RevisionSnapshot(Transaction);
+
+impl RevisionSnapshot {
+    pub(crate) fn revision(&self, key: &RecordKey, seq: u64) -> Result<Option<Revision>> {
+        check_id(&key.id)?;
+        read_revision(&self.0, key, seq)
+    }
+
+    pub(crate) fn current(&self, key: &RecordKey) -> Result<Option<Revision>> {
+        check_id(&key.id)?;
+        Storage::current_in(&self.0, key, self.0.get(key.head().as_bytes())?)
+    }
+
+    pub(crate) fn sequence(&self) -> Result<u64> {
+        sequence(self.0.get(SEQUENCE)?)
+    }
+}
+
 impl Storage {
+    pub(crate) fn revision_snapshot(&self) -> Result<RevisionSnapshot> {
+        Ok(RevisionSnapshot(self.tree.begin()?))
+    }
+
     pub(crate) fn budget_mib(&self) -> u32 {
         self.budget_mib
     }

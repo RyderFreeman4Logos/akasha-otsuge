@@ -83,6 +83,8 @@ impl PinnedTree {
     }
 
     pub(super) fn begin(&self) -> Result<Transaction> {
+        #[cfg(test)]
+        let _ = super::crash_tests::TRANSACTION_BEGINS.try_with(|n| n.set(n.get() + 1));
         let tx = self.tree.begin()?;
         let mut pending = self.pending_wal.lock().unwrap();
         // The native snapshot can publish before the commit future returns.

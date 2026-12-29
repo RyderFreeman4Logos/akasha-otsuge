@@ -4,6 +4,8 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import signal
+import subprocess
 import sys
 import tempfile
 from types import SimpleNamespace
@@ -60,6 +62,15 @@ class PrepareVectorsTests(unittest.TestCase):
         self.assertEqual(self.manifest.read_bytes(), (text + "\n").encode())
         self.printed.assert_called_once_with(text)
 
+    def test_library_never_installs_a_signal_handler(self):
+        imported = importlib.util.module_from_spec(spec)
+        with patch.object(signal, "signal", side_effect=AssertionError("handler changed")), \
+                patch.dict(sys.modules, {"pyarrow": arrow, "pyarrow.parquet": arrow.parquet}):
+            spec.loader.exec_module(imported)
+            imported.__file__ = vectors.__file__
+            with patch.object(imported, "print", create=True):
+                imported.main()
+
     def test_interrupted_conversion_cleans_up_and_allows_retry(self):
         def interrupted():
             yield self.batch
@@ -110,6 +121,110 @@ class PrepareVectorsTests(unittest.TestCase):
                 self.assertEqual(list(self.output.parent.iterdir()), [])
         vectors.main()
         self.assertCountEqual(self.output.parent.iterdir(), [self.output, self.manifest])
+
+    def test_cli_sigterm_rolls_back_staging_and_owned_links_only(self):
+        root = self.source.parent
+        cli = root / script.name
+        cli.write_bytes(script.read_bytes())
+        # Drive the CLI in its own process, checking handler restoration on every exit.
+        probe = '''import hashlib
+import json
+import os
+from pathlib import Path
+import runpy
+import signal
+import sys
+import tempfile
+from types import SimpleNamespace
+
+stage, script = sys.argv[1:3]
+del sys.argv[1:3]
+output = Path(sys.argv[2])
+previous = signal.getsignal(signal.SIGTERM)
+link = os.link
+
+def stop():
+    os.kill(os.getpid(), signal.SIGTERM)
+
+def publish(src, dst):
+    assert stage != "prelink", "publication after SIGTERM"
+    link(src, dst)
+    if dst.suffix == ".json" and stage == "replace":
+        output.unlink()
+        output.write_bytes(b"foreign")
+        stop()
+    elif stage == dst.suffix or (stage == "rollback" and dst.suffix == ".json"):
+        stop()
+
+os.link = publish
+
+def batches(batch_size):
+    def rows():
+        if stage == "conversion":
+            stop()
+        return [{"_id": "x", "title": "a", "text": "b", "text-embedding-3-large-1536-embedding": [1.25] * 1536}]
+    yield SimpleNamespace(to_pylist=rows)
+    assert stage != "conversion", "fetched another batch after SIGTERM"
+
+parquet = SimpleNamespace(ParquetFile=lambda source: SimpleNamespace(iter_batches=batches))
+sys.modules.update({"pyarrow": SimpleNamespace(parquet=parquet), "pyarrow.parquet": parquet})
+if stage == "hash":
+    hashlib.file_digest = lambda *_: stop()
+elif stage == "prelink":
+    dumps = json.dumps
+    def serialize(*args, **kwargs):
+        if "indent" in kwargs:
+            stop()
+        return dumps(*args, **kwargs)
+    json.dumps = serialize
+elif stage == "rollback":
+    unlink = Path.unlink
+    def busy(path):
+        if path.suffix == ".json":
+            stop()  # A second signal must not interrupt rollback of the other link.
+            raise OSError("busy")
+        unlink(path)
+    Path.unlink = busy
+elif stage == "complete":
+    cleanup = tempfile.TemporaryDirectory.cleanup
+    def finish(directory):
+        stop()
+        cleanup(directory)
+    tempfile.TemporaryDirectory.cleanup = finish
+
+try:
+    runpy.run_path(script, run_name="__main__")
+finally:
+    assert signal.getsignal(signal.SIGTERM) == previous
+'''
+
+        def run(stage):
+            return subprocess.run([sys.executable, "-EB", "-c", probe, stage, cli, self.source, self.output],
+                                  capture_output=True, timeout=10)
+
+        self.assertEqual(run("hash").returncode, -signal.SIGTERM)
+        for stage in ("conversion", "prelink", ".jsonl", ".json", "replace"):
+            with self.subTest(stage=stage):
+                result = run(stage)
+                self.assertEqual(result.returncode, 128 + signal.SIGTERM, result.stderr)
+                self.assertEqual(result.stdout, b"")
+                if stage == "replace":
+                    self.assertEqual(self.output.read_bytes(), b"foreign")
+                    self.output.unlink()
+                self.assertEqual(list(self.output.parent.iterdir()), [])
+        failed = run("rollback")
+        self.assertEqual(failed.returncode, 1, failed.stderr)
+        self.assertEqual(failed.stdout, b"")
+        self.assertIn(b"SIGTERM cleanup failed", failed.stderr)
+        self.assertIn(os.fsencode(self.manifest), failed.stderr)
+        self.assertIn(b"busy", failed.stderr)
+        self.assertEqual(list(self.output.parent.iterdir()), [self.manifest])
+        self.manifest.unlink()
+        result = run("complete")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertCountEqual(self.output.parent.iterdir(), [self.output, self.manifest])
+        self.assertEqual(json.loads(result.stdout)["prepared_sha256"],
+                         hashlib.sha256(self.output.read_bytes()).hexdigest())
 
     def test_failed_rollback_reports_both_errors(self):
         link = os.link
