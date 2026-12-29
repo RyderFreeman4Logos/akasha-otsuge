@@ -484,6 +484,7 @@ impl IndexOwner {
             metadata_bytes - search_bytes,
             Arc::new(ObjectStoreRegistry::default()),
         )
+        .with_local_data_cleanup()
         .with_spill_store(Arc::new(
             lance_io::spill::LocalSpillStore::with_cap((bytes / 8) as u64).map_err(index_error)?,
         ));
