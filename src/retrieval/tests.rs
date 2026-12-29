@@ -42,15 +42,24 @@ fn scope() -> Scope {
     }
 }
 async fn memory(store: &Storage, id: &str, claim: &str, previous: Option<u64>) -> u64 {
+    scoped_memory(store, id, claim, previous, scope()).await
+}
+async fn scoped_memory(
+    store: &Storage,
+    id: &str,
+    claim: &str,
+    previous: Option<u64>,
+    scope: Scope,
+) -> u64 {
     let domain = Domain::new(store);
-    let ingress = Ingress::tool("fixture", "fixture", scope()).unwrap();
+    let ingress = Ingress::tool("fixture", "fixture", scope.clone()).unwrap();
     let source_id = format!("{id}/{}", hash(claim.as_bytes()));
     let receipt = domain
         .record_source(
             &format!("source/{source_id}"),
             &SourceDraft {
                 event_id: source_id.clone(),
-                scope: scope(),
+                scope: scope.clone(),
                 text: claim.into(),
                 reported_role: None,
                 event_time_ms: None,
@@ -64,7 +73,7 @@ async fn memory(store: &Storage, id: &str, claim: &str, previous: Option<u64>) -
     let source = domain.source(&source_id, receipt.commit_seq).unwrap();
     let draft = MemoryDraft {
         kind: MemoryKind::Fact,
-        scope: scope(),
+        scope: scope.clone(),
         claim: claim.into(),
         rationale: "fixture".into(),
         conditions: vec![],
@@ -92,7 +101,7 @@ async fn memory(store: &Storage, id: &str, claim: &str, previous: Option<u64>) -
                 revision: "fixture".into(),
                 config_generation: 1,
                 mode: ReviewMode::Automatic,
-                scope: scope(),
+                scope,
                 adopt_explicit_decisions: false,
             },
         )
@@ -3671,6 +3680,100 @@ fn reader_counts(files: Vec<std::path::PathBuf>) -> impl FnOnce() -> (usize, usi
         assert!(visited.is_subset(&watched));
         (opens, visited.len(), watched.len())
     }
+}
+
+impl Index {
+    pub(crate) async fn seed_stale_keyword_prefix(&self, store: &Storage, scope: &Scope) {
+        let target = scoped_memory(store, "live", "pine oak oak", None, scope.clone()).await;
+        sync(self, store, target).await;
+        for id in 1..=2 {
+            append_lexical_texts(
+                self,
+                id..id + 1,
+                scope,
+                std::iter::once("pine pine pine".into()),
+            )
+            .await;
+        }
+        lexical::ensure_indexes(&self.table, 1, true, true, &|| Ok(()))
+            .await
+            .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn segmented_keyword_defers_only_unique_rows_on_the_same_snapshot() {
+    let fixture = Fixture::new();
+    let config = fixture.config();
+    let store = Storage::open(&config).await.unwrap();
+    let index = Index::open(&config, &store).await.unwrap();
+    let own = scope();
+    for (id, text) in [(1, "pine pine pine"), (2, "pine pine oak")] {
+        append_lexical_texts(&index, id..id + 1, &own, std::iter::once(text.into())).await;
+    }
+    append_lexical_texts(
+        &index,
+        3..5,
+        &own,
+        ["pine oak oak".into(), "oak oak oak".into()].into_iter(),
+    )
+    .await;
+    lexical::ensure_indexes(&index.table, 1, true, true, &|| Ok(()))
+        .await
+        .unwrap();
+    let expected = vec![
+        ("member-1".into(), 1),
+        ("member-2".into(), 2),
+        ("member-3".into(), 3),
+    ];
+    let cold = index.keyword_page("pine", &own, 3, 1).await.unwrap();
+    assert_eq!(cold.rows, expected);
+    assert!(cold.tail.is_none());
+    assert_eq!(index.keyword("pine", &own, 3).await.unwrap(), expected);
+    let smaller = index.keyword_page("pine", &own, 2, 1).await.unwrap();
+    assert_eq!(smaller.rows, expected[..2]);
+    assert!(smaller.tail.is_none());
+    #[cfg(target_os = "linux")]
+    let tail_reads = {
+        let dataset = index.table.dataset().unwrap().get().await.unwrap();
+        let last = dataset.manifest().fragments.last().unwrap();
+        reader_counts(vec![
+            fixture
+                .0
+                .join("data/search")
+                .join(format!("{}.lance/data", index.table.name()))
+                .join(&last.files[0].path),
+        ])
+    };
+    let warm = index.keyword_page("pine", &own, 3, 1).await.unwrap();
+    assert_eq!(warm.rows, expected[..1]);
+    #[cfg(target_os = "linux")]
+    assert_eq!(tail_reads(), (0, 0, 1));
+    index.table.delete("revision = 3").await.unwrap();
+    assert_eq!(warm.tail.unwrap().project().await.unwrap(), expected[1..]);
+    let changed = index.keyword_page("pine", &own, 3, 1).await.unwrap();
+    assert_eq!(changed.rows, expected[..2]);
+    assert!(changed.tail.is_none());
+
+    // The repeated first key now has the last lexical rank. Never defer it.
+    append_lexical_texts(&index, 1..2, &own, std::iter::once("pine oak oak".into())).await;
+    lexical::ensure_indexes(&index.table, 1, true, true, &|| Ok(()))
+        .await
+        .unwrap();
+    for _ in 0..2 {
+        let duplicate = index.keyword_page("pine", &own, 3, 1).await.unwrap();
+        assert_eq!(
+            duplicate.rows,
+            [
+                expected[0].clone(),
+                expected[1].clone(),
+                expected[0].clone()
+            ]
+        );
+        assert!(duplicate.tail.is_none());
+    }
+    drop(index);
+    store.close().await.unwrap();
 }
 
 #[tokio::test]

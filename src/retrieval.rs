@@ -1395,12 +1395,22 @@ impl Index {
         scope: &Scope,
         limit: usize,
     ) -> Result<Vec<(String, u64)>> {
-        if !(1..=100).contains(&limit) {
+        Ok(self.keyword_page(query, scope, limit, limit).await?.rows)
+    }
+
+    pub(crate) async fn keyword_page(
+        &self,
+        query: &str,
+        scope: &Scope,
+        limit: usize,
+        first: usize,
+    ) -> Result<keyword::Page> {
+        if !(1..=100).contains(&limit) || !(1..=limit).contains(&first) {
             return Err(error("INVALID_SEARCH_BUDGET"));
         }
         let scope_key = hash(&serde_json::to_vec(scope)?);
-        if let Some(rows) = keyword::segmented(self, query, &scope_key, limit).await? {
-            return Ok(rows);
+        if let Some(page) = keyword::segmented_page(self, query, &scope_key, limit, first).await? {
+            return Ok(page);
         }
         let filter = format!("scope = '{scope_key}'");
         let batches = self
@@ -1417,7 +1427,10 @@ impl Index {
             .execute()
             .await
             .map_err(index_error)?;
-        candidates(batches, limit, || Ok(()), None).await
+        Ok(keyword::Page {
+            rows: candidates(batches, limit, || Ok(()), None).await?,
+            tail: None,
+        })
     }
 }
 

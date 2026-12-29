@@ -230,12 +230,45 @@ impl PlanBudget {
     }
 }
 
+#[derive(Default)]
+pub(crate) struct Page {
+    pub(crate) rows: Vec<(String, u64)>,
+    pub(crate) tail: Option<RemainingRows>,
+}
+
+// Only a request may pin a snapshot between reads. The shared ranking stays weak.
+pub(crate) struct RemainingRows {
+    dataset: Arc<Dataset>,
+    ranking: Arc<Ranking>,
+    offset: usize,
+}
+
+impl RemainingRows {
+    pub(crate) async fn project(self) -> Result<Vec<(String, u64)>> {
+        let ids = &self.ranking.ids[self.offset..];
+        project(&self.dataset, ids, ids.len()).await
+    }
+}
+
+#[cfg(test)]
 pub(super) async fn segmented(
     index: &Index,
     query: &str,
     scope: &str,
     limit: usize,
 ) -> Result<Option<Vec<(String, u64)>>> {
+    Ok(segmented_page(index, query, scope, limit, limit)
+        .await?
+        .map(|page| page.rows))
+}
+
+pub(super) async fn segmented_page(
+    index: &Index,
+    query: &str,
+    scope: &str,
+    limit: usize,
+    first: usize,
+) -> Result<Option<Page>> {
     let Some(wrapper) = index.table.dataset() else {
         return Ok(None);
     };
@@ -251,7 +284,14 @@ pub(super) async fn segmented(
     if let Some(hit) = search_cache.get_with_key(&key).await
         && hit.snapshot.ptr_eq(&snapshot)
     {
-        return project(&dataset, &hit.ids, limit).await.map(Some);
+        let offset = first.min(hit.ids.len());
+        let rows = project(&dataset, &hit.ids[..offset], limit).await?;
+        let tail = (offset < hit.ids.len()).then_some(RemainingRows {
+            dataset,
+            ranking: hit,
+            offset,
+        });
+        return Ok(Some(Page { rows, tail }));
     }
     let indices = dataset.load_indices().await.map_err(index_error)?;
     let by_name = |name: &str| {
@@ -308,7 +348,7 @@ pub(super) async fn segmented(
         }
     }
     if allowed.is_empty() && missing_body.is_empty() {
-        return Ok(Some(Vec::new()));
+        return Ok(Some(Page::default()));
     }
 
     // Share detached posting metadata and row IDs within the session's existing byte budget.
@@ -633,14 +673,18 @@ pub(super) async fn segmented(
         tail::score(&scan, query, tokenizer.as_ref(), global, limit, &mut best).await?;
     }
     if best.is_empty() {
-        return Ok(Some(Vec::new()));
+        return Ok(Some(Page::default()));
     }
     let ids = best.into_iter().map(|d| d.row_id).collect::<Box<[_]>>();
-    let result = project(&dataset, &ids, limit).await?;
-    search_cache
-        .insert_with_key(&key, Arc::new(Ranking { snapshot, ids }))
-        .await;
-    Ok(Some(result))
+    let rows = project(&dataset, &ids, limit).await?;
+    // Fusion keeps the last lexical rank of a repeated key. Only a unique
+    // ranking can be consumed in order without first projecting its tail.
+    if rows.iter().collect::<std::collections::BTreeSet<_>>().len() == rows.len() {
+        search_cache
+            .insert_with_key(&key, Arc::new(Ranking { snapshot, ids }))
+            .await;
+    }
+    Ok(Some(Page { rows, tail: None }))
 }
 
 #[test]
