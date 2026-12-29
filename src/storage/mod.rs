@@ -478,11 +478,12 @@ impl Storage {
                 seqs.push(seqs[i]);
                 continue;
             }
-            if let Some(old) = self.current(&change.key)? {
+            check_id(&change.key.id)?;
+            if let Some(old) = Self::current_in(&tx, &change.key)? {
                 if old.content != change.content {
                     return Err(StorageError::new("IMMUTABLE_EVIDENCE"));
                 }
-                let receipt = self.receipt(&change.key.id)?;
+                let receipt = Self::receipt_in(&tx, &change.key.id)?;
                 if !receipt.is_some_and(|r| {
                     r.request_id == change.key.id
                         && r.commit_seq == old.commit_seq
@@ -671,10 +672,11 @@ impl Storage {
 
     pub fn receipt(&self, request_id: &str) -> Result<Option<CommitReceipt>> {
         check_id(request_id)?;
-        record(
-            &self.tree.begin()?,
-            format!("receipt/{request_id}").as_bytes(),
-        )
+        Self::receipt_in(&self.tree.begin()?, request_id)
+    }
+
+    fn receipt_in(tx: &Transaction, request_id: &str) -> Result<Option<CommitReceipt>> {
+        record(tx, format!("receipt/{request_id}").as_bytes())
     }
 
     pub fn outbox(&self, seq: u64) -> Result<Option<OutboxEntry>> {
@@ -683,12 +685,15 @@ impl Storage {
 
     pub fn current(&self, key: &RecordKey) -> Result<Option<Revision>> {
         check_id(&key.id)?;
-        let tx = self.tree.begin()?;
+        Self::current_in(&self.tree.begin()?, key)
+    }
+
+    fn current_in(tx: &Transaction, key: &RecordKey) -> Result<Option<Revision>> {
         let seq = number(tx.get(key.head().as_bytes())?)?;
         if seq == 0 {
             return Ok(None);
         }
-        read_revision(&tx, key, seq)?
+        read_revision(tx, key, seq)?
             .map(Some)
             .ok_or_else(|| StorageError::new("STORAGE_CORRUPT"))
     }
