@@ -979,7 +979,7 @@ where
                     };
                     if !stream.peer_cred().is_ok_and(|peer| peer.uid() == rustix::process::geteuid().as_raw()) { continue; }
                     if tasks.len() >= MAX_IPC_CLIENTS {
-                        reject_busy(stream).await;
+                        reject_busy(stream, "client_limit").await;
                         continue;
                     }
                     let service = service.clone();
@@ -987,9 +987,13 @@ where
                     let accepted_at = tokio::time::Instant::now();
                     tasks.spawn(async move {
                         // Waiting clients hold a socket only. Frame reads start after admission.
-                        let Ok(Ok(_permit)) = tokio::time::timeout_at(
+                        let _permit = match tokio::time::timeout_at(
                             accepted_at + IPC_SLOT_WAIT, slots.acquire_owned(),
-                        ).await else { return reject_busy(stream).await; };
+                        ).await {
+                            Ok(Ok(permit)) => permit,
+                            Ok(Err(_)) => return reject_busy(stream, "service_transition").await,
+                            Err(_) => return reject_busy(stream, "slot_timeout").await,
+                        };
                         let _ = tokio::time::timeout_at(
                             accepted_at + ipc::TRANSPORT_TIMEOUT, service.connection(&mut stream),
                         ).await;
@@ -1032,7 +1036,7 @@ where
                 biased;
                 result = &mut transition => break (result, Ok(())),
                 accepted = accept() => match accepted {
-                    Ok((stream, _)) => reject_busy(stream).await,
+                    Ok((stream, _)) => reject_busy(stream, "service_transition").await,
                     Err(error) => {
                         let error = Error::from(error);
                         first_error.lock().unwrap().get_or_insert(error);
@@ -1055,7 +1059,7 @@ where
     }
 }
 
-async fn reject_busy(mut stream: UnixStream) {
+async fn reject_busy(mut stream: UnixStream, admission: &'static str) {
     if !stream
         .peer_cred()
         .is_ok_and(|peer| peer.uid() == rustix::process::geteuid().as_raw())
@@ -1065,6 +1069,7 @@ async fn reject_busy(mut stream: UnixStream) {
     let _ = tokio::time::timeout(Duration::from_millis(100), async {
         let mut hello = ipc::hello();
         hello["error"] = Error("RESOURCE_BUSY").value();
+        hello["error"]["admission"] = json!(admission);
         ipc::write(&mut stream, &hello).await
     })
     .await;

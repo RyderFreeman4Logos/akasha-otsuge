@@ -1041,6 +1041,7 @@ mod tests {
             .unwrap();
         assert_eq!(response["error"]["code"], "RESOURCE_BUSY");
         assert_eq!(response["request_id"], "held-open-status");
+        assert_eq!(response["error"]["admission"], "service_transition");
     }
 
     #[tokio::test]
