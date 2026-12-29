@@ -3588,24 +3588,33 @@ async fn body_reader_counts(
     suffix: &[u8],
 ) -> impl FnOnce() -> (usize, usize, usize) {
     use lance::index::DatasetIndexExt;
+    let dataset = index.table.dataset().unwrap().get().await.unwrap();
+    let segments = dataset.load_indices().await.unwrap();
+    let files = segments
+        .iter()
+        .filter(|s| s.name == "body_idx")
+        .map(|segment| {
+            let directory = root
+                .join("data/search")
+                .join(format!("{}.lance", index.table.name()))
+                .join("_indices")
+                .join(segment.uuid.to_string());
+            std::fs::read_dir(directory)
+                .unwrap()
+                .map(|f| f.unwrap().path())
+                .find(|f| f.file_name().unwrap().as_encoded_bytes().ends_with(suffix))
+                .unwrap()
+        });
+    reader_counts(files.collect())
+}
+
+#[cfg(target_os = "linux")]
+fn reader_counts(files: Vec<std::path::PathBuf>) -> impl FnOnce() -> (usize, usize, usize) {
     use rustix::fs::inotify::{self, CreateFlags, ReadFlags, WatchFlags};
     use std::collections::HashSet;
-
-    let dataset = index.table.dataset().unwrap().get().await.unwrap();
     let watches = inotify::init(CreateFlags::NONBLOCK).unwrap();
-    let segments = dataset.load_indices().await.unwrap();
     let mut watched = HashSet::new();
-    for segment in segments.iter().filter(|s| s.name == "body_idx") {
-        let directory = root
-            .join("data/search")
-            .join(format!("{}.lance", index.table.name()))
-            .join("_indices")
-            .join(segment.uuid.to_string());
-        let file = std::fs::read_dir(directory)
-            .unwrap()
-            .map(|f| f.unwrap().path())
-            .find(|f| f.file_name().unwrap().as_encoded_bytes().ends_with(suffix))
-            .unwrap();
+    for file in files {
         watched.insert(
             inotify::add_watch(&watches, file, WatchFlags::OPEN | WatchFlags::CLOSE_NOWRITE)
                 .unwrap(),
@@ -3858,7 +3867,7 @@ async fn cold_scoped_keyword_matches_native_global_bm25_across_segments() {
     let fallback = body_reader_counts(&index, &fixture.0, b"_invert.lance").await;
     let large = index.keyword(&oversized, &own, 21).await.unwrap();
     #[cfg(target_os = "linux")]
-    assert_eq!(fallback(), (10, 5, 6));
+    assert_eq!(fallback(), (5, 5, 6), "reuse counts when ordered IDs miss");
     assert_eq!(large.len(), 21);
     assert_native_bm25(&index, &oversized, &key, &large).await;
     let changed_order = format!("{}maple absent", "spruce ".repeat(15));
@@ -3928,6 +3937,7 @@ async fn cold_scoped_keyword_matches_native_global_bm25_across_segments() {
         let text = match n % 5 {
             0 => "maple spruce spruce spruce",
             1 => "spruce spruce spruce spruce spruce spruce spruce",
+            _ if n == 3229 => "lasttailword",
             _ => "alder",
         };
         // Vary document length within each group so the top 20 spans distinct native scores.
@@ -3946,6 +3956,33 @@ async fn cold_scoped_keyword_matches_native_global_bm25_across_segments() {
         .delete("revision = 3073 OR revision = 3081")
         .await
         .unwrap();
+    #[cfg(target_os = "linux")]
+    let tail_reads = {
+        let dataset = index.table.dataset().unwrap().get().await.unwrap();
+        let tail = dataset
+            .iter_fragments()
+            .find(|f| f.physical_rows == Some(3230 - 3073))
+            .unwrap();
+        let path = fixture
+            .0
+            .join("data/search")
+            .join(format!("{}.lance/data", index.table.name()))
+            .join(&tail.files[0].path);
+        reader_counts(vec![path])
+    };
+    let indexed = keyword::segmented(&index, "meadow", &key, 20)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(indexed.len(), 20);
+    assert!(indexed.iter().all(|(_, rev)| *rev < 3072));
+    // Lance opens this data file twice per filtered scan.
+    #[cfg(target_os = "linux")]
+    assert_eq!(tail_reads(), (2, 1, 1), "rescanned an unmatched tail");
+    assert_eq!(
+        index.keyword("lasttailword", &own, 5).await.unwrap(),
+        vec![("member-3229".into(), 3229)]
+    );
     let mixed = keyword::segmented(&index, query, &key, 65)
         .await
         .unwrap()

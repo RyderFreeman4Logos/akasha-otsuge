@@ -357,30 +357,10 @@ pub(super) async fn segmented(
         let hit = previous
             .as_ref()
             .and_then(|s| s.rows.iter().find(|r| r.segment == uuid));
-        // Wide queries need the original ordered IDs in addition to unordered counts.
         let needs_score = in_scope && hit.is_some_and(|h| h.frequencies.iter().any(|&n| n != 0));
-        let prepared = if wide && cacheable && needs_score {
-            Some(body_store(&dataset, segment, &cache).await?)
-        } else {
-            None
-        };
-        let saved = if let Some((store, _)) = &prepared
-            && let Some(plan) = DetachedExactSearch::cached(
-                store.as_ref(),
-                &projections.with_key_prefix(&segment.uuid.to_string()),
-                tokens.clone(),
-                budget.remaining,
-            )
-            .await
-            && budget.accept(plan.size_bytes(), plan.retained_bytes())?
-        {
-            Some(plan)
-        } else {
-            None
-        };
         if cacheable
             && let Some(hit) = hit
-            && (sparse || saved.is_some() || !needs_score)
+            && (sparse || wide || !needs_score)
         {
             add_corpus(&mut global, hit.total_tokens, hit.num_docs)?;
             for (&term, &df) in terms.iter().zip(&hit.frequencies) {
@@ -392,9 +372,7 @@ pub(super) async fn segmented(
             if needs_score {
                 matching.push((
                     segment,
-                    if let Some(plan) = saved {
-                        SegmentRead::Fresh(Some(plan))
-                    } else if single {
+                    if single {
                         SegmentRead::Single(None)
                     } else {
                         SegmentRead::Counted
@@ -404,10 +382,7 @@ pub(super) async fn segmented(
             retained.push(hit.clone());
             continue;
         }
-        let (store, segment_cache) = match prepared {
-            Some(pair) => pair,
-            None => body_store(&dataset, segment, &cache).await?,
-        };
+        let (store, segment_cache) = body_store(&dataset, segment, &cache).await?;
         let stats = InvertedIndex::exact_segment_statistics_with_witness_cache(
             store,
             &segment_cache,
@@ -498,8 +473,22 @@ pub(super) async fn segmented(
     let filter = Arc::new(filter);
     filter.wait_for_ready().await.map_err(index_error)?;
     let mut best = Vec::new();
-    for (segment, read) in matching {
+    for (segment, mut read) in matching {
         let (store, segment_cache) = body_store(&dataset, segment, &cache).await?;
+        // Resolve ordered IDs only while scoring this segment. Its plan drops
+        // before the next one, leaving the remaining allowance reusable.
+        if wide
+            && matches!(read, SegmentRead::Counted)
+            && let Some(plan) = DetachedExactSearch::cached(
+                store.as_ref(),
+                &projections.with_key_prefix(&segment.uuid.to_string()),
+                tokens.clone(),
+                budget.remaining,
+            )
+            .await
+        {
+            read = SegmentRead::Fresh(Some(plan));
+        }
         let docs = match read {
             SegmentRead::Single(plan) => {
                 let uuid = segment.uuid.to_string();
@@ -517,8 +506,7 @@ pub(super) async fn segmented(
                 )
                 .await
             }
-            // Multi-term hits share only counts. Resolve IDs and visibility again.
-            SegmentRead::Counted => {
+            SegmentRead::Counted if !wide => {
                 InvertedIndex::search_segment_with_witness_cache(
                     store,
                     &segment_cache,
@@ -544,9 +532,19 @@ pub(super) async fn segmented(
                 )
                 .await
             }
-            SegmentRead::Fresh(None) => {
-                open_body(store, &segment_cache)
-                    .await?
+            SegmentRead::Fresh(None) | SegmentRead::Counted => {
+                let index = open_body(store, &segment_cache).await?;
+                if matches!(read, SegmentRead::Counted) {
+                    if !index.deleted_fragments().is_empty() {
+                        return Err(error("INDEX_CORRUPT"));
+                    }
+                    if let Some(plan) = index.detach_exact_search(tokens.clone(), budget.remaining)
+                    {
+                        plan.cache_ids(&projections.with_key_prefix(&segment.uuid.to_string()))
+                            .await;
+                    }
+                }
+                index
                     .bm25_search_documents(
                         tokens.clone(),
                         params.clone(),
