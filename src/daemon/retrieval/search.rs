@@ -210,6 +210,8 @@ impl Service {
                 .await?;
         }
         drop(tail);
+        // Reranking and receipt creation use owned records and the captured progress.
+        drop(index);
         if let Some(profile) = &retrieval.reranker {
             let mut scores = Vec::new();
             let mut offset = 0;
@@ -454,7 +456,6 @@ impl Service {
         } else {
             format!("search/{}", hash(id.as_bytes()))
         };
-        drop(index);
         let _guard = self.admission.lock().await;
         let (_, job) = self.job(id)?;
         self.authorize_job(&job)?;
