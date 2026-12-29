@@ -1191,8 +1191,8 @@ async fn single_frame_capture_reads_each_current_event_in_one_snapshot() {
                 .unwrap();
             assert_eq!((report.processed, report.deduplicated), (1, 0));
             assert_eq!(report.checkpoint.checkpoint.pending, None);
-            // Three event reads, four checkpoint reads, two receipt reads and three writes.
-            assert_eq!(TRANSACTION_BEGINS.with(std::cell::Cell::get), 12);
+            // Three event reads, three checkpoint reads, two receipt reads and three writes.
+            assert_eq!(TRANSACTION_BEGINS.with(std::cell::Cell::get), 11);
         })
         .await;
     store.close().await.unwrap();

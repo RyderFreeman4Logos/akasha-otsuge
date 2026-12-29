@@ -378,6 +378,7 @@ async fn invalid_frames_missing_files_and_offline_backfill_never_claim_complete(
     std::fs::write(&path, &bytes).unwrap();
     let bounded = c.reconcile_jsonl(&b, &path, 1, 1).await.unwrap();
     assert_eq!(bounded.processed, 1);
+    assert_eq!(c.checkpoint(&b).unwrap().unwrap(), bounded.checkpoint);
     assert_eq!(
         bounded.checkpoint.checkpoint.pending,
         Some(PendingReason::Backlog)

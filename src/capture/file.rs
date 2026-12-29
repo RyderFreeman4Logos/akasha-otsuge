@@ -247,7 +247,7 @@ impl Capture<'_> {
                 checkpoint: checkpoint.clone(),
             },
         };
-        while report.processed < limit {
+        loop {
             file.seek(SeekFrom::Start(cursor.offset))?;
             let mut line = Vec::new();
             BufReader::new((&mut file).take((MAX_FRAME + 1) as u64))
@@ -360,17 +360,20 @@ impl Capture<'_> {
                 }
                 Err(e) => return Err(e),
             }
-            saved = self.checkpoint(binding)?;
-            if saved
-                .as_ref()
-                .is_none_or(|v| v.checkpoint != next_checkpoint)
-            {
-                return Err(error("REVISION_CONFLICT"));
-            }
-            checkpoint = next_checkpoint;
-            cursor = next;
+            let committed = self
+                .checkpoint(binding)?
+                .filter(|v| v.checkpoint == next_checkpoint)
+                .ok_or_else(|| error("REVISION_CONFLICT"))?;
             report.processed += 1;
             report.deduplicated += usize::from(duplicate);
+            if report.processed == limit {
+                // The last frame already published the full page's backlog cursor.
+                report.checkpoint = committed;
+                return Ok(report);
+            }
+            saved = Some(committed);
+            checkpoint = next_checkpoint;
+            cursor = next;
         }
         report.checkpoint = self
             .advance_checkpoint(
