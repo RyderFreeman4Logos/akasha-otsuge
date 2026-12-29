@@ -65,6 +65,11 @@ candidate work. A new `index rebuild` request also resumes a healthy candidate.
 If a candidate table cannot be opened, an explicit rebuild reclaims the
 candidate's tables and starts a replacement. Selecting a different embedding
 generation for an unfinished candidate also starts a replacement.
+If that switch is interrupted during cleanup, the idle daemon can finish
+deleting the discarded candidate after restart. It checks that the new
+embedding configuration is still active, verifies the local build and discard
+receipts, and uses the saved original configuration to identify the candidate's
+vector table. A later sync creates the replacement.
 
 Published reads, candidate writes and table retirement use one daemon Lance
 session and spill allowance. Once both prefixes cover the job's target,

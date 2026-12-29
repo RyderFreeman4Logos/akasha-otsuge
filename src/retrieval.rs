@@ -746,10 +746,57 @@ impl Index {
         }
     }
 
+    // A model switch records the discard under the new config, immediately after
+    // the old config's candidate. Require both local receipts and the exact transition.
+    fn switched_candidate_owner(
+        storage: &Storage,
+        pending: &Status,
+        current: u64,
+    ) -> Result<Option<(u64, u64)>> {
+        let key = pending_key();
+        let Some(marker) = storage.current(&key)? else {
+            return Ok(None);
+        };
+        let Some(seq) = marker.previous else {
+            return Ok(None);
+        };
+        let Some(before) = storage.revision(&key, seq)? else {
+            return Ok(None);
+        };
+        let mut building = pending.clone();
+        building.discarding = false;
+        if !storage.locally_written(seq)?
+            || marker.content != serde_json::to_string(pending)?
+            || before.content != serde_json::to_string(&building)?
+        {
+            return Ok(None);
+        }
+        let generation = |row: &crate::storage::Revision| -> Result<Option<u64>> {
+            let id = progress_request_id(&key, row.previous, &row.content);
+            Ok(storage
+                .receipt(&id)?
+                .filter(|r| {
+                    r.request_id == id
+                        && r.commit_seq == row.commit_seq
+                        && r.revisions
+                            .iter()
+                            .any(|v| v.key == key && v.commit_seq == row.commit_seq)
+                })
+                .map(|r| r.config_generation))
+        };
+        if generation(&marker)? != Some(current) {
+            return Ok(None);
+        }
+        Ok(generation(&before)?
+            .filter(|&g| g > 0 && g < current)
+            .map(|g| (g, seq)))
+    }
+
     pub(crate) async fn resume_discard(
         storage: &Storage,
         owner: &Arc<IndexOwner>,
         config: &crate::config::Snapshot<()>,
+        prior_config: impl FnOnce(u64, u64) -> Result<Option<Arc<crate::config::Snapshot<()>>>>,
         authorize: &(impl Fn() -> Result<()> + Sync),
     ) -> Result<()> {
         // Recheck ownership after the builder and native readers have been excluded.
@@ -778,11 +825,27 @@ impl Index {
         {
             return Ok(());
         }
-        if let Some(owned) = &pending.candidate_vector
-            && vector::status(storage, config.resolved(), &pending.generation)?
-                .is_none_or(|wanted| wanted.generation != *owned)
-        {
-            return Ok(());
+        if let Some(owned) = &pending.candidate_vector {
+            let Some(wanted) = vector::status(storage, config.resolved(), &pending.generation)?
+            else {
+                return Ok(());
+            };
+            if wanted.generation != *owned {
+                let Some((generation, seq)) =
+                    Self::switched_candidate_owner(storage, &pending, config.generation())?
+                else {
+                    return Ok(());
+                };
+                let Some(prior) = prior_config(generation, seq)? else {
+                    return Ok(());
+                };
+                if prior.generation() != generation
+                    || vector::status(storage, prior.resolved(), &pending.generation)?
+                        .is_none_or(|v| v.generation != *owned)
+                {
+                    return Ok(());
+                }
+            }
         }
         // Keep the intent so the next admitted sync can create its replacement.
         Self::discard_candidate(storage, owner, config.generation(), &mut pending, authorize).await
@@ -1531,6 +1594,15 @@ async fn save_pending(
     .await
 }
 
+fn progress_request_id(key: &RecordKey, previous: Option<u64>, content: &str) -> String {
+    format!(
+        "index-progress/{}/{}/{}",
+        hash(key.id.as_bytes()),
+        previous.unwrap_or(0),
+        hash(content.as_bytes())
+    )
+}
+
 async fn publish_progress(
     storage: &Storage,
     key: RecordKey,
@@ -1541,12 +1613,7 @@ async fn publish_progress(
 ) -> Result<()> {
     let current = storage.current(&key)?.map(|r| r.commit_seq);
     let content = serde_json::to_string(progress)?;
-    let request_id = format!(
-        "index-progress/{}/{}/{}",
-        hash(key.id.as_bytes()),
-        current.unwrap_or(0),
-        hash(content.as_bytes())
-    );
+    let request_id = progress_request_id(&key, current, &content);
     completions.push(Change {
         key,
         expected_revision: current,

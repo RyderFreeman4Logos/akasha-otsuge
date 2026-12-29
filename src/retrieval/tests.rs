@@ -1418,7 +1418,7 @@ async fn idle_discard_never_drops_a_building_default_active_or_witnessed_generat
             });
         }
         publish_progress(&store, state_key(), 1, active, changes, &|| Ok(())).await?;
-        Index::resume_discard(&store, &owner, &snapshot, &|| Ok(())).await?;
+        Index::resume_discard(&store, &owner, &snapshot, |_, _| unreachable!(), &|| Ok(())).await?;
         let names = owner.connection.table_names().execute().await.unwrap();
         assert_eq!(names.len(), 2);
     }
@@ -1554,7 +1554,7 @@ async fn damaged_candidate_cleanup_resumes_without_touching_the_published_table(
             let disabled = crate::config::ConfigManager::new(2, fixture.config(), |_| Ok(()))
                 .unwrap()
                 .pin();
-            Index::resume_discard(&store, &owner, &disabled, &|| Ok(()))
+            Index::resume_discard(&store, &owner, &disabled, |_, _| unreachable!(), &|| Ok(()))
                 .await
                 .unwrap();
             // A marker must not authorize dropping a vector claimed by the published generation.
@@ -1563,7 +1563,9 @@ async fn damaged_candidate_cleanup_resumes_without_touching_the_published_table(
             activate_vector(&store, &active, &snapshot, 0, &|| Ok(()))
                 .await
                 .unwrap();
-            let denied = Index::resume_discard(&store, &owner, &snapshot, &|| Ok(())).await;
+            let denied =
+                Index::resume_discard(&store, &owner, &snapshot, |_, _| unreachable!(), &|| Ok(()))
+                    .await;
             assert_eq!(denied.unwrap_err().code, "INDEX_GENERATION_MISMATCH");
             active.vector = vector::status(&store, &config, &active.generation).unwrap();
             activate_vector(&store, &active, &snapshot, 0, &|| Ok(()))
@@ -1579,7 +1581,7 @@ async fn damaged_candidate_cleanup_resumes_without_touching_the_published_table(
                     .contains(&table_name(&old))
             );
             let before = store.sequence().unwrap();
-            Index::resume_discard(&store, &owner, &snapshot, &|| Ok(()))
+            Index::resume_discard(&store, &owner, &snapshot, |_, _| unreachable!(), &|| Ok(()))
                 .await
                 .unwrap();
             assert_eq!(
