@@ -362,6 +362,31 @@ async fn native_batches_keep_last_operations_and_flush_bounded_buffers() {
         .downcast_ref::<StringArray>()
         .unwrap();
     assert_eq!(body.value(0), "latest");
+    index
+        .table
+        .create_index(&["key"], NativeIndex::BTree(BTreeIndexBuilder::default()))
+        .execute()
+        .await
+        .unwrap();
+    // Insert and replace in one indexed merge, then replay the same keys.
+    for _ in 0..2 {
+        for (id, body) in [("second", "stale"), ("first", "new"), ("second", "updated")] {
+            pending
+                .push(&index.table, hash(id.as_bytes()), Some(row(id, body)))
+                .await
+                .unwrap();
+        }
+        pending.flush(&index.table).await.unwrap();
+        assert_eq!(index.table.count_rows(None).await.unwrap(), 2);
+        for (id, body) in [("first", "new"), ("second", "updated")] {
+            let filter = format!("id = '{id}' AND body = '{body}'");
+            assert_eq!(index.table.count_rows(Some(filter)).await.unwrap(), 1);
+        }
+    }
+    pending
+        .push(&index.table, hash(b"first"), None)
+        .await
+        .unwrap();
     pending.push(&index.table, second, None).await.unwrap();
     pending.flush(&index.table).await.unwrap();
     assert_eq!(index.table.count_rows(None).await.unwrap(), 0);

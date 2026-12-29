@@ -1,4 +1,5 @@
 use super::*;
+use lance::deps::datafusion::arrow::compute::concat_batches;
 use std::collections::BTreeMap;
 
 /// Backfill state belongs to one serialized native writer and its pinned target.
@@ -148,19 +149,24 @@ impl NativeBatch {
         let mut removals = Vec::new();
         for (key, row) in std::mem::take(&mut self.rows) {
             match row {
-                Some(row) => upserts.push(Ok(row)),
+                Some(row) => upserts.push(row),
                 // Both callers generate keys with SHA-256, never raw user text.
                 None => removals.push(format!("'{key}'")),
             }
         }
-        self.bytes = 0;
+        let bytes = std::mem::take(&mut self.bytes);
+        // Lance probes the key index once per input batch. Leave room for the copy.
+        if !self.append_only && upserts.len() > 1 && bytes <= self.limit / 2 {
+            upserts = vec![concat_batches(&upserts[0].schema(), &upserts).map_err(index_error)?];
+        }
         if !removals.is_empty() {
             delete_matching(table, format!("key IN ({})", removals.join(","))).await?;
         }
-        if let Some(Ok(first)) = upserts.first() {
+        if let Some(first) = upserts.first() {
             let schema = first.schema();
-            let data: Box<dyn arrow_array::RecordBatchReader + Send> =
-                Box::new(RecordBatchIterator::new(upserts, schema));
+            let data: Box<dyn arrow_array::RecordBatchReader + Send> = Box::new(
+                RecordBatchIterator::new(upserts.into_iter().map(Ok), schema),
+            );
             if self.append_only {
                 table.add(data).execute().await.map_err(index_error)?;
                 return Ok(());
