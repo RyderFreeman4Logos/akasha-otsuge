@@ -1494,6 +1494,99 @@ async fn current_receipt_rechecks_wall_clock_validity_but_history_remains_readab
 }
 
 #[tokio::test]
+async fn rule_prefix_preserves_row_and_byte_truncation_across_metadata_writes() {
+    use sha2::{Digest, Sha256};
+    let fixture = Fixture::new();
+    let store = fixture.open().await;
+    let domain = Domain::new(&store);
+    domain
+        .set_read_grant("grant", "reader", Some(&scope()), None, 1)
+        .await
+        .unwrap();
+    let mut names = ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j"];
+    names.sort_by_key(|name| Sha256::digest(name.as_bytes()));
+    let rule = names[9];
+    let worker = agent(Origin::Extraction);
+    let auto = policy(ReviewMode::Automatic);
+    let mut preference = fact(&domain, rule, "prefer A").await;
+    preference.draft.kind = MemoryKind::Preference;
+    domain.propose(&preference, &worker, &auto).await.unwrap();
+    review_action(&domain, rule, ReviewAction::Approve, "confirmed").await;
+    let scan = async |limit| {
+        domain
+            .applicable_rules(&reader(), &scope(), store.sequence().unwrap(), 0, limit)
+            .await
+            .unwrap()
+    };
+    for (i, &name) in names[..9].iter().enumerate() {
+        let mut request = fact(&domain, name, name).await;
+        request.draft.claim = "x".repeat(32 * 1024);
+        domain.propose(&request, &worker, &auto).await.unwrap();
+        if i == 0 || i == 8 {
+            // One row exceeds the count budget, nine wide facts exceed 256 KiB.
+            let limit = if i == 0 { 1 } else { 16 };
+            assert_eq!(scan(limit).await, (vec![], false));
+            advance_to(&store, store.sequence().unwrap() + 1).await;
+            assert_eq!(scan(limit).await, (vec![], false));
+            if i == 0 {
+                let (rules, complete) = scan(2).await;
+                assert!(complete);
+                assert_eq!(rules.len(), 1);
+                assert_eq!(rules[0].memory.revision.key.id, rule);
+            }
+        }
+    }
+    // Even the first record beyond the byte limit must have a valid adoption.
+    use akasha_otsuge::storage::{Change, CommitRequest, RecordKey, RecordKind};
+    let at = store.sequence().unwrap();
+    let page = domain
+        .state(
+            &reader(),
+            &scope(),
+            at,
+            None,
+            PageBudget {
+                limit: 16,
+                max_bytes: 256 * 1024,
+            },
+        )
+        .await
+        .unwrap()
+        .data;
+    assert!(page.next.is_some() && page.examined < 9);
+    let key = RecordKey {
+        kind: RecordKind::State,
+        id: format!(
+            "adoption/{}",
+            akasha_otsuge::capture::encode_hex(&Sha256::digest(names[page.examined].as_bytes()))
+        ),
+    };
+    let adoption = store.current(&key).unwrap().unwrap();
+    let changed = store
+        .commit(&CommitRequest {
+            request_id: "rewrite-overflow-adoption".into(),
+            config_generation: 1,
+            policy_revision: None,
+            changes: vec![Change {
+                key,
+                expected_revision: Some(adoption.commit_seq),
+                content: adoption.content,
+            }],
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        domain
+            .applicable_rules(&reader(), &scope(), changed.commit_seq, 0, 16)
+            .await
+            .unwrap_err()
+            .code,
+        "DOMAIN_CORRUPT"
+    );
+    store.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn overlapping_state_readers_keep_the_cursor_when_a_prefix_hits_the_byte_limit() {
     use sha2::{Digest, Sha256};
     let fixture = Fixture::new();

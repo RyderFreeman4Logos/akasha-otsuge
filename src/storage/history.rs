@@ -1,6 +1,6 @@
 use super::{
-    RecordKey, Result, Revision, SEQUENCE, Storage, StorageError, check_id, number, read_revision,
-    sequence,
+    RecordKey, RecordKind, Result, Revision, SEQUENCE, Storage, StorageError, check_id, number,
+    read_revision, sequence,
 };
 use std::collections::BTreeMap;
 use surrealkv::{LSMIterator, Transaction};
@@ -9,6 +9,7 @@ use surrealkv::{LSMIterator, Transaction};
 pub(super) struct ReadState {
     empty: EmptyStateRanges,
     members: StateMembers,
+    rules: RuleFreePages,
     heads: BTreeMap<RecordKey, Revision>,
     invalidations: u64,
     #[cfg(test)]
@@ -54,6 +55,7 @@ impl ReadState {
     }
 
     pub(super) fn invalidate(&mut self, key: &RecordKey) {
+        self.rules.invalidate(key);
         self.invalidations = self.invalidations.saturating_add(1);
         if let Some(old) = self.heads.remove(key) {
             self.bytes -= Self::charge(&old);
@@ -100,8 +102,14 @@ impl CurrentRead<'_> {
         Ok(Some(row))
     }
 
-    pub(crate) fn state_ranges(&mut self) -> (&mut EmptyStateRanges, &mut StateMembers) {
-        (&mut self.state.empty, &mut self.state.members)
+    pub(crate) fn state_ranges(
+        &mut self,
+    ) -> (&mut EmptyStateRanges, &mut StateMembers, &mut RuleFreePages) {
+        (
+            &mut self.state.empty,
+            &mut self.state.members,
+            &mut self.state.rules,
+        )
     }
 
     pub(crate) fn recorded_at_ms(&mut self, seq: u64) -> Result<u64> {
@@ -114,6 +122,77 @@ impl CurrentRead<'_> {
         }
         self.state.times.insert(seq, time);
         Ok(time)
+    }
+}
+
+/// The first verified page per scope. No memory contents or grants are retained.
+#[derive(Default)]
+pub(crate) struct RuleFreePages {
+    pub(crate) since: Option<u64>,
+    pages: BTreeMap<String, RuleFreePage>,
+}
+
+struct RuleFreePage {
+    budget: (usize, usize),
+    keys: Vec<String>,
+    more: bool,
+}
+
+impl RuleFreePages {
+    fn invalidate(&mut self, key: &RecordKey) {
+        if key.kind == RecordKind::State && key.id.starts_with(RecordKey::SCOPE_PREFIX) {
+            // A new member can sort before the first checked key.
+            self.pages.retain(|prefix, _| !key.id.starts_with(prefix));
+        } else {
+            let digest;
+            let member = if key.kind == RecordKind::Memory {
+                digest = super::hash(key.id.as_bytes());
+                digest.as_str()
+            } else if key.kind == RecordKind::State
+                && let Some(id) = key.id.strip_prefix(RecordKey::ADOPTION_PREFIX)
+            {
+                id
+            } else {
+                return;
+            };
+            self.pages
+                .retain(|_, page| !page.keys.iter().any(|id| id.ends_with(member)));
+        }
+        self.since = None;
+    }
+
+    pub(crate) fn page(
+        &self,
+        prefix: &str,
+        budget: (usize, usize),
+    ) -> Option<(usize, Option<&str>)> {
+        let page = self
+            .pages
+            .get(prefix)
+            .filter(|page| page.budget == budget)?;
+        Some((
+            page.keys.len(),
+            if page.more {
+                page.keys.last().map(String::as_str)
+            } else {
+                None
+            },
+        ))
+    }
+
+    pub(crate) fn record(
+        &mut self,
+        prefix: String,
+        budget: (usize, usize),
+        keys: &[(RecordKey, bool)],
+        more: bool,
+    ) {
+        if self.pages.len() >= 16 && !self.pages.contains_key(&prefix) {
+            self.pages.pop_first();
+        }
+        let keys = keys.iter().map(|(key, _)| key.id.clone()).collect();
+        self.pages
+            .insert(prefix, RuleFreePage { budget, keys, more });
     }
 }
 
@@ -224,6 +303,9 @@ impl EmptyStateRanges {
 }
 
 impl RecordKey {
+    pub(crate) const SCOPE_PREFIX: &str = "scope/";
+    pub(crate) const ADOPTION_PREFIX: &str = "adoption/";
+
     fn head_range(&self, end: &Self, after: Option<&str>) -> Result<(Vec<u8>, Vec<u8>)> {
         check_id(&self.id)?;
         check_id(&end.id)?;
@@ -548,6 +630,40 @@ mod tests {
         assert_eq!(state.invalidations, u64::MAX);
         state.remember_poll(&row, cap, u64::MAX);
         assert!(state.heads.is_empty());
+    }
+
+    #[test]
+    fn rule_pages_invalidate_individual_members_and_new_scope_keys() {
+        let mut state = ReadState::default();
+        let key = |id: String| RecordKey {
+            kind: RecordKind::State,
+            id,
+        };
+        let budget = (1, 2048);
+        for i in 0..17 {
+            let prefix = format!("scope/{i:02}/");
+            let id = format!("{prefix}{}", crate::storage::hash(i.to_string().as_bytes()));
+            state.rules.record(prefix, budget, &[(key(id), true)], true);
+        }
+        assert_eq!(state.rules.pages.len(), 16);
+        let prefix = "scope/16/";
+        let digest = crate::storage::hash(b"16");
+        let last = format!("{prefix}{digest}");
+        state.invalidate(&key("scope/15/new".into()));
+        assert!(state.rules.page("scope/15/", budget).is_none());
+        assert_eq!(
+            state.rules.page(prefix, budget),
+            Some((1, Some(last.as_str())))
+        );
+        assert!(state.rules.page(prefix, (1, 2047)).is_none());
+        state.invalidate(&key(format!("adoption/{digest}")));
+        assert!(state.rules.page(prefix, budget).is_none());
+        state.invalidate(&RecordKey {
+            kind: RecordKind::Memory,
+            id: "14".into(),
+        });
+        assert!(state.rules.page("scope/14/", budget).is_none());
+        assert!(state.rules.page("scope/13/", budget).is_some());
     }
 
     #[test]
