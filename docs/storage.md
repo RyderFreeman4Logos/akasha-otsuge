@@ -7,12 +7,14 @@ runtime can flush writes. Shutdown waits for an active merge. When the source
 and target levels each contain strictly disjoint point ranges, the default
 picker discounts candidates that would rewrite more than the target file size
 times the level multiplier. The merge still includes every overlapping table.
-[Engine changes](https://github.com/RyderFreeman4Logos/akasha-otsuge/compare/4338a790c8edc56ef5ea1e46157427af4815be3c...a543ffc8e966158b91dc1b616eb0706b5926850a)
+Immediate commits sync the write-ahead log. They sync the value log first
+when it has outstanding writes, including writes from earlier groups.
+[Engine changes](https://github.com/RyderFreeman4Logos/akasha-otsuge/compare/4338a790c8edc56ef5ea1e46157427af4815be3c...164e86c4fce1b6264a79bcf95c62262bb1367e45)
 
 The native files and format-2 marker are unchanged. New recall receipts record
 the exact writer revision pinned in Cargo.lock. This build also replays receipts
-from `4338a79`, `44b0e6c` and `1f8ed2f`. Those builds reject receipts written by
-this revision.
+from `4338a79`, `44b0e6c`, `1f8ed2f` and `a543ffc`. Those builds reject receipts
+written by this revision.
 Keep a pre-upgrade checkpoint for a complete application rollback.
 
 LanceDB stores the derived indexes.
