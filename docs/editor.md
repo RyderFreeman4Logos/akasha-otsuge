@@ -98,6 +98,10 @@ If the project already has a search scope file, pass it directly. The lookup use
 akasha-otsuge decision recall 'topic from the task' --scope scope.json --idempotency-key lookup-44
 ```
 
+For a pending recall, run `akasha-otsuge decision result SEARCH_JOB_ID` with
+the returned `job_id`. It waits for the existing search and returns the same
+compact fields. On `WAIT_TIMEOUT`, repeat the command with that ID.
+
 The command waits for search and checks that each selected revision is still applicable under the current grant before returning its claim, scope, conditions and assumptions. Use a fresh key to include newly indexed decisions. If a selected revision has changed, the command returns `STALE_RECALL`. Use the current claim where its scope and conditions apply, then verify each affected consumer. A revision with `origin: memory_edit` may retain assumptions from the earlier discussion. Use its `source_spans` to read exact evidence when an assumption conflicts with the current claim. Run `akasha-otsuge show EVENT_ID --revision REVISION --range START END` using the four values in that span. Historical receipts remain available through `receipt replay`. See [search coverage](retrieval.md#query-and-authority).
 
 ## Ask a configured Runner to investigate

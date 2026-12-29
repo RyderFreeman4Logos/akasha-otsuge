@@ -116,7 +116,7 @@ impl Service {
                     return Err(Error("INVALID_OUTCOME"));
                 }
                 let view = capture
-                    .event(&binding, &log.reference, self.storage.sequence()?)?
+                    .current_event(&binding, &log.reference)?
                     .ok_or(Error("SOURCE_UNAVAILABLE"))?;
                 Domain::new(&self.storage)
                     .permission(&invocation.read_context()?, Some(&view.event.scope))?;

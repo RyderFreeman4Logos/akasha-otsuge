@@ -68,6 +68,32 @@ def process_io(pid):
         return None
 
 
+def read_sample(cgroup, started):
+    pids = {int(pid) for pid in (cgroup / "cgroup.procs").read_text().split()}
+    stats = [memory(pid) for pid in pids if pid != os.getpid()]
+    try:
+        io_stat = {parts[0]: dict(field.split("=", 1) for field in parts[1:])
+                   for parts in (line.split() for line in (cgroup / "io.stat").read_text().splitlines())}
+    except FileNotFoundError:
+        io_stat = None
+    return {
+        "event": "sample", "seconds": time.monotonic() - started,
+        "engine_rss_bytes": sum(item["Rss"] for item in stats),
+        "engine_pss_bytes": sum(item["Pss"] for item in stats),
+        "observer_rss_bytes": memory(os.getpid())["Rss"],
+        "cgroup_current_bytes": int((cgroup / "memory.current").read_text()),
+        "cgroup_peak_bytes": int((cgroup / "memory.peak").read_text()),
+        "memory_events": dict(line.split() for line in (cgroup / "memory.events").read_text().splitlines()),
+        "host_load_average": os.getloadavg(),
+        "host_pressure": {name: path.read_text() if path.exists() else None
+                          for name in ("cpu", "memory", "io")
+                          for path in [pathlib.Path("/proc/pressure") / name]},
+        "io_stat": io_stat,
+        "engine_process_io": {str(pid): process_io(pid) for pid in pids if pid != os.getpid()},
+        "io_coverage": "currently sampled processes; cgroup controller unavailable" if io_stat is None else "cgroup and sampled processes",
+    }
+
+
 def executable_event(child, cgroup):
     try:
         with open(f"/proc/{child.pid}/exe", "rb") as executable:
@@ -106,7 +132,7 @@ def record_exit(samples, release, started, *, result, **details):
         os.close(directory)
     cleanup = release()
     code = result if result is not None and cleanup["removed"] else 1
-    if code == 0 and "scratch_error" in details:
+    if code == 0 and ("scratch_error" in details or "observer_error" in details):
         code = 1
     samples.write(json.dumps(dict(event="exit", code=code, scratch_cleanup=cleanup,
                                   seconds=time.monotonic() - started, **outcome)) + "\n")
@@ -166,31 +192,19 @@ def main():
             except OSError as error:
                 record_exit(samples, release, started, result=None, spawn_error=str(error))
                 raise
-            samples.write(json.dumps(executable_event(child, cgroup)) + "\n")
-            while True:
-                pids = {int(pid) for pid in (cgroup / "cgroup.procs").read_text().split()}
-                stats = [memory(pid) for pid in pids if pid != os.getpid()]
+
+            def observe(read, *args):
+                # Receipt failures must leave the worker's scratch available for recovery.
                 try:
-                    io_stat = {parts[0]: dict(field.split("=", 1) for field in parts[1:])
-                               for parts in (line.split() for line in (cgroup / "io.stat").read_text().splitlines())}
-                except FileNotFoundError:
-                    io_stat = None
-                sample = {
-                    "event": "sample", "seconds": time.monotonic() - started,
-                    "engine_rss_bytes": sum(item["Rss"] for item in stats),
-                    "engine_pss_bytes": sum(item["Pss"] for item in stats),
-                    "observer_rss_bytes": memory(os.getpid())["Rss"],
-                    "cgroup_current_bytes": int((cgroup / "memory.current").read_text()),
-                    "cgroup_peak_bytes": int((cgroup / "memory.peak").read_text()),
-                    "memory_events": dict(line.split() for line in (cgroup / "memory.events").read_text().splitlines()),
-                    "host_load_average": os.getloadavg(),
-                    "host_pressure": {name: path.read_text() if path.exists() else None
-                                      for name in ("cpu", "memory", "io")
-                                      for path in [pathlib.Path("/proc/pressure") / name]},
-                    "io_stat": io_stat,
-                    "engine_process_io": {str(pid): process_io(pid) for pid in pids if pid != os.getpid()},
-                    "io_coverage": "currently sampled processes; cgroup controller unavailable" if io_stat is None else "cgroup and sampled processes",
-                }
+                    return read(*args)
+                except Exception as error:
+                    stop(child)
+                    record_exit(samples, release, started, result=child.poll(), observer_error=str(error))
+                    raise
+
+            samples.write(json.dumps(observe(executable_event, child, cgroup)) + "\n")
+            while True:
+                sample = observe(read_sample, cgroup, started)
                 failure = {}
                 if required:
                     # The startup envelope includes workspace that the worker is allowed to use.

@@ -12,7 +12,7 @@ impl Capture<'_> {
         Self::event_with(binding, reference, |key| self.storage.at(key, at))
     }
 
-    pub(super) fn current_event(
+    pub(crate) fn current_event(
         &self,
         binding: &CaptureBinding,
         reference: &EventRef,
@@ -176,10 +176,12 @@ impl Capture<'_> {
         at: u64,
         limit: usize,
     ) -> Result<LineagePage> {
-        self.storage.check_point(at)?;
+        let point = self.storage.read_point(at)?;
         if limit == 0 || limit > 64 || !valid_ref(tip) {
             return Err(error("INVALID_CAPTURE_PAGE"));
         }
+        let read =
+            |reference: &EventRef| Self::event_with(binding, reference, |key| point.get(key));
         let mut page = LineagePage {
             events: Vec::new(),
             next: Some(tip.clone()),
@@ -187,16 +189,23 @@ impl Capture<'_> {
             read_seq: at,
         };
         let mut seen = BTreeSet::new();
+        let mut verified_parent = None;
         while let Some(reference) = page.next.take() {
             if !seen.insert(digest(&reference)?) {
                 return Err(error("CAPTURE_PARENT_CYCLE"));
             }
-            let Some(event) = self.event(binding, &reference, at)? else {
+            let event = if let Some(parent) = verified_parent.take() {
+                parent
+            } else if let Some(tip) = read(&reference)? {
+                tip
+            } else {
                 page.missing = Some(reference);
                 break;
             };
             if let Some(parent) = &event.event.metadata.parent {
-                if let Some(ancestor) = self.event(binding, parent, at)? {
+                // Validate the edge even at the page limit, then reuse it if we continue.
+                verified_parent = read(parent)?;
+                if let Some(ancestor) = &verified_parent {
                     if (ancestor.event.metadata.branch != event.event.metadata.branch
                         || ancestor.event.reference.source != event.event.reference.source)
                         && event.event.metadata.fork_cutoff.as_ref() != Some(parent)
@@ -226,7 +235,7 @@ impl Capture<'_> {
         event: &EventView,
         at: u64,
     ) -> Result<Vec<EventRef>> {
-        self.storage.check_point(at)?;
+        let point = self.storage.read_point(at)?;
         let mut refs = event.event.metadata.parent.iter().collect::<Vec<_>>();
         if let EventKind::Compaction {
             first,
@@ -242,7 +251,9 @@ impl Capture<'_> {
         }
         let mut missing = Vec::new();
         for reference in refs {
-            if self.event(binding, reference, at)?.is_none() && !missing.contains(reference) {
+            if Self::event_with(binding, reference, |key| point.get(key))?.is_none()
+                && !missing.contains(reference)
+            {
                 missing.push(reference.clone());
             }
         }

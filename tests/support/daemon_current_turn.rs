@@ -521,22 +521,24 @@ fn native_decision_recall_returns_the_checked_project_choice_without_starting_a_
             "BINDING_CONFLICT"
         );
         let mut read = native(&daemon, host, event.clone());
-        if let Some(command) = read["data"]["resume_command"].as_array() {
-            let id = read["data"]["job_id"].as_str().unwrap();
-            assert_eq!(
-                command,
-                json!(["akasha-otsuge", "job", "show", id, "--check-selected"])
-                    .as_array()
-                    .unwrap()
-            );
-            assert_eq!(
-                extraction_tests::finished(&daemon, id)["state"],
-                "succeeded"
-            );
+        let id = read["data"]["job_id"].as_str().unwrap().to_owned();
+        let command = ["decision", "result", id.as_str()];
+        let resumed = daemon.cli(&command);
+        if let Some(resume) = read["data"].get("resume_command") {
+            assert_eq!(resume, &json!(["akasha-otsuge", "decision", "result", id]));
             read = native(&daemon, host, event.clone());
         }
         assert_eq!(read["data"]["state"], "succeeded", "{host}: {read}");
+        assert_eq!(resumed["data"]["job_id"], id);
+        assert_eq!(resumed["data"]["state"], "succeeded");
+        assert!(resumed["data"].get("retrieval_plan").is_none());
         let result = &read["data"]["result"];
+        let checked = &resumed["data"]["result"];
+        assert!(checked.get("output").is_none());
+        assert!(checked["checked_at_seq"].is_u64());
+        for field in ["items", "rules", "receipt_id", "search_read_seq"] {
+            assert_eq!(checked[field], result[field]);
+        }
         assert!(result["checked_at_seq"].is_u64());
         let selected = ["items", "rules"]
             .into_iter()
@@ -553,7 +555,12 @@ fn native_decision_recall_returns_the_checked_project_choice_without_starting_a_
                 .iter()
                 .all(|j| j["grill_plan"].is_null() && j["consult_plan"].is_null())
         );
+        assert_eq!(
+            command_error(&daemon, &["decision", "result", "seed-sync"]),
+            "INVALID_ARGUMENT"
+        );
         daemon.cli(&["access", "revoke"]);
+        assert_eq!(command_error(&daemon, &command), "READ_DENIED");
         assert_eq!(native(&daemon, host, event)["error"]["code"], "READ_DENIED");
     }
 }

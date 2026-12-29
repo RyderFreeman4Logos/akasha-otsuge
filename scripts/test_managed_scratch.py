@@ -207,6 +207,43 @@ with allocate(Path(sys.argv[1]), Path(sys.argv[2])) as (payload, release):
                 self.assertTrue(exit_row["scratch_cleanup"]["removed"])
                 self.assertFalse(payload.exists())
 
+    def test_failed_observation_reaps_worker_and_records_failure_before_cleanup(self):
+        from spikes import measure
+        for stage in ("executable_event", "memory"):
+            receipt = self.base / (stage + ".jsonl")
+            with self.subTest(stage=stage), self.dedicated_group(), \
+                    patch.dict(os.environ, AKASHA_MEASURE_SCRATCH_MIN_BYTES="0"), \
+                    patch.object(sys, "argv", ["measure", str(receipt), "worker"]), \
+                    patch.object(measure, "executable_event", return_value={"event": "executable"}), \
+                    patch.object(measure, stage, side_effect=PermissionError("sample unavailable")), \
+                    patch.object(measure.subprocess, "Popen") as spawn, \
+                    patch.object(scratch, "live_members", return_value=[]), \
+                    patch.object(scratch, "guard_consumers", return_value=set()), \
+                    patch.object(scratch, "finish", wraps=scratch.finish) as finish:
+                child = spawn.return_value
+                child.poll.return_value = None
+
+                def terminate():
+                    payload = Path(spawn.call_args.kwargs["env"]["TMPDIR"])
+                    (payload / "data").write_text("worker scratch")
+                    child.poll.return_value = 0
+
+                child.terminate.side_effect = terminate
+                with self.assertRaisesRegex(PermissionError, "sample unavailable"):
+                    measure.main()
+                child.terminate.assert_called_once()
+                child.wait.assert_called_once_with(timeout=5)
+                finish.assert_called_once()
+                rows = list(map(json.loads, receipt.read_text().splitlines()))
+                payload = Path(rows[0]["native_environment"]["TMPDIR"])
+                self.assertEqual([line["event"] for line in rows[-2:]], ["native_exit", "exit"])
+                self.assertEqual(rows[-2]["native_code"], 0)
+                self.assertEqual(rows[-2]["observer_error"], "sample unavailable")
+                self.assertEqual(rows[-1]["code"], 1)
+                self.assertTrue(rows[-1]["scratch_cleanup"]["removed"])
+                self.assertFalse(payload.exists())
+                self.assertFalse(any((self.root / "leases").iterdir()))
+
     def test_preflight_surfaces_failed_cleanup_without_creating_receipt(self):
         from spikes import measure
         receipt = self.base / "denied.jsonl"

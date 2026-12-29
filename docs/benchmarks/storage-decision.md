@@ -254,7 +254,11 @@ time, service cgroup, receipt path, expiry and optional `AKASHA_SCRATCH_ISSUE`
 label. Keep archives, packages, and receipts outside run directories.
 
 The observer syncs samples and a `native_exit` event to disk before releasing
-scratch. A failure before that sync leaves a marked directory for crash
+scratch. If executable inspection or sampling fails, the observer first stops
+the worker and records its actual exit code and the observation error. A run
+with an observation or space error fails even if the worker exits successfully
+or reports the signal expected by an interruption test.
+A failure to sync the exit record leaves a marked directory for crash
 recovery. Without user extended attributes the observer attempts cleanup
 while it still holds the directory open. Only the final `exit` event includes
 the cleanup result. If that event is missing, the run is incomplete even if

@@ -137,7 +137,7 @@ fn decode(
     if kind != "session_meta" {
         let previous = parent.as_ref().ok_or_else(invalid)?;
         if Capture::new(store)
-            .event(binding, previous, store.sequence()?)?
+            .current_event(binding, previous)?
             .is_none()
         {
             return Err(invalid());

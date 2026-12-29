@@ -764,6 +764,7 @@ impl VectorIndex {
                     Arc::new(Ranking {
                         snapshot,
                         ids: ids.into_boxed_slice(),
+                        prefix: Box::default(),
                     }),
                 )
                 .await;

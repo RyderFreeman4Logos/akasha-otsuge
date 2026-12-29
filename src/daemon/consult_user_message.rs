@@ -9,7 +9,7 @@ fn native_recall_result(key: &str, read: &Value) -> Result<Value> {
     if job["state"] == "succeeded" {
         result["result"] = ipc::checked_decision_result(&job["result"])?;
     } else if read["error"]["code"] == "WAIT_TIMEOUT" {
-        result["resume_command"] = json!(["akasha-otsuge", "job", "show", key, "--check-selected"]);
+        result["resume_command"] = json!(["akasha-otsuge", "decision", "result", key]);
     } else {
         result["error"] = json!(job["error"].as_str().unwrap_or("JOB_FAILED"));
         if result["error"] == "INDEX_NOT_READY" {
@@ -320,7 +320,7 @@ mod recall_tests {
         let result = native_recall_result("accepted", &read).unwrap();
         assert_eq!(
             result,
-            json!({"job_id":"accepted","resume_command":["akasha-otsuge","job","show","accepted","--check-selected"]})
+            json!({"job_id":"accepted","resume_command":["akasha-otsuge","decision","result","accepted"]})
         );
     }
 }

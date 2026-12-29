@@ -598,11 +598,27 @@ fn patch_filters_old_search_versions_but_preserves_receipts_and_original_bytes()
     let stale = rpc(&daemon, "cold-stale", checked_old.clone());
     assert_eq!(stale["error"]["code"], "STALE_RECALL");
     assert!(stale.get("data").is_none());
+    let result = daemon
+        .command()
+        .args(["decision", "result", "old-search"])
+        .output()
+        .unwrap();
+    assert!(!result.status.success());
+    assert!(result.stdout.is_empty());
+    let error: Value = serde_json::from_slice(&result.stderr).unwrap();
+    assert_eq!(error["error"]["code"], "STALE_RECALL");
+    assert!(error.get("data").is_none());
     let checked = daemon.cli(&["job", "show", "fresh-search", "--check-selected"]);
     assert_eq!(
         checked["data"]["result"]["output"],
         fresh["result"]["output"]
     );
+    let compact = daemon.cli(&["decision", "result", "fresh-search"]);
+    assert_eq!(
+        compact["data"]["result"]["items"][0]["revision"],
+        receipt["data"]["commit_seq"]
+    );
+    assert!(compact.to_string().len() < checked.to_string().len());
     daemon.cli(&["access", "revoke"]);
     let denied = rpc(&daemon, "revoked", checked_old);
     assert_eq!(denied["error"]["code"], "READ_DENIED");

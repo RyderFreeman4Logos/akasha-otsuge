@@ -1198,6 +1198,67 @@ async fn single_frame_capture_reads_each_current_event_in_one_snapshot() {
     store.close().await.unwrap();
 }
 
+#[tokio::test]
+async fn capture_lineage_and_missing_references_each_use_one_fixed_snapshot() {
+    use crate::capture::{Capture, EventDraft, EventKind, EventRef};
+    let root = std::env::temp_dir().join(format!("akasha-lineage-{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    let _fixture = OwnedFixture(root.clone());
+    let store = Storage::open(&config(&root)).await.unwrap();
+    let (binding, mut event, ingress, _) = capture_input();
+    let capture = Capture::new(&store);
+    let ingest = async |event: &EventDraft| {
+        capture
+            .ingest(&binding, event, b"raw", &ingress, None, 1)
+            .await
+            .unwrap()
+    };
+    event.text.clear();
+    event.kind = EventKind::Execution;
+    let first = ingest(&event).await.event.reference;
+    let late = EventRef {
+        event_id: "late".into(),
+        ..first.clone()
+    };
+    event.event_id = "middle".into();
+    event.parent = Some(late.clone());
+    let middle = ingest(&event).await;
+    event.event_id = "tip".into();
+    event.parent = Some(middle.event.reference.clone());
+    event.kind = EventKind::Compaction {
+        first: first.into(),
+        last: late.clone().into(),
+        originals: vec![late.clone()],
+    };
+    let tip = ingest(&event).await;
+
+    // Backfill the missing parent, closing a cycle beyond the historical page.
+    event.event_id = late.event_id.clone();
+    event.kind = EventKind::Execution;
+    let now = ingest(&event).await.revision;
+    let page = |at, limit| capture.lineage(&binding, &tip.event.reference, at, limit);
+    TRANSACTION_BEGINS
+        .scope(std::cell::Cell::new(0), async {
+            let old = page(tip.revision, 2).unwrap();
+            assert_eq!(TRANSACTION_BEGINS.with(|n| n.replace(0)), 1);
+            assert_eq!(old.events, [tip.clone(), middle.clone()]);
+            assert_eq!(old.missing, Some(late.clone()));
+            assert!(old.next.is_none());
+            assert_eq!(
+                capture
+                    .missing_references(&binding, &tip, tip.revision)
+                    .unwrap(),
+                std::slice::from_ref(&late)
+            );
+            assert_eq!(TRANSACTION_BEGINS.with(std::cell::Cell::get), 1);
+        })
+        .await;
+    assert_eq!(page(now, 2).unwrap().next, Some(late));
+    assert_eq!(page(now, 3).unwrap().next, Some(middle.event.reference));
+    assert_eq!(page(now, 4).unwrap_err().code, "CAPTURE_PARENT_CYCLE");
+    store.close().await.unwrap();
+}
+
 #[test]
 #[ignore = "launched only by the capture crash supervisor"]
 fn capture_crash_child() {

@@ -43,6 +43,7 @@ Commands:
   decision correct INVOCATION_ID MEMORY_ID --revision NUMBER --claim TEXT [--qualifiers JSON] --idempotency-key ID
   decision correct INVOCATION_ID --grill-group JSON --claim TEXT [--qualifiers JSON] --idempotency-key ID
   decision recall QUERY (--project PROJECT | --scope JSON_FILE) --idempotency-key ID
+  decision result SEARCH_JOB_ID
   index rebuild --idempotency-key ID
   index status [--build-epoch]
   search QUERY --scope JSON_FILE --idempotency-key ID
@@ -629,9 +630,15 @@ async fn execute(args: Vec<std::ffi::OsString>) -> Result<u8> {
                 idempotency_key: (*id).into(),
             })
         }
-        ["job", "show", id] | ["job", "show", id, "--check-selected"] => Some(Command::JobShow {
+        ["decision", "result", id] | ["job", "show", id, "--check-selected"] => {
+            Some(Command::JobShow {
+                id: (*id).into(),
+                check_selected: true,
+            })
+        }
+        ["job", "show", id] => Some(Command::JobShow {
             id: (*id).into(),
-            check_selected: command.len() == 4,
+            check_selected: false,
         }),
         ["outcome", "run", _, "--", _, ..] => None,
         ["outcome", "log", id, index, flags @ ..] => {

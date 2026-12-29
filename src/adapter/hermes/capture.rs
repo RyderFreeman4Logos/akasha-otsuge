@@ -95,9 +95,7 @@ pub(super) async fn reconcile_frames(
     let mut deduplicated = 0;
     for frame in frames.iter().skip(cursor.next).take(limit) {
         let event_ref = reference(frame);
-        let duplicate = capture
-            .event(&binding, &event_ref, store.sequence()?)?
-            .is_some();
+        let duplicate = capture.current_event(&binding, &event_ref)?.is_some();
         cursor.next += 1;
         cursor.tip = Some(event_ref);
         let checkpoint = Checkpoint {

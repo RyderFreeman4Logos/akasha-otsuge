@@ -12,16 +12,20 @@ pub(super) async fn finish(
         let exit = response_exit_code(&reply);
         Ok((reply, exit))
     };
+    let resume = matches!(command, ["decision", "result", _]);
     if response.get("error").is_some() {
+        if resume && response.get("data").is_some() {
+            return Err(Error("PROTOCOL_INVALID"));
+        }
         return outcome(response);
     }
     let (id_field, checked, grill) = match command {
-        ["decision", "recall", ..] => ("id", true, false),
+        ["decision", "recall" | "result", ..] => ("id", true, false),
         ["decision", "correct", ..] => ("sync_job_id", false, false),
         ["grill", "answers", ..] => ("job_id", false, true),
         _ => return outcome(response),
     };
-    if response["data"].get("sync_error").is_some() {
+    if id_field == "sync_job_id" && response["data"].get("sync_error").is_some() {
         response["error"] = json!({"code":response["data"]["sync_error"]});
         return outcome(response);
     }
@@ -29,6 +33,9 @@ pub(super) async fn finish(
         .as_str()
         .ok_or(Error("PROTOCOL_INVALID"))?
         .to_owned();
+    if resume && id != command[2] {
+        return Err(Error("PROTOCOL_INVALID"));
+    }
     let follow = |kind: &'static str, command| async move {
         let now = ipc::now_ms()?;
         ipc::call(
@@ -56,14 +63,20 @@ pub(super) async fn finish(
             },
         )
     };
-    // GrillAnswers already authorized and loaded the checkpoint. Recall still
-    // needs its checked JobShow even when admission returns a completed job.
-    let read = if grill
+    // Only GrillAnswers and a checked JobShow can satisfy the first read.
+    // Recall admission needs a checked JobShow even for a completed job.
+    let read = if (grill || resume)
         && matches!(
             response["data"]["state"].as_str(),
             Some("succeeded" | "failed" | "cancelled")
         ) {
-        Ok(response.take())
+        if grill {
+            Ok(response.take())
+        } else {
+            let mut reply = json!({});
+            reply["data"] = response["data"].take();
+            Ok(reply)
+        }
     } else {
         if checked || grill {
             response["data"] = json!({"job_id":id});
@@ -125,6 +138,9 @@ pub(super) async fn finish(
     if grill {
         response = read.clone();
     } else if checked {
+        if resume && job["id"] != id {
+            return Err(Error("PROTOCOL_INVALID"));
+        }
         response["data"] = json!({"job_id":id,"state":state});
         if state == "succeeded" {
             response["data"]["result"] = ipc::checked_decision_result(&job["result"])?;
@@ -227,6 +243,56 @@ mod tests {
                     1
                 );
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn decision_result_projects_a_checked_job_without_another_read() {
+        let socket = std::path::Path::new("/dev/null/missing.sock");
+        let command = ["decision", "result", "search"];
+        let mut ready = json!({"request_id":"request","data":{
+            "id":"search","state":"succeeded","retrieval_plan":{"query":"private"},
+            "result":{"retrieval_mode":"checked_selection","checked_at_seq":12,
+                "output":r#"{"items":[],"rules":[],"status":"no_hit","query":"private"}"#}
+        }});
+        let compact = ipc::checked_decision_result(&ready["data"]["result"]).unwrap();
+        let (reply, exit) = finish(socket, &command, ready.clone(), Duration::ZERO)
+            .await
+            .unwrap();
+        assert_eq!(exit, 0);
+        assert_eq!(
+            reply,
+            json!({"request_id":"request","data":{
+                "job_id":"search","state":"succeeded","result":compact
+            }})
+        );
+        ready["data"]["result"]["retrieval_mode"] = json!("receipt_replay");
+        assert_eq!(
+            finish(socket, &command, ready, Duration::ZERO)
+                .await
+                .unwrap_err()
+                .0,
+            "PROTOCOL_INVALID"
+        );
+    }
+
+    #[tokio::test]
+    async fn decision_result_keeps_raw_jobs_out_of_errors() {
+        for (state, code) in [
+            ("running", "WAIT_TIMEOUT"),
+            ("failed", "INDEX_NOT_READY"),
+            ("cancelled", "CANCELLED"),
+        ] {
+            let (reply, exit) = finish(
+                std::path::Path::new("/dev/null/missing.sock"),
+                &["decision", "result", "search"],
+                json!({"data":{"id":"search","state":state,"error":code,"result":"private","retrieval_plan":{"query":"private"}}}),
+                Duration::ZERO,
+            ).await.unwrap();
+            assert_eq!(exit, 1);
+            assert_eq!(reply["error"]["code"], code);
+            assert_eq!(reply["data"]["job_id"], "search");
+            assert!(!reply.to_string().contains("private"));
         }
     }
 

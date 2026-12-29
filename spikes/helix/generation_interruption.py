@@ -110,6 +110,8 @@ def wait_interrupted(attempt, worker):
             or terminal['event'] != 'exit' or terminal['native_code'] != native['native_code']
             or terminal['code'] != native['native_code']):
         raise ValueError(f'missing matching SIGKILL exit receipts: {samples}')
+    if any('observer_error' in row or 'scratch_error' in row for row in (native, terminal)):
+        raise ValueError(f'interrupted run reported an observation or space failure: {samples}')
     cleanup = terminal.get('scratch_cleanup') or {}
     if (cleanup.get('removed') is not True or cleanup.get('lease_retirement_confirmed') is not True
             or cleanup.get('path') != events[0]['native_environment']['TMPDIR']):
