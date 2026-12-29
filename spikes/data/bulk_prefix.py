@@ -54,6 +54,17 @@ def read_proc(pid):
     return int(io["write_bytes"]), int(status["VmHWM"].split()[0]) * 1024
 
 
+def check_baseline(args):
+    previous = args.reuse_baseline.resolve(strict=True)
+    old = json.loads((previous / "admission.json").read_text())
+    admission = json.loads((args.output / "admission.json").read_text())
+    require(old["scripts"] == admission["scripts"] and old["rows"] == args.rows
+            and all(old["binaries"][key] == admission["binaries"][key] for key in ("baseline", "seeder", "auditor"))
+            and (previous / "inputs.json").read_bytes() == (args.output / "inputs.json").read_bytes(),
+            "different benchmark inputs or baseline build")
+    return previous
+
+
 def prepare(args):
     inventory = json.loads(pathlib.Path(__file__).with_name("sources.json").read_text())["sources"][0]
     sources = []
@@ -71,6 +82,8 @@ def prepare(args):
     manifest = {"rows": args.rows, "dimensions": 1536, "model": "retained-dbpedia-1536",
                     "repository": inventory["repository"], "revision": inventory["revision"], "sources": sources}
     publish(args.output / "inputs.json", manifest)
+    if args.reuse_baseline:
+        check_baseline(args)
     binding = args.output / "binding.json"
     publish(binding, {"source_manifest_sha256": sha(args.output / "inputs.json"), "observed_time_ms": 1})
     seed = args.output / "seed"
@@ -370,13 +383,8 @@ def main():
         try:
             results = {}
             if args.reuse_baseline:
-                previous = args.reuse_baseline.resolve(strict=True)
-                old = json.loads((previous / "admission.json").read_text())
-                admission = json.loads((args.output / "admission.json").read_text())
-                require(old["scripts"] == admission["scripts"] and old["rows"] == args.rows
-                        and all(old["binaries"][key] == admission["binaries"][key] for key in ("baseline", "seeder", "auditor"))
-                        and (previous / "inputs.json").read_bytes() == (args.output / "inputs.json").read_bytes(),
-                        "different benchmark inputs or baseline build")
+                # Recheck the external baseline after the potentially long seed build.
+                previous = check_baseline(args)
                 prior_seed = json.loads((previous / "seed.json").read_text())
                 seed = json.loads((args.output / "seed.json").read_text())
                 require(all(prior_seed[key] == seed[key] for key in ("acknowledgements_sha256", "rows", "vectors",
