@@ -29,8 +29,8 @@ class BulkPrefixTests(unittest.TestCase):
         bulk.publish(root / "admission.json", admission)
         bulk.publish(previous / "admission.json", admission)
 
-        def rejected_before_seed():
-            with self.assertRaisesRegex(ValueError, "different benchmark inputs or baseline build"):
+        def rejected_before_seed(error=ValueError, message="different benchmark inputs or baseline build"):
+            with self.assertRaisesRegex(error, message):
                 bulk.prepare(args)
             self.assertFalse((root / "seed").exists())
 
@@ -39,6 +39,29 @@ class BulkPrefixTests(unittest.TestCase):
         self.assertEqual(bulk.check_baseline(args), previous.resolve())
         bulk.publish(previous / "admission.json", dict(admission, scripts={"controller": "old"}))
         rejected_before_seed()
+        bulk.publish(previous / "admission.json", admission)
+
+        rejected_before_seed(FileNotFoundError, "seed.json")
+        seed = dict(rows=args.rows, vectors=128, indexed_text_bytes=50000, acknowledgements_sha256="a" * 64)
+        bulk.publish(previous / "seed.json", dict(seed, rows=1))
+        rejected_before_seed(ValueError, "baseline seed")
+        bulk.publish(previous / "seed.json", seed)
+        (previous / "baseline").mkdir()
+        rejected_before_seed(FileNotFoundError, "result.json")
+        receipt = previous / "baseline/result.json"
+        result = dict(rows=args.rows, vectors=128, pair_multiset_sha256="b" * 64,
+                      reopened_scope_witnesses=[{"partition": f"p{i}", "id": f"m{i}", "revision": 2 * i + 3} for i in range(8)])
+        bulk.publish(receipt, result)
+        rejected_before_seed(ValueError, "baseline result")
+        result["write_bytes_per_logical_byte"] = 3.0
+        witnesses = result["reopened_scope_witnesses"]
+        bulk.publish(receipt, dict(result, reopened_scope_witnesses=[witnesses[0]] * 8))
+        rejected_before_seed(ValueError, "baseline result")
+        bulk.publish(receipt, dict(result, reopened_scope_witnesses=[dict(witnesses[0], revision=True), *witnesses[1:]]))
+        rejected_before_seed(ValueError, "baseline result")
+        bulk.publish(receipt, result)
+        self.assertEqual(bulk.read_baseline(args),
+                         (seed, result, {"receipt": str(receipt.resolve()), "sha256": bulk.sha(receipt)}))
 
     def test_recheck_space_for_each_independent_copy(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
