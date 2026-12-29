@@ -315,8 +315,17 @@ impl Domain<'_> {
                 .revision(memory_id, state.commit_seq)?
                 .ok_or_else(|| error("DOMAIN_CORRUPT"))?,
         };
+        Self::check_adoption(&state, &head, memory)
+    }
+
+    fn check_adoption(
+        state: &Revision,
+        head: &AdoptionHead,
+        memory: MemoryView,
+    ) -> Result<MemoryView> {
         if head.schema_version != 1
-            || head.memory_id != memory_id
+            || head.memory_id != memory.revision.key.id
+            || state.commit_seq != memory.revision.commit_seq
             || head.scope != memory.record.draft.scope
             || head.active != (memory.record.lifecycle == Lifecycle::Active)
             || state.previous != memory.record.previous_adoption
@@ -480,7 +489,10 @@ impl Domain<'_> {
             return Err(error("DOMAIN_CORRUPT"));
         }
         let seq = state.commit_seq;
-        let memory = self.resolve_adoption(state, &head.memory_id, None)?;
+        let revision = point
+            .revision(&memory_key(&head.memory_id), seq)?
+            .ok_or_else(|| error("DOMAIN_CORRUPT"))?;
+        let memory = Self::check_adoption(&state, &head, self.read_memory(revision)?)?;
         if point
             .get(&adoption_key(&head.memory_id))?
             .map(|v| v.commit_seq)
@@ -488,7 +500,10 @@ impl Domain<'_> {
         {
             return Err(error("DOMAIN_CORRUPT"));
         }
-        Ok(Some(self.timed(memory)?))
+        Ok(Some(TimedMemory {
+            memory,
+            recorded_at_ms: point.recorded_at_ms(seq)?,
+        }))
     }
 
     /// Exact scope equality; process at most `limit` memberships plus one key of lookahead.

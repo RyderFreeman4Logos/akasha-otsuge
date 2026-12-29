@@ -322,15 +322,7 @@ impl Storage {
     }
 
     pub fn recorded_at_ms(&self, seq: u64) -> Result<u64> {
-        self.check_point(seq)?;
-        if seq == 0 {
-            return Err(StorageError::new("INVALID_READ_POINT"));
-        }
-        sequence(
-            self.tree
-                .begin()?
-                .get(format!("clock/{seq:020}").as_bytes())?,
-        )
+        self.read_point(seq)?.recorded_at_ms(seq)
     }
 
     fn keys(&self, start: Vec<u8>, end: Vec<u8>, limit: usize) -> Result<Vec<Vec<u8>>> {
@@ -412,10 +404,10 @@ impl Storage {
     }
 
     pub(crate) fn read_point(&self, at: u64) -> Result<ReadPoint> {
-        let tx = self.tree.begin()?;
         if at > i64::MAX as u64 {
             return Err(StorageError::new("INVALID_READ_POINT"));
         }
+        let tx = self.tree.begin()?;
         let validated_at_seq = sequence(tx.get(SEQUENCE)?)?;
         if at > validated_at_seq {
             return Err(StorageError::new("INVALID_READ_POINT"));
@@ -436,6 +428,24 @@ pub(crate) struct ReadPoint {
 }
 
 impl ReadPoint {
+    fn check_seq(&self, seq: u64) -> Result<()> {
+        if seq == 0 || seq > self.at {
+            return Err(StorageError::new("INVALID_READ_POINT"));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn recorded_at_ms(&self, seq: u64) -> Result<u64> {
+        self.check_seq(seq)?;
+        sequence(self.tx.get(format!("clock/{seq:020}").as_bytes())?)
+    }
+
+    pub(crate) fn revision(&self, key: &RecordKey, seq: u64) -> Result<Option<Revision>> {
+        check_id(&key.id)?;
+        self.check_seq(seq)?;
+        read_revision(&self.tx, key, seq)
+    }
+
     pub(crate) fn head_keys_at(
         &self,
         start: &RecordKey,

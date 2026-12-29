@@ -635,6 +635,58 @@ fn commit_replaces_legacy_counter_history_and_preserves_active_readers() {
     });
 }
 
+#[tokio::test]
+async fn read_point_bounds_revision_and_clock_to_the_same_snapshot() {
+    let root = std::env::temp_dir().join(format!("akasha-point-clock-{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    let _fixture = OwnedFixture(root.clone());
+    let store = Storage::open(&config(&root)).await.unwrap();
+    let changes = chunks();
+    store.commit_evidence(&changes, 1).await.unwrap();
+    let key = &changes[0].key;
+    let point = store.read_point(1).unwrap();
+    assert_eq!(point.validated_at_seq, 2);
+    for seq in [0, 2] {
+        assert_eq!(
+            point.revision(key, seq).unwrap_err().code,
+            "INVALID_READ_POINT"
+        );
+        assert_eq!(
+            point.recorded_at_ms(seq).unwrap_err().code,
+            "INVALID_READ_POINT"
+        );
+    }
+    let clock = store.recorded_at_ms(1).unwrap();
+    let mut tx = store.tree.begin().unwrap();
+    tx.set(key.revision(1).as_bytes(), b"broken").unwrap();
+    tx.delete(b"clock/00000000000000000001").unwrap();
+    tx.set(b"clock/00000000000000000002", b"broken").unwrap();
+    tx.commit().await.unwrap();
+    drop(tx);
+    assert_eq!(point.recorded_at_ms(1).unwrap(), clock);
+    assert_eq!(
+        point.revision(key, 1).unwrap().unwrap().content,
+        changes[0].content
+    );
+    drop(point);
+    for seq in [1, 2] {
+        assert_eq!(
+            store.recorded_at_ms(seq).unwrap_err().code,
+            "STORAGE_CORRUPT"
+        );
+    }
+    assert_eq!(
+        store
+            .read_point(1)
+            .unwrap()
+            .revision(key, 1)
+            .unwrap_err()
+            .code,
+        "STORAGE_CORRUPT"
+    );
+    store.close().await.unwrap();
+}
+
 fn chunks() -> [Change; 2] {
     ["raw", "source"].map(|id| request(id).changes.remove(0))
 }

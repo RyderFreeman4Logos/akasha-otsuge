@@ -127,11 +127,12 @@ impl Input {
 
 impl Storage {
     pub(crate) fn import_identity(&self) -> Result<Option<ImportIdentity>> {
-        let Some(bytes) = self.tree.begin()?.get(IMPORT)? else {
+        let tx = self.tree.begin()?;
+        let Some(bytes) = tx.get(IMPORT)? else {
             return Ok(None);
         };
         let identity: ImportIdentity = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
-        if identity.commit_seq > self.sequence()? || !identity.valid() {
+        if identity.commit_seq > super::sequence(tx.get(super::SEQUENCE)?)? || !identity.valid() {
             return Err(invalid());
         }
         Ok(Some(identity))

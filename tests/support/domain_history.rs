@@ -1527,6 +1527,14 @@ async fn overlapping_state_readers_keep_the_cursor_when_a_prefix_hits_the_byte_l
     };
     let prefix = page(None, budget(4)).await;
     assert_eq!((prefix.examined, prefix.items.len()), (4, 3));
+    for item in &prefix.items {
+        assert_eq!(
+            item.recorded_at_ms,
+            store
+                .recorded_at_ms(item.memory.revision.commit_seq)
+                .unwrap()
+        );
+    }
     assert!(prefix.next.is_some());
     let mut small = budget(2);
     small.max_bytes = serde_json::to_vec(&prefix.items[0]).unwrap().len();

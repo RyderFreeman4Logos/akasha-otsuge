@@ -12,9 +12,33 @@ def encode(value):
     ).encode()
 
 
+async def finish_write(operation):
+    # Repeated cancellation must not close a journal underneath its writer.
+    pending = asyncio.create_task(operation)
+    cancelled = None
+    while not pending.done():
+        try:
+            # Cancel only this wait. Retrieve any write error exactly once below.
+            await asyncio.wait((pending,))
+        except asyncio.CancelledError as error:
+            cancelled = error
+    if pending.cancelled():
+        # TaskGroup treats a cancelled child as successful termination.
+        raise RuntimeError("journal write cancelled")
+    pending.result()
+    if cancelled is not None:
+        raise cancelled
+
+
+class JournalError(RuntimeError):
+    """The interval cannot continue without a known durable journal head."""
+
+
 class Journal:
-    def __init__(self, path):
-        self.file = path.open("xb")
+    def __init__(self, path, *, on_commit=None):
+        self.on_commit = on_commit
+        self.file = path.open("xb", buffering=0)
+        self.broken = False
         self.sequence = 0
         self.previous = "0" * 64
         self.lock = asyncio.Lock()
@@ -26,27 +50,38 @@ class Journal:
 
     async def append(self, value):
         async with self.lock:
+            if self.broken:
+                raise JournalError("journal previously failed")
             record = dict(sequence=self.sequence + 1, previous_sha256=self.previous, value=value)
-            line = encode(record) + b"\n"
+            try:
+                line = encode(record) + b"\n"
+            except Exception as error:
+                raise JournalError(str(error)) from error
             if len(line) > 4 * 1024**2:
-                raise ValueError("journal record exceeds bound")
+                raise JournalError("journal record exceeds bound")
 
             def write():
-                self.file.write(line)
-                self.file.flush()
+                remaining = memoryview(line)
+                while remaining:
+                    written = self.file.write(remaining)
+                    if written is None or written <= 0:
+                        raise OSError("short journal write")
+                    remaining = remaining[written:]
                 os.fsync(self.file.fileno())
 
-            pending = asyncio.create_task(asyncio.to_thread(write))
-            try:
-                await asyncio.shield(pending)
-            except asyncio.CancelledError:
-                # Finish the admitted disk write before a cancelled caller can close the file.
-                await pending
+            async def commit():
+                await asyncio.to_thread(write)
                 self.sequence += 1
                 self.previous = hashlib.sha256(line).hexdigest()
-                raise
-            self.sequence += 1
-            self.previous = hashlib.sha256(line).hexdigest()
+                if self.on_commit is not None:
+                    self.on_commit(value)
+
+            try:
+                await finish_write(commit())
+            except Exception as error:
+                # A failed sync can leave a complete but unconfirmed line.
+                self.broken = True
+                raise JournalError(str(error)) from error
 
     def close(self):
         self.file.close()
