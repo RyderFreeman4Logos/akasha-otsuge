@@ -783,10 +783,18 @@ async fn evidence_conflict_rolls_back_every_staged_chunk() {
             1
         );
     }
+    let mut ordinary = request("ordinary");
+    ordinary.changes = vec![a.clone()];
     assert_eq!(
         store.commit_evidence(&[a.clone(), b, a], 2).await.unwrap(),
         [2, 1, 2]
     );
+    assert_eq!(
+        store.commit(&ordinary).await.unwrap_err().code,
+        "REVISION_CONFLICT"
+    );
+    assert_eq!(store.sequence().unwrap(), 2);
+    assert!(store.receipt("ordinary").unwrap().is_none());
     store.close().await.unwrap();
 }
 
