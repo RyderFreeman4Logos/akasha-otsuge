@@ -485,6 +485,9 @@ scanner. Compile with `rustc --edition 2024 -O -C target-cpu=native` and run
 The preparation selects four queries per partition by a frozen hash order,
 verifies every source shard and scans all one million float32 vectors. It uses
 float64 accumulation, filters by the same partition and resolves ties by key.
+During shard preparation, SIGTERM allows the current batch or checkpoint
+write to finish. The preparer removes its staging directory, rolls back
+an unregistered link it still owns and keeps checkpointed shards for reuse.
 Use `--resume` with the same inputs, code and configuration. Inspect any
 `.ann-unit-*` staging directory or unregistered file at the next shard's
 path before retrying. Preparation stops and preserves these files. Once
