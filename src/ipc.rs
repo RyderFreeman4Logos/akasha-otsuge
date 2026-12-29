@@ -524,7 +524,13 @@ pub(crate) fn hello() -> Value {
 
 pub(crate) fn response(request: Option<&str>, result: Result<Value>) -> Value {
     match result {
-        Ok(data) => json!({"schema_version":VERSION,"request_id":request,"sequence":1,"data":data}),
+        Ok(data) => {
+            // json! would copy the entire response, including nested receipt bodies.
+            let mut reply =
+                json!({"schema_version":VERSION,"request_id":request,"sequence":1,"data":null});
+            reply["data"] = data;
+            reply
+        }
         Err(error) => {
             json!({"schema_version":VERSION,"request_id":request,"sequence":1,"error":error.value()})
         }
@@ -660,4 +666,20 @@ pub async fn replay(
     })
     .await
     .map_err(|_| Error("IPC_TIMEOUT"))?
+}
+
+#[test]
+fn response_moves_the_nested_body_without_changing_the_wire_format() {
+    let data = json!({"result": {"output": "行\\\"\n".repeat(16384)}});
+    let body = data["result"]["output"].as_str().unwrap().as_ptr();
+    let expected = json!({"schema_version":VERSION,"request_id":"read","sequence":1,"data":data});
+    let reply = response(Some("read"), Ok(data));
+    assert_eq!(
+        reply["data"]["result"]["output"].as_str().unwrap().as_ptr(),
+        body
+    );
+    assert_eq!(
+        serde_json::to_vec(&reply).unwrap(),
+        serde_json::to_vec(&expected).unwrap()
+    );
 }

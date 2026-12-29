@@ -2960,7 +2960,11 @@ impl Service {
             } else {
                 "receipt_replay"
             };
-            value["result"] = json!({"receipt_id":receipt,"output":read.data.output,"output_sha256":read.data.record.output_sha256,"retrieval_mode":mode});
+            value["result"] = json!({
+                "receipt_id": receipt, "output": null,
+                "output_sha256": read.data.record.output_sha256, "retrieval_mode": mode
+            });
+            value["result"]["output"] = Value::String(read.data.output);
             if check_selected {
                 value["result"]["search_read_seq"] = json!(read.read_seq);
                 value["result"]["checked_at_seq"] = json!(read.validated_at_seq);
