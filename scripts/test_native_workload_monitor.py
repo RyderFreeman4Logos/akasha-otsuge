@@ -267,6 +267,67 @@ class WorkloadMonitor(unittest.IsolatedAsyncioTestCase):
         self.assertFalse((self.output / "result.json").exists())
         return state
 
+    async def assert_setup_failure(self, error, message, count, *, native=False):
+        opened = []
+        open_file = Path.open
+
+        def track(path, *args, **kwargs):
+            file = open_file(path, *args, **kwargs)
+            if path.suffix == ".jsonl":
+                opened.append(file)
+                self.addCleanup(file.close)
+            return file
+
+        with (
+            patch.object(Path, "open", track),
+            patch.object(runner, "run_schedule", side_effect=AssertionError("dispatched")) as schedule,
+            self.assertRaisesRegex(error, message),
+        ):
+            await self.run_fixture("RESOURCE_BUSY", native=native)
+        schedule.assert_not_called()
+        self.assertEqual([file.closed for file in opened], [True] * count)
+        state = self.assert_failed(error.__name__)
+        self.assertIn(message, state["failure"]["message"])
+        self.assertEqual(state["counts"], {})
+
+    async def test_second_journal_directory_sync_failure_closes_both_files(self):
+        initialize = runner.Journal.__init__
+
+        def fail_second(journal, path, **kwargs):
+            if path.name != "preparations.jsonl":
+                return initialize(journal, path, **kwargs)
+            with patch.object(runner.os, "fsync", side_effect=OSError("directory sync failed")):
+                initialize(journal, path, **kwargs)
+
+        with patch.object(runner.Journal, "__init__", fail_second):
+            await self.assert_setup_failure(OSError, "directory sync failed", 2)
+
+    def test_initialization_reports_sync_and_cleanup_failures_in_order(self):
+        close_fd, close_file = runner.os.close, runner.Journal.close
+
+        def fail_after(close, reason):
+            def fail(handle):
+                close(handle)
+                raise OSError(reason)
+
+            return fail
+
+        with (
+            patch.object(runner.os, "fsync", side_effect=OSError("sync")),
+            patch.object(runner.os, "close", fail_after(close_fd, "directory")),
+            patch.object(runner.Journal, "close", fail_after(close_file, "journal")),
+            self.assertRaises(ExceptionGroup) as raised,
+        ):
+            runner.Journal(self.root / "new.jsonl")
+        self.assertEqual([str(e) for e in raised.exception.exceptions], ["sync", "directory", "journal"])
+
+    async def test_invalid_workload_closes_all_journals(self):
+        await self.assert_setup_failure(ValueError, "four distinct correction targets", 3, native=True)
+
+    async def test_writer_setup_failure_skips_drain_and_closes_all_journals(self):
+        with patch.object(runner, "SampleWriter", side_effect=RuntimeError("writer setup failed")):
+            await self.assert_setup_failure(RuntimeError, "writer setup failed", 3)
+
     async def assert_preparation_failure(self, kind):
         plan = json.loads(self.plan.read_text())
         plan["oracles"] = {role: [{}] for role in runner.MINIMUMS}

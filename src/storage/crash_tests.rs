@@ -1114,19 +1114,65 @@ fn capture_crash_child() {
     let root = PathBuf::from(std::env::var_os("AKASHA_TEST_CRASH_ROOT").unwrap());
     runtime().block_on(async {
         let store = Storage::open(&config(&root)).await.unwrap();
-        let (binding, event, ingress, advance) = capture_input();
+        let (binding, mut event, ingress, advance) = capture_input();
+        let raw = if std::env::var("AKASHA_TEST_CRASH_PHASE").as_deref() == Ok("capture-small") {
+            event.text = "x".repeat(4096);
+            event.text.as_bytes().to_vec()
+        } else {
+            vec![0xff; 150000]
+        };
         crate::capture::Capture::new(&store)
-            .ingest(
-                &binding,
-                &event,
-                &vec![0xff; 150000],
-                &ingress,
-                Some(&advance),
-                1,
-            )
+            .ingest(&binding, &event, &raw, &ingress, Some(&advance), 1)
             .await
             .unwrap();
         panic!("capture crash checkpoint not reached");
+    });
+}
+
+#[test]
+fn killed_small_capture_keeps_first_observation_and_all_evidence() {
+    let root = std::env::temp_dir().join(format!("akasha-small-capture-{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    let _fixture = OwnedFixture(root.clone());
+    kill_at(
+        &root,
+        "capture-small",
+        "storage::crash_tests::capture_crash_child",
+    );
+    runtime().block_on(async {
+        let store = Storage::open(&config(&root)).await.unwrap();
+        let capture = crate::capture::Capture::new(&store);
+        let (binding, mut event, ingress, advance) = capture_input();
+        assert_eq!(store.sequence().unwrap(), 3);
+        assert!(capture.checkpoint(&binding).unwrap().is_none());
+        event.text = "x".repeat(4096);
+        event.observed_time_ms = 17;
+        event.source_version = "2".into();
+        let raw = event.text.as_bytes();
+        let accepted = capture
+            .ingest(&binding, &event, raw, &ingress, Some(&advance), 2)
+            .await
+            .unwrap();
+        assert_eq!(accepted.revision, 4);
+        assert_eq!(accepted.event.metadata.observed_time_ms, 1);
+        assert_eq!(accepted.event.metadata.source_version, "1");
+        assert_eq!(capture.raw(&accepted).unwrap(), raw);
+        assert_eq!(capture.text(&accepted).unwrap(), event.text);
+        assert_eq!(capture.checkpoint(&binding).unwrap().unwrap().revision, 4);
+        for seq in 1..=3 {
+            let entry = store.outbox(seq).unwrap().unwrap();
+            let receipt = store.receipt(&entry.revisions[0].key.id).unwrap().unwrap();
+            assert_eq!((receipt.commit_seq, receipt.config_generation), (seq, 1));
+        }
+        assert_eq!(
+            store
+                .receipt(&accepted.event.publication_request_id)
+                .unwrap()
+                .unwrap()
+                .config_generation,
+            1
+        );
+        store.close().await.unwrap();
     });
 }
 

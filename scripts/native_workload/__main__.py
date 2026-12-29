@@ -433,12 +433,6 @@ async def run(plan_path, config_path, root):
         if row["event"] == "outcome":
             counts[row["outcome"]["status"]] += 1
 
-    requests = Journal(root / "requests.jsonl", on_commit=count_request)
-    preparations = Journal(root / "preparations.jsonl")
-    metrics = Journal(root / "metrics.jsonl")
-    work = NativeWorkload(root, plan["run_id"], plan["oracles"], ops, preparations.append)
-    writer = SampleWriter(metrics, root / "progress.json")
-
     async def interval():
         try:
             await run_schedule(plan["run_id"], seconds, work, requests.append)
@@ -569,7 +563,13 @@ async def run(plan_path, config_path, root):
             raise RuntimeError("free reserve crossed on workload output or daemon storage volume")
         return group_path
 
+    requests = preparations = metrics = writer = None
     try:
+        requests = Journal(root / "requests.jsonl", on_commit=count_request)
+        preparations = Journal(root / "preparations.jsonl")
+        metrics = Journal(root / "metrics.jsonl")
+        work = NativeWorkload(root, plan["run_id"], plan["oracles"], ops, preparations.append)
+        writer = SampleWriter(metrics, root / "progress.json")
         check_transcript_directory(
             plan["daemon"]["pid"], root / "transcripts", effective["config"]["access"]["read_roots"]
         )
@@ -621,7 +621,7 @@ async def run(plan_path, config_path, root):
         failure = dict(type=type(error).__name__, message=str(error)[:4000])
         try:
             # TaskGroup has stopped dispatch and joined any in-flight write.
-            if not writer.broken and not writer.pending.empty():
+            if writer is not None and not writer.broken and not writer.pending.empty():
                 writer.pending.put_nowait(None)
                 await finish_write(writer.consume(draining=True))
         except asyncio.CancelledError:
@@ -634,6 +634,8 @@ async def run(plan_path, config_path, root):
         primary = sys.exception() if failure else None
         errors = []
         for journal in (requests, preparations, metrics):
+            if journal is None:
+                continue
             try:
                 journal.close()
             except OSError as error:

@@ -37,16 +37,30 @@ class JournalError(RuntimeError):
 class Journal:
     def __init__(self, path, *, on_commit=None):
         self.on_commit = on_commit
-        self.file = path.open("xb", buffering=0)
         self.broken = False
         self.sequence = 0
         self.previous = "0" * 64
         self.lock = asyncio.Lock()
-        directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+        self.file = path.open("xb", buffering=0)
+        errors = []
         try:
-            os.fsync(directory)
-        finally:
-            os.close(directory)
+            directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(directory)
+            except BaseException as error:
+                errors.append(error)
+            finally:
+                os.close(directory)
+        except BaseException as error:
+            errors.append(error)
+        if errors:
+            try:
+                self.close()
+            except OSError as error:
+                errors.append(error)
+            if len(errors) == 1:
+                raise errors[0]
+            raise BaseExceptionGroup("journal initialization failed", errors)
 
     async def append(self, value):
         async with self.lock:

@@ -141,7 +141,9 @@ impl<'a> Capture<'a> {
         #[cfg(test)]
         for change in changes.iter() {
             crate::storage::crash_tests::checkpoint(
-                if change.key.id.starts_with("capture-blob/") {
+                if change.key.id.starts_with("capture-intent/") {
+                    "capture-small"
+                } else if change.key.id.starts_with("capture-blob/") {
                     "capture-raw"
                 } else {
                     "capture-source"
@@ -173,7 +175,6 @@ impl<'a> Capture<'a> {
         if draft.parent.as_ref() == Some(&reference) {
             return Err(error("INVALID_CAPTURE_EVENT"));
         }
-        let token = digest(&reference)?;
         let mut stable = draft.clone();
         stable.text.clear();
         stable.observed_time_ms = 0;
@@ -187,141 +188,27 @@ impl<'a> Capture<'a> {
             hash(draft.text.as_bytes()),
             ingress,
         ))?;
-        let intent_key = key(RecordKind::Evidence, "capture-intent", &token);
-        self.storage
-            .commit_or_reuse(|| {
-                if let Some(old) = self.storage.current(&intent_key)? {
-                    let old: Intent = serde_json::from_str(&old.content)?;
-                    if old.schema_version != 1
-                        || old.reference != reference
-                        || old.fingerprint != fingerprint
-                    {
-                        return Err(error("CAPTURE_IDENTITY_CONFLICT"));
-                    }
-                    return Ok(CommitPlan::Reuse(self.receipt(&intent_key.id)?));
-                }
-                let mut metadata = draft.clone();
-                metadata.text.clear();
-                let intent = Intent {
-                    schema_version: 1,
-                    reference: reference.clone(),
-                    metadata,
-                    fingerprint: fingerprint.clone(),
-                    config_generation: config,
-                };
-                Ok(CommitPlan::Write(CommitRequest {
-                    request_id: intent_key.id.clone(),
-                    config_generation: config,
-                    policy_revision: None,
-                    changes: vec![Change {
-                        key: intent_key.clone(),
-                        expected_revision: None,
-                        content: serde_json::to_string(&intent)?,
-                    }],
-                }))
-            })
-            .await?;
-        let intent: Intent = serde_json::from_str(
-            &self
-                .storage
-                .current(&intent_key)?
-                .ok_or_else(|| error("CAPTURE_CORRUPT"))?
-                .content,
-        )?;
-        #[cfg(test)]
-        crate::storage::crash_tests::checkpoint("capture-intent");
-        let mut record = EventRecord {
+        let mut metadata = draft.clone();
+        metadata.text.clear();
+        let candidate = Intent {
             schema_version: 1,
             reference: reference.clone(),
-            scope: binding.scope.clone(),
-            metadata: intent.metadata,
-            fingerprint,
-            raw_bytes: raw.len(),
-            raw_sha256: hash(raw),
-            text_bytes: draft.text.len(),
-            text_sha256: hash(draft.text.as_bytes()),
-            raw: Vec::new(),
-            normalized: Vec::new(),
-            coverage: binding.coverage,
-            publication_request_id: String::new(),
+            metadata,
+            fingerprint: fingerprint.clone(),
+            config_generation: config,
         };
-        let mut changes = Vec::with_capacity(EVIDENCE_BATCH);
-        let mut seqs = Vec::new();
-        for part in raw.chunks(RAW_CHUNK) {
-            let sha256 = hash(part);
-            let key = key(RecordKind::Evidence, "capture-blob", &sha256);
-            changes.push(Change {
-                key: key.clone(),
-                expected_revision: None,
-                content: encode_hex(part),
-            });
-            record.raw.push(BlobPart {
-                revision: RevisionRef { key, commit_seq: 0 },
-                bytes: part.len(),
-                sha256,
-            });
-            if changes.len() == EVIDENCE_BATCH {
-                self.stage_chunks(&mut changes, intent.config_generation, &mut seqs)
-                    .await?;
+        let stage = |group| self.stage_event(binding, &candidate, &draft.text, raw, ingress, group);
+        // A single raw chunk, source and intent fit in one evidence transaction.
+        // Retry only an immutable-content conflict: the first observer may have
+        // won with another timestamp or generation. Never retry a failed sync.
+        let (mut record, generation) = if raw.len() <= RAW_CHUNK && draft.text.len() <= TEXT_CHUNK {
+            match stage(true).await {
+                Err(e) if e.code == "CAPTURE_IDENTITY_CONFLICT" => stage(false).await?,
+                result => result?,
             }
-        }
-        let mut start = 0;
-        while start < draft.text.len() {
-            let mut end = (start + TEXT_CHUNK).min(draft.text.len());
-            while !draft.text.is_char_boundary(end) {
-                end -= 1;
-            }
-            let text = &draft.text[start..end];
-            let event_id = format!("capture/{token}/{:04x}", record.normalized.len());
-            let change = source_change(
-                &SourceDraft {
-                    event_id: event_id.clone(),
-                    scope: binding.scope.clone(),
-                    text: text.into(),
-                    reported_role: Some(
-                        match draft.visibility {
-                            Visibility::User => "user",
-                            Visibility::Assistant => "assistant",
-                            Visibility::Tool => "tool",
-                            Visibility::Session => "session",
-                        }
-                        .into(),
-                    ),
-                    event_time_ms: draft.event_time_ms,
-                    observed_time_ms: record.metadata.observed_time_ms,
-                },
-                ingress,
-            )?;
-            changes.push(change);
-            record.normalized.push(SourceSpan {
-                event_id,
-                revision: 0,
-                content_sha256: hash(text.as_bytes()),
-                start: 0,
-                end: text.len(),
-            });
-            start = end;
-            if changes.len() == EVIDENCE_BATCH {
-                self.stage_chunks(&mut changes, intent.config_generation, &mut seqs)
-                    .await?;
-            }
-        }
-        if !changes.is_empty() {
-            self.stage_chunks(&mut changes, intent.config_generation, &mut seqs)
-                .await?;
-        }
-        // Only publish a manifest after every referenced chunk is durable.
-        if seqs.len() != record.raw.len() + record.normalized.len() {
-            return Err(error("CAPTURE_CORRUPT"));
-        }
-        let revisions = record
-            .raw
-            .iter_mut()
-            .map(|p| &mut p.revision.commit_seq)
-            .chain(record.normalized.iter_mut().map(|s| &mut s.revision));
-        for (revision, seq) in revisions.zip(seqs) {
-            *revision = seq;
-        }
+        } else {
+            stage(false).await?
+        };
         let event_key = event_key(&reference)?;
         let checkpoint_key = binding.checkpoint_key()?;
         let request = format!(
@@ -362,7 +249,7 @@ impl<'a> Capture<'a> {
                 }
                 Ok(CommitPlan::Write(CommitRequest {
                     request_id: request.clone(),
-                    config_generation: intent.config_generation,
+                    config_generation: generation,
                     policy_revision: None,
                     changes,
                 }))
@@ -372,6 +259,163 @@ impl<'a> Capture<'a> {
         crate::storage::crash_tests::checkpoint("capture-published");
         self.event(binding, &reference, self.storage.sequence()?)?
             .ok_or_else(|| error("CAPTURE_CORRUPT"))
+    }
+
+    async fn stage_event(
+        &self,
+        binding: &CaptureBinding,
+        candidate: &Intent,
+        text: &str,
+        raw: &[u8],
+        ingress: &Ingress,
+        together: bool,
+    ) -> Result<(EventRecord, u64)> {
+        let token = digest(&candidate.reference)?;
+        let change = Change {
+            key: key(RecordKind::Evidence, "capture-intent", &token),
+            expected_revision: None,
+            content: serde_json::to_string(candidate)?,
+        };
+        let mut changes = Vec::with_capacity(EVIDENCE_BATCH);
+        let intent = if together {
+            changes.push(change);
+            candidate.clone()
+        } else {
+            self.ensure_intent(candidate, &change).await?
+        };
+        let mut record = EventRecord {
+            schema_version: 1,
+            reference: intent.reference,
+            scope: binding.scope.clone(),
+            metadata: intent.metadata,
+            fingerprint: intent.fingerprint,
+            raw_bytes: raw.len(),
+            raw_sha256: hash(raw),
+            text_bytes: text.len(),
+            text_sha256: hash(text.as_bytes()),
+            raw: Vec::new(),
+            normalized: Vec::new(),
+            coverage: binding.coverage,
+            publication_request_id: String::new(),
+        };
+        let mut seqs = Vec::new();
+        for part in raw.chunks(RAW_CHUNK) {
+            let sha256 = if part.len() == raw.len() {
+                record.raw_sha256.clone()
+            } else {
+                hash(part)
+            };
+            let key = key(RecordKind::Evidence, "capture-blob", &sha256);
+            changes.push(Change {
+                key: key.clone(),
+                expected_revision: None,
+                content: encode_hex(part),
+            });
+            record.raw.push(BlobPart {
+                revision: RevisionRef { key, commit_seq: 0 },
+                bytes: part.len(),
+                sha256,
+            });
+            if changes.len() == EVIDENCE_BATCH {
+                self.stage_chunks(&mut changes, intent.config_generation, &mut seqs)
+                    .await?;
+            }
+        }
+        let mut start = 0;
+        while start < text.len() {
+            let mut end = (start + TEXT_CHUNK).min(text.len());
+            while !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            let text = &text[start..end];
+            let event_id = format!("capture/{token}/{:04x}", record.normalized.len());
+            let change = source_change(
+                &SourceDraft {
+                    event_id: event_id.clone(),
+                    scope: binding.scope.clone(),
+                    text: text.into(),
+                    reported_role: Some(
+                        match record.metadata.visibility {
+                            Visibility::User => "user",
+                            Visibility::Assistant => "assistant",
+                            Visibility::Tool => "tool",
+                            Visibility::Session => "session",
+                        }
+                        .into(),
+                    ),
+                    event_time_ms: record.metadata.event_time_ms,
+                    observed_time_ms: record.metadata.observed_time_ms,
+                },
+                ingress,
+            )?;
+            changes.push(change);
+            record.normalized.push(SourceSpan {
+                event_id,
+                revision: 0,
+                content_sha256: hash(text.as_bytes()),
+                start: 0,
+                end: text.len(),
+            });
+            start = end;
+            if changes.len() == EVIDENCE_BATCH {
+                self.stage_chunks(&mut changes, intent.config_generation, &mut seqs)
+                    .await?;
+            }
+        }
+        if !changes.is_empty() {
+            self.stage_chunks(&mut changes, intent.config_generation, &mut seqs)
+                .await?;
+        }
+        let mut seqs = seqs.into_iter();
+        if together {
+            seqs.next().ok_or_else(|| error("CAPTURE_CORRUPT"))?;
+        }
+        // Only publish a manifest after every referenced chunk is durable.
+        if seqs.len() != record.raw.len() + record.normalized.len() {
+            return Err(error("CAPTURE_CORRUPT"));
+        }
+        let revisions = record
+            .raw
+            .iter_mut()
+            .map(|p| &mut p.revision.commit_seq)
+            .chain(record.normalized.iter_mut().map(|s| &mut s.revision));
+        for (revision, seq) in revisions.zip(seqs) {
+            *revision = seq;
+        }
+        Ok((record, intent.config_generation))
+    }
+
+    async fn ensure_intent(&self, candidate: &Intent, change: &Change) -> Result<Intent> {
+        self.storage
+            .commit_or_reuse(|| {
+                if let Some(old) = self.storage.current(&change.key)? {
+                    let old: Intent = serde_json::from_str(&old.content)?;
+                    if old.schema_version != 1
+                        || old.reference != candidate.reference
+                        || old.fingerprint != candidate.fingerprint
+                    {
+                        return Err(error("CAPTURE_IDENTITY_CONFLICT"));
+                    }
+                    return Ok(CommitPlan::Reuse(self.receipt(&change.key.id)?));
+                }
+                Ok(CommitPlan::Write(CommitRequest {
+                    request_id: change.key.id.clone(),
+                    config_generation: candidate.config_generation,
+                    policy_revision: None,
+                    changes: vec![change.clone()],
+                }))
+            })
+            .await?;
+        let intent = serde_json::from_str(
+            &self
+                .storage
+                .current(&change.key)?
+                .ok_or_else(|| error("CAPTURE_CORRUPT"))?
+                .content,
+        )?;
+        #[cfg(test)]
+        crate::storage::crash_tests::checkpoint("capture-intent");
+        Ok(intent)
     }
 
     fn message_changes(
