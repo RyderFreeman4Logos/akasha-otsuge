@@ -38,9 +38,12 @@ schema and provenance checks. Event metadata is limited to 32 KiB; oversized
 input is refused, never silently truncated. Every manifest carries exact byte
 lengths, SHA-256 hashes and immutable revision references. Reads verify them.
 
-Between the intent and publication, up to four chunks share an Immediate
-transaction. Each new chunk retains its own ordered sequence, clock, outbox
-entry and receipt. Repeated raw bytes reuse the original revision even when
+When the raw bytes and normalized text each fit in one chunk, the intent and
+chunks share one Immediate transaction. A conflicting first observation is
+checked against its stored intent before replay. For larger events the intent
+commits separately and up to four chunks share each transaction. Every new
+evidence record retains its own ordered sequence, clock, outbox entry and
+receipt. Repeated raw bytes reuse the original revision even when
 the configuration changes. A staging error rolls back all new chunks in that group.
 The [storage recovery limits](storage.md) apply to the whole group. A partial
 WAL record spanning blocks can still require operator recovery.
