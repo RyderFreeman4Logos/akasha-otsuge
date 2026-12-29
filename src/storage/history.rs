@@ -65,33 +65,34 @@ impl ReadState {
 pub(crate) struct CurrentRead<'a> {
     store: &'a Storage,
     state: &'a mut ReadState,
+    latest: Option<ReadPoint>,
 }
 
 impl CurrentRead<'_> {
-    pub(crate) fn current(&mut self, key: &RecordKey) -> Result<Option<Revision>> {
-        self.cached_head(key, |store, key| {
-            // State heads use the same validated read point as historical adoption.
-            if key.kind == super::RecordKind::State {
-                store.at(key, store.sequence()?)
-            } else {
-                store.current(key)
-            }
+    pub(crate) fn latest(&mut self) -> Result<&ReadPoint> {
+        Ok(match &mut self.latest {
+            Some(point) => point,
+            slot @ None => slot.insert(self.store.latest_read_point()?),
         })
     }
 
+    pub(crate) fn current(&mut self, key: &RecordKey) -> Result<Option<Revision>> {
+        self.cached_head(key, |read, key| read.latest()?.get(key))
+    }
+
     pub(crate) fn live_head(&mut self, key: &RecordKey) -> Result<Option<Revision>> {
-        self.cached_head(key, Storage::current)
+        self.cached_head(key, |read, key| read.store.current(key))
     }
 
     fn cached_head(
         &mut self,
         key: &RecordKey,
-        load: impl FnOnce(&Storage, &RecordKey) -> Result<Option<Revision>>,
+        load: impl FnOnce(&mut Self, &RecordKey) -> Result<Option<Revision>>,
     ) -> Result<Option<Revision>> {
         if let Some(row) = self.state.cached_head(key) {
             return Ok(Some(row));
         }
-        let Some(row) = load(self.store, key)? else {
+        let Some(row) = load(self, key)? else {
             return Ok(None);
         };
         let cap = super::head_cache_mib(self.store.budget_mib()) * super::MIB;
@@ -107,7 +108,7 @@ impl CurrentRead<'_> {
         if let Some(time) = self.state.times.get(&seq) {
             return Ok(*time);
         }
-        let time = self.store.recorded_at_ms(seq)?;
+        let time = self.latest()?.recorded_at_ms(seq)?;
         if self.state.times.len() >= 2048 {
             self.state.times.clear();
         }
@@ -311,6 +312,7 @@ impl Storage {
         read(CurrentRead {
             store: self,
             state: &mut state,
+            latest: None,
         })
     }
 
