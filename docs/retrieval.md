@@ -49,6 +49,11 @@ fresh keys to find a replacement. The output, ranking, coverage and any
 `no_hit` describe the original `search_read_seq`. The check at `checked_at_seq`
 does not discover later additions.
 
+For the compact decision view, run `akasha-otsuge decision result SEARCH_JOB_ID`.
+It waits for the existing search up to the workflow timeout and applies the same
+live checks. On `WAIT_TIMEOUT`, repeat it with the same job ID. Use a new search
+to discover later additions.
+
 To pause ongoing indexing, cancel its job; completed prefix checkpoints remain.
 Set `runtime.paused = true` and reload to stop new admissions/claims, including
 across daemon restart. Restore it to false and submit `index sync` with a new key

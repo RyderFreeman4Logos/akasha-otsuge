@@ -91,8 +91,9 @@ To recover a current decision after compaction or in a new task, use the same to
   sync is ready for recall. If `sync_pending` is true, run the returned
   `resume_command` argument list to check the same revision and sync job.
   A failed sync includes `sync_error`.
-- `recall` returns current decisions checked against the live grant, or a
-  pending job with a command for checking it. A correction can supersede a
+- `recall` returns current decisions checked against the live grant. For a
+  pending job, run the returned `resume_command` (`akasha-otsuge decision result SEARCH_JOB_ID`)
+  to wait for the same search and read its checked decisions. A correction can supersede a
   Grill recommendation. Apply an active choice where its scope and conditions
   fit. The result gives exact source IDs, revisions and byte ranges.
 
