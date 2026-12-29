@@ -3826,6 +3826,18 @@ async fn segmented_keyword_reuses_only_absent_terms_across_updates() {
     store.close().await.unwrap();
 }
 
+tokio::task_local! {
+    pub(super) static TAIL_SCANS: std::cell::Cell<usize>;
+}
+
+async fn count_tail_scans<T>(query: impl Future<Output = T>) -> (T, usize) {
+    TAIL_SCANS
+        .scope(std::cell::Cell::new(0), async {
+            (query.await, TAIL_SCANS.with(std::cell::Cell::get))
+        })
+        .await
+}
+
 #[tokio::test]
 async fn cold_scoped_keyword_matches_native_global_bm25_across_segments() {
     let fixture = Fixture::new();
@@ -4129,23 +4141,21 @@ async fn cold_scoped_keyword_matches_native_global_bm25_across_segments() {
             .join(&tail.files[0].path);
         reader_counts(vec![path])
     };
-    let indexed = keyword::segmented(&index, "meadow", &key, 20)
-        .await
-        .unwrap()
-        .unwrap();
+    let (indexed, scans) = count_tail_scans(keyword::segmented(&index, "meadow", &key, 20)).await;
+    let indexed = indexed.unwrap().unwrap();
     assert_eq!(indexed.len(), 20);
     assert!(indexed.iter().all(|(_, rev)| *rev < 3072));
-    // Lance opens this data file twice per filtered scan.
+    assert_eq!(scans, 1, "rescanned an unmatched tail");
+    // A filtered scan can open the same data file multiple times.
     #[cfg(target_os = "linux")]
-    assert_eq!(tail_reads(), (2, 1, 1), "rescanned an unmatched tail");
+    assert!(matches!(tail_reads(), (1.., 1, 1)));
     assert_eq!(
         index.keyword("lasttailword", &own, 5).await.unwrap(),
         vec![("member-3229".into(), 3229)]
     );
-    let mixed = keyword::segmented(&index, query, &key, 65)
-        .await
-        .unwrap()
-        .unwrap();
+    let (mixed, scans) = count_tail_scans(keyword::segmented(&index, query, &key, 65)).await;
+    let mixed = mixed.unwrap().unwrap();
+    assert_eq!(scans, 2, "expected statistics and scoring passes");
     assert!(mixed.iter().any(|(_, r)| *r >= 3073));
     assert!(mixed.iter().any(|(_, r)| *r < 3072));
     assert!(
