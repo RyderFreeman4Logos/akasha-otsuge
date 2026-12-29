@@ -117,9 +117,15 @@ impl Service {
                 let mut receipt = self
                     .correct_decision(invocation.to_owned(), correction.clone(), key.clone())
                     .await?;
-                if let Some(sync) = receipt["sync_job_id"]
-                    .as_str()
-                    .filter(|_| receipt.get("sync_error").is_none())
+                if let Some(sync) = receipt["sync_job_id"].as_str()
+                    && receipt.get("sync_error").is_none()
+                    && !ipc::completed_correction(
+                        &receipt,
+                        &key,
+                        &correction.memory_id,
+                        correction.revision,
+                        correction.grill_group.as_ref(),
+                    )
                 {
                     let read = ipc::wait_job(Duration::from_secs(2), || {
                         let service = Arc::clone(self);

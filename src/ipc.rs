@@ -81,7 +81,55 @@ pub fn checked_decision_result(result: &Value) -> Result<Value> {
     }))
 }
 
-pub(crate) const CORRECTION_RETRY_PREFIX: &str = "decision-sync/retry/";
+const CORRECTION_RETRY_PREFIX: &str = "decision-sync/retry/";
+
+pub(crate) fn correction_sync_ids(patch: &str, revision: u64) -> [String; 2] {
+    use crate::storage::hash;
+    let sync = format!("decision-sync/{}/{revision}", hash(patch.as_bytes()));
+    let retry = format!("{CORRECTION_RETRY_PREFIX}{}", hash(sync.as_bytes()));
+    [sync, retry]
+}
+
+/// Only for the initial reply from `correct_decision`. It checked the sync target
+/// and reauthorized the turn and patch immediately before returning.
+pub fn completed_correction(
+    receipt: &Value,
+    patch: &str,
+    memory: &str,
+    previous: u64,
+    group: Option<&crate::grill::CorrectionGroup>,
+) -> bool {
+    let Some(revision) = receipt["revision"].as_u64() else {
+        return false;
+    };
+    if receipt["sync_state"] != "succeeded"
+        || receipt.get("error").is_some()
+        || receipt.get("sync_error").is_some()
+        || receipt.get("sync_pending").is_some()
+        || receipt.get("sync_recovery").is_some()
+        || receipt["patch_id"] != patch
+        || receipt["memory_id"] != memory
+        || revision <= previous
+        || !correction_sync_ids(patch, revision)
+            .iter()
+            .any(|id| receipt["sync_job_id"] == *id)
+    {
+        return false;
+    }
+    let Some(group) = group else {
+        return receipt.get("grill_job_id").is_none() && receipt.get("targets").is_none();
+    };
+    receipt["grill_job_id"] == group.job_id
+        && receipt["targets"].as_array().is_some_and(|rows| {
+            rows.len() == group.targets.len()
+                && rows.iter().zip(&group.targets).all(|(row, target)| {
+                    row["role"] == target.role
+                        && row["memory_id"] == target.memory_id
+                        && row["previous_revision"] == target.revision
+                        && row["revision"] == revision
+                })
+        })
+}
 
 /// A failed follow-up read cannot undo a committed correction.
 pub fn update_correction_sync(receipt: &mut Value, read: Result<Value>) {
@@ -666,6 +714,26 @@ pub async fn replay(
     })
     .await
     .map_err(|_| Error("IPC_TIMEOUT"))?
+}
+
+#[test]
+fn completed_correction_checks_the_other_grill_target() {
+    let group = serde_json::from_value(json!({"job_id":"job","question_id":"q","targets":[
+        {"role":"expert","memory_id":"a","revision":2,"claim":"CSV"},
+        {"role":"reviewer","memory_id":"b","revision":3,"claim":"CSV"}
+    ]}))
+    .unwrap();
+    let mut receipt = json!({
+        "patch_id":"p","memory_id":"b","revision":4,
+        "sync_state":"succeeded","sync_job_id":correction_sync_ids("p", 4)[0],
+        "grill_job_id":"job","targets":[
+            {"role":"expert","memory_id":"a","previous_revision":2,"revision":4},
+            {"role":"reviewer","memory_id":"b","previous_revision":3,"revision":4}
+        ]
+    });
+    assert!(completed_correction(&receipt, "p", "b", 3, Some(&group)));
+    receipt["targets"][0]["previous_revision"] = json!(1);
+    assert!(!completed_correction(&receipt, "p", "b", 3, Some(&group)));
 }
 
 #[test]
