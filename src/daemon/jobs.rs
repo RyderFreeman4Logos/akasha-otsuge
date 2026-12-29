@@ -3497,13 +3497,12 @@ impl Service {
                 result.and_then(|report| {
                     let reached = match input.until_event {
                         Some(event_id) => capture
-                            .event(
+                            .current_event(
                                 &binding,
                                 &crate::capture::EventRef {
                                     source: input.source,
                                     event_id,
                                 },
-                                storage.sequence()?,
                             )?
                             .is_some(),
                         None => true,
