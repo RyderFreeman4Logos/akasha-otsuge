@@ -84,6 +84,16 @@ def executable_event(child, cgroup):
             "start_ticks": ticks, "cgroup": str(cgroup)}
 
 
+def stop(child):
+    if child.poll() is None:
+        child.terminate()
+        try:
+            child.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            child.kill()
+            child.wait()
+
+
 def record_exit(samples, release, started, *, result, **details):
     outcome = dict(native_code=result, **details)
     samples.write(json.dumps(dict(event="native_exit", seconds=time.monotonic() - started, **outcome)) + "\n")
@@ -96,6 +106,8 @@ def record_exit(samples, release, started, *, result, **details):
         os.close(directory)
     cleanup = release()
     code = result if result is not None and cleanup["removed"] else 1
+    if code == 0 and "scratch_error" in details:
+        code = 1
     samples.write(json.dumps(dict(event="exit", code=code, scratch_cleanup=cleanup,
                                   seconds=time.monotonic() - started, **outcome)) + "\n")
     samples.flush()
@@ -179,21 +191,26 @@ def main():
                     "engine_process_io": {str(pid): process_io(pid) for pid in pids if pid != os.getpid()},
                     "io_coverage": "currently sampled processes; cgroup controller unavailable" if io_stat is None else "cgroup and sampled processes",
                 }
+                failure = {}
+                if required:
+                    # The startup envelope includes workspace that the worker is allowed to use.
+                    try:
+                        free = sample["scratch_available_bytes"] = available_bytes(scratch)
+                        if free < min(required, 30 * 1024**3):
+                            raise ValueError("scratch free space fell below reserve")
+                    except (OSError, ValueError, subprocess.SubprocessError) as error:
+                        failure["scratch_error"] = str(error)
+                        stop(child)
                 samples.write(json.dumps(sample) + "\n")
                 samples.flush()
                 result = child.poll()
                 if result is not None:
-                    code = record_exit(samples, release, started, result=result)
+                    code = record_exit(samples, release, started, result=result, **failure)
                     raise SystemExit(code if code >= 0 else 128 - code)
                 time.sleep(1)
         finally:
-            if child is not None and child.poll() is None:
-                child.terminate()
-                try:
-                    child.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    child.kill()
-                    child.wait()
+            if child is not None:
+                stop(child)
 
 
 if __name__ == "__main__":
