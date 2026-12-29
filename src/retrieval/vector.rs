@@ -285,17 +285,13 @@ impl VectorIndex {
         };
         let mut through = before;
         let mut embedding_rows = Vec::new();
+        let mut memory_outbox = storage.memory_outbox();
         for seq in before + 1..=end {
             if (seq - before).is_multiple_of(32) {
                 mode.check()?;
             }
-            let entry = storage.outbox(seq)?.ok_or_else(|| error("OUTBOX_GAP"))?;
             let mut records = Vec::new();
-            for reference in entry
-                .revisions
-                .iter()
-                .filter(|r| r.key.kind == RecordKind::Memory)
-            {
+            for reference in &memory_outbox(seq)? {
                 let row_key = hash(reference.key.id.as_bytes());
                 let memory = storage
                     .serialized_read(|| {
@@ -391,6 +387,7 @@ impl VectorIndex {
                 break;
             }
         }
+        drop(memory_outbox);
         self.flush_embedding_rows(
             &mut embedding_rows,
             storage,

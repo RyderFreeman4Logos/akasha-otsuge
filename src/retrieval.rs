@@ -1280,17 +1280,13 @@ impl Index {
         let (end, mut completions) = mode.window(before, target);
         let mut changed = false;
         let mut pending = NativeBatch::new(self.owner.budget_mib);
+        let mut memory_outbox = storage.memory_outbox();
         for seq in before + 1..=end {
             if (seq - before).is_multiple_of(32) {
                 mode.check()?;
             }
-            let entry = storage.outbox(seq)?.ok_or_else(|| error("OUTBOX_GAP"))?;
             let mut records = Vec::new();
-            for reference in entry
-                .revisions
-                .iter()
-                .filter(|r| r.key.kind == RecordKind::Memory)
-            {
+            for reference in &memory_outbox(seq)? {
                 let key = hash(reference.key.id.as_bytes());
                 let memory = storage
                     .serialized_read(|| {
@@ -1349,6 +1345,7 @@ impl Index {
                 break;
             }
         }
+        drop(memory_outbox);
         mode.check()?;
         pending.flush(&self.table).await?;
         if progress.lexical_watermark == target

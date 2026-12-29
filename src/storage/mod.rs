@@ -690,7 +690,32 @@ impl Storage {
     }
 
     pub fn outbox(&self, seq: u64) -> Result<Option<OutboxEntry>> {
-        record(&self.tree.begin()?, format!("outbox/{seq:020}").as_bytes())
+        Self::outbox_in(&self.tree.begin()?, seq)
+    }
+
+    fn outbox_in(tx: &Transaction, seq: u64) -> Result<Option<OutboxEntry>> {
+        record(tx, format!("outbox/{seq:020}").as_bytes())
+    }
+
+    // Scan a committed prefix. Release the snapshot before any Memory work can await.
+    pub(crate) fn memory_outbox(&self) -> impl FnMut(u64) -> Result<Vec<RevisionRef>> + '_ {
+        let mut snapshot = None;
+        move |seq| {
+            let tx = match &snapshot {
+                Some(tx) => tx,
+                None => snapshot.insert(self.tree.begin()?),
+            };
+            let mut entry =
+                Self::outbox_in(tx, seq)?.ok_or_else(|| StorageError::new("OUTBOX_GAP"))?;
+            if entry.commit_seq != seq || entry.revisions.iter().any(|r| r.commit_seq != seq) {
+                return Err(StorageError::new("STORAGE_CORRUPT"));
+            }
+            entry.revisions.retain(|r| r.key.kind == RecordKind::Memory);
+            if !entry.revisions.is_empty() || seq.is_multiple_of(32) {
+                snapshot = None;
+            }
+            Ok(entry.revisions)
+        }
     }
 
     pub fn current(&self, key: &RecordKey) -> Result<Option<Revision>> {

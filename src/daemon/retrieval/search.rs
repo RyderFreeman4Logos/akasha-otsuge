@@ -308,15 +308,9 @@ impl Service {
         if read_seq.saturating_sub(watermark) > 256 {
             gaps.push("index_lag".to_owned());
         } else {
+            let mut memory_outbox = self.storage.memory_outbox();
             for seq in watermark + 1..=read_seq {
-                if self
-                    .storage
-                    .outbox(seq)?
-                    .ok_or(Error("OUTBOX_GAP"))?
-                    .revisions
-                    .iter()
-                    .any(|r| r.key.kind == RecordKind::Memory)
-                {
+                if !memory_outbox(seq)?.is_empty() {
                     gaps.push("index_lag".to_owned());
                     break;
                 }
