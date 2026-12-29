@@ -255,6 +255,103 @@ async fn rule_selection_reads_one_grant_then_rechecks_each_allowed_scope() {
 }
 
 #[tokio::test]
+async fn recall_selection_shares_one_snapshot_without_changing_revision_checks() {
+    use crate::storage::crash_tests::TRANSACTION_BEGINS;
+    let root = std::env::temp_dir().join(format!("akasha-selection-{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    let _fixture = Fixture(root.clone());
+    let store = Storage::open(&config(&root)).await.unwrap();
+    let domain = Domain::new(&store);
+    let reader = context();
+    let decision = seed(&store).await;
+    let proposed = domain.memory("memory").unwrap().unwrap().revision;
+    let preview = domain
+        .preview_decision(&reader, "approve", &decision, &policy())
+        .await
+        .unwrap();
+    domain
+        .apply_decision(
+            &reader,
+            "approve",
+            &decision,
+            &preview.preview_sha256,
+            "fixture-operator",
+            &policy(),
+        )
+        .await
+        .unwrap();
+    let approved = domain.memory("memory").unwrap().unwrap();
+    let mut draft = RecallDraft {
+        request_id: "empty".into(),
+        output: "fixture".into(),
+        scope: scope(),
+        read_seq: proposed.commit_seq,
+        retrieval_mode: RetrievalMode::CurrentState,
+        selected: vec![],
+        sources: vec![],
+        status: RecallStatus::NoHit,
+        coverage: Coverage {
+            complete: true,
+            gaps: vec![],
+        },
+        truncation: None,
+        config_generation: 1,
+        index_generation: None,
+    };
+    let begins = async |draft: &RecallDraft| {
+        TRANSACTION_BEGINS
+            .scope(std::cell::Cell::new(0), async {
+                domain.prepare_recall(&reader, draft).await.unwrap();
+                TRANSACTION_BEGINS.with(std::cell::Cell::get)
+            })
+            .await
+    };
+    let empty = begins(&draft).await;
+    assert!(empty > 0);
+    // Current reads validate adoption at publication, even with an older read_seq.
+    draft.request_id = "current".into();
+    draft.selected.push(approved.revision.clone());
+    draft.status = RecallStatus::Found;
+    assert_eq!(begins(&draft).await, empty);
+
+    let error_code = async |draft: &RecallDraft| {
+        domain
+            .prepare_recall(&reader, draft)
+            .await
+            .unwrap_err()
+            .code
+    };
+    draft.request_id = "historical".into();
+    draft.retrieval_mode = RetrievalMode::HistoricalState;
+    assert_eq!(error_code(&draft).await, "STALE_RECALL");
+    draft.scope.project = Some("other".into());
+    assert_eq!(error_code(&draft).await, "SCOPE_DENIED");
+    draft.selected[0].commit_seq = u64::MAX;
+    assert_eq!(error_code(&draft).await, "REVISION_NOT_FOUND");
+    draft.retrieval_mode = RetrievalMode::CurrentState;
+    draft.read_seq = store.sequence().unwrap() + 1;
+    assert_eq!(error_code(&draft).await, "INVALID_READ_POINT");
+
+    draft.scope = scope();
+    draft.retrieval_mode = RetrievalMode::HistoricalState;
+    draft.read_seq = proposed.commit_seq;
+    draft.selected.clear();
+    draft.sources.push(approved.record.approval.unwrap().source);
+    assert_eq!(error_code(&draft).await, "STALE_RECALL");
+    draft.sources[0].end = usize::MAX;
+    assert_eq!(error_code(&draft).await, "INVALID_EVIDENCE");
+
+    draft.read_seq = approved.revision.commit_seq;
+    draft.selected = vec![proposed, approved.revision];
+    draft.sources = approved.record.draft.source_spans;
+    assert_eq!(error_code(&draft).await, "STALE_RECALL");
+    // Revision history may include an unadopted proposal and the later approval.
+    draft.retrieval_mode = RetrievalMode::RevisionHistory;
+    assert_eq!(begins(&draft).await, empty);
+    store.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn recall_loads_one_live_grant_per_serialized_operation() {
     use futures::FutureExt;
     use history::GRANT_READS;

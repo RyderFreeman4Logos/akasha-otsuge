@@ -165,13 +165,31 @@ impl Domain<'_> {
         draft: &RecallDraft,
         validated: u64,
     ) -> Result<Vec<SourceSpan>> {
-        self.storage.check_point(draft.read_seq)?;
+        // The caller holds the writer lease and just read the current sequence.
+        if draft.read_seq > validated {
+            return Err(error("INVALID_READ_POINT"));
+        }
+        let at = if draft.retrieval_mode == RetrievalMode::CurrentState {
+            validated
+        } else {
+            draft.read_seq
+        };
+        let point = self.storage.read_point(at)?;
+        let revision = |key: &RecordKey, seq| {
+            if seq > at {
+                // Resolve out-of-range references before checking staleness, as
+                // missing revisions, invalid evidence and scope errors take precedence.
+                self.storage.revision(key, seq)
+            } else {
+                point.revision(key, seq)
+            }
+        };
         let mut sources = Vec::new();
         let now = now_ms()?;
         for reference in &draft.selected {
-            let memory = self
-                .revision(&reference.key.id, reference.commit_seq)?
+            let row = revision(&reference.key, reference.commit_seq)?
                 .ok_or_else(|| error("REVISION_NOT_FOUND"))?;
+            let memory = self.read_memory(row)?;
             let applicable_rule = draft.retrieval_mode == RetrievalMode::CurrentState
                 && memory.record.is_rule()
                 && memory.record.draft.scope.contains(&draft.scope);
@@ -184,18 +202,16 @@ impl Domain<'_> {
             {
                 return Err(error("STALE_RECALL"));
             }
-            let at = if draft.retrieval_mode == RetrievalMode::CurrentState {
-                validated
-            } else {
-                draft.read_seq
-            };
             if reference.commit_seq > at {
                 return Err(error("STALE_RECALL"));
             }
             let memory = if draft.retrieval_mode == RetrievalMode::RevisionHistory {
                 memory
             } else {
-                self.adopted_at(&reference.key.id, at, Some(memory))?
+                point
+                    .get(&adoption_key(&reference.key.id))?
+                    .map(|state| self.resolve_adoption(state, &reference.key.id, Some(memory)))
+                    .transpose()?
                     .filter(|v| v.record.lifecycle == Lifecycle::Active && v.revision == *reference)
                     .ok_or_else(|| error("STALE_RECALL"))?
             };
@@ -206,7 +222,7 @@ impl Domain<'_> {
                 .iter()
                 .chain(memory.record.approval.iter().map(|a| &a.source))
             {
-                let source = self.span(span)?;
+                let source = Self::span_with(span, revision)?;
                 permission.check(Some(&source.payload.scope))?;
                 if !sources.contains(span) {
                     sources.push(span.clone());
@@ -217,7 +233,7 @@ impl Domain<'_> {
             }
         }
         for span in &draft.sources {
-            let source = self.span(span)?;
+            let source = Self::span_with(span, revision)?;
             if !draft.scope.contains(&source.payload.scope) {
                 return Err(error("SCOPE_DENIED"));
             }

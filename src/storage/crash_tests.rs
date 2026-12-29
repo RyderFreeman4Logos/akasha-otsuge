@@ -8,6 +8,10 @@ use crate::config::{Paths, resolve};
 mod incremental;
 pub(crate) mod native_open;
 
+tokio::task_local! {
+    pub(crate) static TRANSACTION_BEGINS: std::cell::Cell<usize>;
+}
+
 pub(crate) fn checkpoint(phase: &str) {
     if std::env::var("AKASHA_TEST_CRASH_PHASE").as_deref() != Ok(phase) {
         return;
