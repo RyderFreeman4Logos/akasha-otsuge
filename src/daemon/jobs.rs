@@ -2499,7 +2499,7 @@ impl Service {
         if previous.is_some() && (job.terminal() || job.cancel_requested || job.state == "queued") {
             self.storage.commit_with_reserved_space(request).await?;
         } else {
-            self.storage.commit(&request).await?;
+            self.storage.commit_checked(|| Ok(request)).await?;
         }
         Ok(())
     }

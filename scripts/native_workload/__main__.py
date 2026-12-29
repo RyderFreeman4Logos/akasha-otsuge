@@ -70,9 +70,11 @@ def storage_free_bytes(pid, data, *, admission=False):
     proc = pathlib.Path("/proc") / str(pid)
     root = proc / "root"
     data = daemon_path(root, data)
-    authority = daemon_path(root, data / "authority" / "kv")
+    authority = daemon_path(root, data / "authority")
+    kv = daemon_path(root, authority / "kv")
     search = daemon_path(root, data / "search")
-    paths = {authority}
+    # The .pending-wal marker lives above kv, which may be on a separate mount.
+    paths = {authority, kv}
     try:
         (root / search.relative_to("/")).stat()
     except FileNotFoundError:
@@ -86,8 +88,8 @@ def storage_free_bytes(pid, data, *, admission=False):
             continue
         name = re.sub(rb"\\([0-7]{3})", lambda m: bytes([int(m[1], 8)]), fields[4])
         mount = pathlib.Path(os.fsdecode(name))
-        if mount.is_relative_to(authority):
-            parts = mount.relative_to(authority).parts
+        if mount.is_relative_to(kv):
+            parts = mount.relative_to(kv).parts
             if parts and parts[0] in {"sstables", "vlog", "wal", "manifest"}:
                 paths.add(mount)
         elif mount.is_relative_to(search):
@@ -105,7 +107,7 @@ def storage_free_bytes(pid, data, *, admission=False):
             return False
 
         for part in ("sstables", "vlog", "wal", "manifest"):
-            add_directory(authority / part)
+            add_directory(kv / part)
         if search in paths:
             for entry in (root / search.relative_to("/")).iterdir():
                 if SEARCH_TABLE.fullmatch(entry.name) and add_directory(search / entry.name):

@@ -620,7 +620,7 @@ class WorkloadMonitor(unittest.IsolatedAsyncioTestCase):
             patch.object(runner.shutil, "disk_usage", return_value=SimpleNamespace(free=7)),
         ):
             values = runner.storage_free_bytes(self.pid, self.data)
-        self.assertEqual(set(values), {str(p) for p in (authority, authority / "wal", search, nested)})
+        self.assertEqual(set(values), {str(p) for p in (authority.parent, authority, authority / "wal", search, nested)})
 
     def test_admission_checks_unmounted_writable_subdirectories_for_independent_quotas(self):
         vlog = self.data / "authority/kv/vlog"
@@ -628,9 +628,12 @@ class WorkloadMonitor(unittest.IsolatedAsyncioTestCase):
         vlog.mkdir()
         index.mkdir(parents=True)
         def available(path):
+            if Path(path).samefile(self.data / "authority"):
+                return 3
             return 7 if Path(path).samefile(vlog) else 123
         with patch.object(runner, "available_bytes", side_effect=available) as probe:
             capacity = runner.storage_free_bytes(self.pid, self.data, admission=True)
+            self.assertEqual(capacity[str(self.data / "authority")], 3)
             self.assertEqual(capacity[str(vlog)], 7)
             self.assertIn(str(index), capacity)
             probe.reset_mock()
@@ -641,7 +644,7 @@ class WorkloadMonitor(unittest.IsolatedAsyncioTestCase):
         (self.data / "search").rmdir()
         with patch.object(runner.shutil, "disk_usage", return_value=SimpleNamespace(free=7)):
             values = runner.storage_free_bytes(self.pid, self.data)
-        self.assertEqual(set(values), {str(self.data), str(self.data / "authority/kv")})
+        self.assertEqual(set(values), {str(self.data), str(self.data / "authority"), str(self.data / "authority/kv")})
 
     async def test_other_status_failure_remains_fatal(self):
         with self.assertRaises(ExceptionGroup) as raised:

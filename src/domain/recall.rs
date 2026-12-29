@@ -85,8 +85,9 @@ pub struct RecallReceipt {
     pub recorded_at_ms: u64,
 }
 
-const ENGINE: &str = "surrealkv-1.0.0@a543ffc8e966158b91dc1b616eb0706b5926850a";
-const PRIOR_ENGINES: [&str; 3] = [
+const ENGINE: &str = "surrealkv-1.0.0@164e86c4fce1b6264a79bcf95c62262bb1367e45";
+const PRIOR_ENGINES: [&str; 4] = [
+    "surrealkv-1.0.0@a543ffc8e966158b91dc1b616eb0706b5926850a",
     "surrealkv-1.0.0@1f8ed2f7d89a9edd57876aaf98d5d7de15e938e2",
     "surrealkv-1.0.0@44b0e6c7e864866ce97714283abf1d4fdabb6c01",
     "surrealkv-1.0.0@4338a790c8edc56ef5ea1e46157427af4815be3c",

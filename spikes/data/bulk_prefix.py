@@ -40,9 +40,12 @@ def allocation(directory):
     return sum(path.stat().st_blocks * 512 for path in directory.rglob("*") if path.is_file())
 
 
-def headroom(root, *, admission=False):
-    free = available_bytes(root) if admission else shutil.disk_usage(root).free
-    require(free >= RESERVE + 2 * 1024**3, "SSD free space reached 32 GiB")
+def headroom(root, *, admission_bytes=None):
+    if admission_bytes is None:
+        free = shutil.disk_usage(root).free
+    else:
+        free = available_bytes(root) - admission_bytes
+    require(free >= RESERVE + 2 * 1024**3, "SSD operation would breach 32 GiB reserve")
 
 
 def read_proc(pid):
@@ -196,17 +199,28 @@ def audit_native(auditor, data, mode):
     return json.loads(audit.stdout)
 
 
-def run_arm(args, label, binary, httpd, lookup, expected, text_bytes, witnesses):
-    root = args.output / label
-    root.mkdir(mode=0o700)
-    data = root / "data"
+def copy_seed(seed, data):
+    block = os.statvfs(data.parent).f_frsize
+    required = 0
+    for path in seed.rglob("*"):
+        if path.is_file():
+            info = path.stat()
+            required += max(info.st_blocks * 512, (info.st_size + block - 1) // block * block)
+    headroom(data.parent, admission_bytes=required)
     # Allocate separate data extents. Evict only this trial's copied seed from the file cache.
-    subprocess.run(["cp", "--reflink=never", "-a", args.output / "seed", data], check=True)
+    subprocess.run(["cp", "--reflink=never", "-a", seed, data], check=True)
     for path in data.rglob("*"):
         if path.is_file():
             with path.open("rb") as stream:
                 os.fsync(stream.fileno())
                 os.posix_fadvise(stream.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
+
+
+def run_arm(args, label, binary, httpd, lookup, expected, text_bytes, witnesses):
+    root = args.output / label
+    root.mkdir(mode=0o700)
+    data = root / "data"
+    copy_seed(args.output / "seed", data)
     user = f"uid:{os.geteuid()}"
     scopes = ','.join(f'{{user="{user}",project="corpus/p{i}",branch_or_version="vectors"}}' for i in range(8))
     with tempfile.TemporaryDirectory(prefix="a178-") as tmp:
@@ -338,7 +352,7 @@ def main():
     p.add_argument("--reuse-baseline", type=pathlib.Path,
                    help="Reuse a completed baseline from the same binaries, source, seed and controller")
     args = p.parse_args()
-    headroom(args.output.parent, admission=True)
+    headroom(args.output.parent, admission_bytes=0)
     for path in (args.baseline, args.candidate, args.seeder, args.auditor):
         require(path.is_file() and os.access(path, os.X_OK), f"executable missing: {path}")
     require(sha(args.baseline) != sha(args.candidate), "baseline and candidate binaries are identical")
@@ -346,7 +360,9 @@ def main():
     publish(args.output / "admission.json", {"rows": args.rows, "first": args.first, "started_unix_s": time.time(),
             "binaries": {k: sha(getattr(args, k)) for k in ("baseline", "candidate", "seeder", "auditor")},
             "scripts": {p.name: sha(p) for p in map(pathlib.Path, (__file__, Lookup.__init__.__code__.co_filename,
-                                                                records.__code__.co_filename))}})
+                                                                records.__code__.co_filename,
+                                                                verify.__code__.co_filename,
+                                                                available_bytes.__code__.co_filename))}})
     manifest, pairs, text_bytes, witnesses = prepare(args)
     with contextlib.closing(AuditedLookup(manifest)) as lookup, server(lookup) as httpd:
         thread = threading.Thread(target=httpd.serve_forever, daemon=True)
