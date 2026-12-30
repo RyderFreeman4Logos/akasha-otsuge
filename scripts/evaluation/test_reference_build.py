@@ -3,10 +3,13 @@
 import errno
 import json
 import os
+import runpy
+import signal
 import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import nullcontext
 from pathlib import Path
 from unittest.mock import patch
 
@@ -25,7 +28,7 @@ class ReferenceBuild(unittest.TestCase):
         self.binary.parent.mkdir(parents=True)
         self.binary.write_bytes(b"cached binary")
 
-    def build(self, *options, fail=None, all_observers=False):
+    def build(self, *options, fail=None, all_observers=False, stop=None):
         def run(cmd, *, cwd=None, check):
             if cmd[:2] == ["git", "archive"]:
                 Path(cmd[3]).write_bytes(b"archive")
@@ -35,6 +38,7 @@ class ReferenceBuild(unittest.TestCase):
                 (src / "daemon.rs").touch()
                 (src / "daemon/jobs.rs").touch()
             else:
+                self.assertNotEqual(stop, "metadata", "started a build after SIGTERM")
                 self.assertEqual(cmd[:2], ["cargo", "build"])
                 self.assertEqual(cmd[cmd.index("--target-dir") + 1], str(self.target))
                 self.assertNotIn("--prepare-only", options)
@@ -61,14 +65,99 @@ class ReferenceBuild(unittest.TestCase):
         if not all_observers:
             argv.extend(["--observer", "reference-import"])
         targets = [{"name": name, "kind": ["bin"]} for name in builder.OBSERVERS]
-        metadata = json.dumps({"packages": [{"targets": targets}]})
+
+        def output(cmd, *, cwd):
+            if cmd[:2] == ["git", "show"]:
+                return b"fixture"
+            self.assertEqual(cmd[:2], ["cargo", "metadata"])
+            if stop == "metadata":
+                signal.raise_signal(signal.SIGTERM)
+            return json.dumps({"packages": [{"targets": targets}]})
+
         with (
             patch.object(sys, "argv", argv),
-            patch.object(builder, "observer_source", return_value=b"fixture"),
             patch.object(subprocess, "run", run),
-            patch.object(subprocess, "check_output", return_value=metadata),
+            patch.object(subprocess, "check_output", output),
         ):
-            builder.main()
+            if stop:
+                runpy.run_path(builder.__file__, run_name="__main__")
+            else:
+                builder.main()
+
+    def interrupt_cli(self, root, stop):
+        self.output = Path(root) / stop
+        self.target = Path(root) / "target"
+        copy = builder.shutil.copy2
+        link = Path.hardlink_to
+
+        def stage(src, dst):
+            if stop == "copy":
+                dst.write_bytes(b"partial")
+                signal.raise_signal(signal.SIGTERM)
+                return
+            copy(src, dst)
+
+        def publish(path, src):
+            link(path, src)
+            if stop == "replace" and path.name == "reference-import.json":
+                first = self.output / "reference-read"
+                first.unlink()
+                first.write_bytes(b"foreign")
+                (self.output / "reference-service").write_bytes(b"unselected")
+                signal.raise_signal(signal.SIGTERM)
+            elif stop == path.name or (stop == "refused" and path.name == "reference-read"):
+                signal.raise_signal(signal.SIGTERM)
+
+        previous = signal.getsignal(signal.SIGTERM)
+        try:
+            with (
+                patch.object(builder.shutil, "copy2", stage),
+                patch.object(Path, "hardlink_to", publish),
+                self.refuse_rollback() if stop == "refused" else nullcontext(),
+            ):
+                self.build("--observer", "reference-read", stop=stop)
+        finally:
+            self.assertEqual(signal.getsignal(signal.SIGTERM), previous)
+
+    def test_cli_sigterm_discards_only_incomplete_exports(self):
+        read = self.binary.with_name("reference-read")
+        read.write_bytes(b"first binary")
+        probe = (
+            "import sys; from test_reference_build import ReferenceBuild; "
+            "ReferenceBuild().interrupt_cli(*sys.argv[1:])"
+        )
+        for stop in ("metadata", "copy", read.name, "replace", "refused", self.binary.name):
+            with self.subTest(stop=stop):
+                result = subprocess.run(
+                    [sys.executable, "-B", "-c", probe, self.output.parent, stop],
+                    cwd=Path(__file__).parent,
+                    capture_output=True,
+                    timeout=10,
+                )
+                if stop == "refused":
+                    self.assertEqual(result.returncode, 1, result.stderr)
+                    self.assertIn(b"SIGTERM cleanup failed", result.stderr)
+                    self.assertIn(b"still in use", result.stderr)
+                else:
+                    self.assertEqual(result.returncode, 128 + signal.SIGTERM, result.stderr)
+                self.assertEqual(read.read_bytes(), b"first binary")
+                self.assertEqual(self.binary.read_bytes(), b"cached binary")
+                output = self.output.parent / stop
+                expected = []
+                if stop == "replace":
+                    expected = [output / read.name, output / "reference-service"]
+                    self.assertEqual(expected[0].read_bytes(), b"foreign")
+                    self.assertEqual(expected[1].read_bytes(), b"unselected")
+                elif stop in ("refused", self.binary.name):
+                    for cached in (read,) if stop == "refused" else (read, self.binary):
+                        binary = output / cached.name
+                        receipt = binary.with_suffix(".json")
+                        expected.extend((binary, receipt))
+                        self.assertEqual(binary.read_bytes(), cached.read_bytes())
+                        self.assertEqual(
+                            json.loads(receipt.read_bytes())["binary_sha256"], builder.sha(cached)
+                        )
+                self.assertCountEqual(output.iterdir(), expected)
 
     def test_publish_only_checks_all_observers_and_copies_only_importer(self):
         others = [
@@ -168,8 +257,7 @@ class ReferenceBuild(unittest.TestCase):
                     self.assertEqual(list(self.output.iterdir()), [])
                 self.assertEqual(read.read_bytes(), b"first binary")
 
-    def test_failed_rollback_keeps_receipt_and_original_exception(self):
-        self.binary.with_name("reference-read").write_bytes(b"first binary")
+    def refuse_rollback(self):
         unlink = Path.unlink
 
         def refuse_binary(path, *args, **kwargs):
@@ -177,7 +265,11 @@ class ReferenceBuild(unittest.TestCase):
                 raise PermissionError("still in use")
             return unlink(path, *args, **kwargs)
 
-        with patch.object(Path, "unlink", refuse_binary), self.assertRaises(FileExistsError) as error:
+        return patch.object(Path, "unlink", refuse_binary)
+
+    def test_failed_rollback_keeps_receipt_and_original_exception(self):
+        self.binary.with_name("reference-read").write_bytes(b"first binary")
+        with self.refuse_rollback(), self.assertRaises(FileExistsError) as error:
             self.build("--observer", "reference-read", fail="collision")
         self.assertIn("still in use", error.exception.__notes__[0])
         receipt = json.loads((self.output / "reference-read.json").read_bytes())

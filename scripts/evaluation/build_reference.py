@@ -6,6 +6,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import tempfile
 from pathlib import Path
@@ -96,7 +97,7 @@ def rollback_link(path, staged):
         pass
 
 
-def main():
+def main(check=lambda: None):
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument(
         "--output", required=True, type=Path, help="new private directory on SSD"
@@ -134,22 +135,26 @@ def main():
     if not publish.issubset(inputs):
         p.error("--publish-only must name observers selected for building")
     outputs = [name for name in inputs if name in publish]
+    check()
     os.umask(0o077)
     output = args.output.resolve()
     output.mkdir(mode=0o700)
     with tempfile.TemporaryDirectory(dir=output, prefix=".build-") as tmp:
         stage = Path(tmp)
-        build(args, inputs, outputs, stage)
+        build(args, inputs, outputs, stage, check)
         if args.prepare_only:
+            check()
             (stage / "source").rename(output / "source")
             return
         # Publish receipts before binaries without overwriting an existing path.
         published = []
         try:
             for name in outputs:
+                check()
                 receipt = name + ".json"
                 (output / receipt).hardlink_to(stage / receipt)
                 published.append(name)
+                check()
                 (output / name).hardlink_to(stage / name)
         except BaseException as error:
             for name in reversed(published):
@@ -162,7 +167,7 @@ def main():
             raise
 
 
-def build(args, inputs, outputs, stage):
+def build(args, inputs, outputs, stage, check=lambda: None):
     tree = stage / "source"
     tree.mkdir()
     archive = stage / "source.tar"
@@ -184,7 +189,9 @@ def build(args, inputs, outputs, stage):
         cwd=ROOT,
         check=True,
     )
+    check()
     subprocess.run(["tar", "xf", str(archive), "-C", str(tree)], check=True)
+    check()
     archive.unlink()
     if "reference-service" in inputs:
         fixtures = tree / "src/daemon/jobs"
@@ -199,9 +206,11 @@ def build(args, inputs, outputs, stage):
     binaries = tree / "src/bin"
     binaries.mkdir(exist_ok=True)
     for name, source in inputs.items():
+        check()
         (binaries / (name + ".rs")).write_bytes(
             observer_source(args.product_commit, source)
         )
+    check()
     meta = json.loads(
         subprocess.check_output(
             [
@@ -231,11 +240,14 @@ def build(args, inputs, outputs, stage):
         command.append("--release")
     for name in inputs:
         command.extend(["--bin", name])
+    check()
     subprocess.run(command, cwd=tree, check=True)
     for name, source in inputs.items():
+        check()
         binary = target / ("release" if args.release else "debug") / name
         if name in outputs:
             shutil.copy2(binary, stage / name)
+            check()
             binary = stage / name
         receipt = {
             "base": args.product_commit,
@@ -256,5 +268,32 @@ def build(args, inputs, outputs, stage):
             (stage / (name + ".json")).write_text(json.dumps(receipt, indent=2) + "\n")
 
 
+def cli():
+    # Let each child exit and keep rollback and staging cleanup uninterrupted.
+    stopping = False
+
+    def stop(_signum, _frame):
+        nonlocal stopping
+        stopping = True
+
+    def check():
+        if stopping:
+            raise SystemExit(128 + signal.SIGTERM)
+
+    previous = signal.signal(signal.SIGTERM, stop)
+    try:
+        main(check)
+        # A complete publication survives a late request to stop.
+        check()
+    except SystemExit as error:
+        # CPython hides rollback notes on a numeric SystemExit.
+        notes = getattr(error, "__notes__", None)
+        if error.code == 128 + signal.SIGTERM and notes:
+            raise SystemExit("SIGTERM cleanup failed\n" + "\n".join(notes)) from None
+        raise
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+
+
 if __name__ == "__main__":
-    main()
+    cli()
