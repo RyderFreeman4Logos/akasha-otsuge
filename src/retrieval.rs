@@ -434,10 +434,11 @@ impl IndexOwner {
                     });
             if derived && name != current && Some(&name) != vector_table.as_ref() {
                 authorize()?;
+                // INDEX_IO would let a rebuild replace the verified generation on a cleanup error.
                 self.connection
                     .drop_table(&name, &[])
                     .await
-                    .map_err(index_error)?;
+                    .map_err(|_| error("INDEX_PRUNE_INCOMPLETE"))?;
             }
         }
         save_pending(storage, config_generation, None, authorize).await

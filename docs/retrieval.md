@@ -83,7 +83,10 @@ manifests. Publication waits for current readers, switches the active
 generation and reclaims the superseded native tables. If cleanup stops after
 publication, the idle daemon checks the local publication record and retries
 when readers have drained, including after a restart. A fresh `index sync`
-can also finish cleanup. For a legacy generation without a record of the
+can also finish cleanup. If dropping an old table fails, the job returns
+`INDEX_PRUNE_INCOMPLETE`. The verified generation stays active. While the
+failure persists, a new `index rebuild` retries cleanup before it can create
+another generation. For a legacy generation without a record of the
 native file checks, the daemon keeps the old tables. Run `index rebuild`
 to verify a replacement and reclaim them. Neutral archive imports
 initialize local derived state from the imported authority.

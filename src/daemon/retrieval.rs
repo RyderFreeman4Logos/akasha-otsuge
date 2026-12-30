@@ -979,6 +979,37 @@ mod tests {
         );
         assert_eq!(tables(), 2);
         drop(reader);
+        // A regular file is listed as a table but cannot be removed as a directory.
+        let saved = fixture.0.join("old-table");
+        std::fs::rename(&old_table, &saved).unwrap();
+        std::fs::write(&old_table, b"blocked").unwrap();
+        let retry = "retry-retirement";
+        service
+            .submit_retrieval(retry.into(), RetrievalRequest::Rebuild)
+            .await
+            .unwrap();
+        assert!(service.claim(retry, 0).await.unwrap());
+        service.clone().execute_job(retry.into()).await.unwrap();
+        assert_eq!(
+            crate::retrieval::status(&service.storage)
+                .unwrap()
+                .generation,
+            pending.generation
+        );
+        assert_eq!(
+            crate::retrieval::pending_rebuild(&service.storage)
+                .unwrap()
+                .unwrap()
+                .generation,
+            pending.generation
+        );
+        assert_eq!(tables(), 2);
+        assert_eq!(
+            service.job(retry).unwrap().1.error.as_deref(),
+            Some("INDEX_PRUNE_INCOMPLETE")
+        );
+        std::fs::remove_file(&old_table).unwrap();
+        std::fs::rename(saved, &old_table).unwrap();
         service.close(Ok(())).await.unwrap();
         drop(service);
 
