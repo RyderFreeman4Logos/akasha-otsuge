@@ -5,6 +5,7 @@ use std::time::Duration;
 pub(super) async fn finish(
     socket: &std::path::Path,
     command: &[&str],
+    submitted: Option<&Command>,
     mut response: Value,
     timeout: Duration,
 ) -> Result<(Value, u8)> {
@@ -27,6 +28,25 @@ pub(super) async fn finish(
     };
     if id_field == "sync_job_id" && response["data"].get("sync_error").is_some() {
         response["error"] = json!({"code":response["data"]["sync_error"]});
+        return outcome(response);
+    }
+    if let Some(Command::DecisionCorrect {
+        invocation_id,
+        idempotency_key,
+        memory_id,
+        expected_revision,
+        grill_group,
+        ..
+    }) = submitted
+        && matches!(command, ["decision", "correct", id, ..] if *id == invocation_id.as_str())
+        && ipc::completed_correction(
+            &response["data"],
+            idempotency_key,
+            memory_id,
+            *expected_revision,
+            grill_group.as_ref(),
+        )
+    {
         return outcome(response);
     }
     let id = response["data"][id_field]
@@ -197,13 +217,13 @@ mod tests {
         let ready =
             json!({"data":{"state":"succeeded","job_id":"job","correction_groups":[group]}});
         assert_eq!(
-            finish(socket, &command, ready, Duration::ZERO)
+            finish(socket, &command, None, ready, Duration::ZERO)
                 .await
                 .unwrap(),
             (group, 0)
         );
         let failed = json!({"data":{"state":"failed","job_id":"job","error":"LEASE_LOST"}});
-        let (reply, exit) = finish(socket, &command, failed, Duration::ZERO)
+        let (reply, exit) = finish(socket, &command, None, failed, Duration::ZERO)
             .await
             .unwrap();
         assert_eq!(exit, 1);
@@ -256,7 +276,7 @@ mod tests {
                 "output":r#"{"items":[],"rules":[],"status":"no_hit","query":"private"}"#}
         }});
         let compact = ipc::checked_decision_result(&ready["data"]["result"]).unwrap();
-        let (reply, exit) = finish(socket, &command, ready.clone(), Duration::ZERO)
+        let (reply, exit) = finish(socket, &command, None, ready.clone(), Duration::ZERO)
             .await
             .unwrap();
         assert_eq!(exit, 0);
@@ -268,7 +288,7 @@ mod tests {
         );
         ready["data"]["result"]["retrieval_mode"] = json!("receipt_replay");
         assert_eq!(
-            finish(socket, &command, ready, Duration::ZERO)
+            finish(socket, &command, None, ready, Duration::ZERO)
                 .await
                 .unwrap_err()
                 .0,
@@ -286,6 +306,7 @@ mod tests {
             let (reply, exit) = finish(
                 std::path::Path::new("/dev/null/missing.sock"),
                 &["decision", "result", "search"],
+                None,
                 json!({"data":{"id":"search","state":state,"error":code,"result":"private","retrieval_plan":{"query":"private"}}}),
                 Duration::ZERO,
             ).await.unwrap();
@@ -301,6 +322,7 @@ mod tests {
         let (response, exit) = finish(
             std::path::Path::new("/dev/null/missing.sock"),
             &["decision", "recall"],
+            None,
             json!({"data":{"id":"already-admitted"}}),
             Duration::from_secs(1),
         )
@@ -328,6 +350,47 @@ mod tests {
                 json!({"revision":12,"sync_state":"queued","sync_error":code})
             );
         }
+    }
+
+    #[tokio::test]
+    async fn only_a_matching_completed_correction_skips_follow_up() {
+        use sha2::{Digest, Sha256};
+        let socket = std::path::Path::new("/dev/null/missing.sock");
+        let command = ["decision", "correct", "current-turn/t", "format"];
+        let request = Command::DecisionCorrect {
+            invocation_id: command[2].into(),
+            memory_id: command[3].into(),
+            expected_revision: 7,
+            claim: "Use TSV".into(),
+            qualifiers: None,
+            grill_group: None,
+            idempotency_key: "patch".into(),
+        };
+        let hash = |id: &str| akasha_otsuge::capture::encode_hex(&Sha256::digest(id.as_bytes()));
+        let sync = format!("decision-sync/{}/12", hash("patch"));
+        let retry = format!("decision-sync/retry/{}", hash(&sync));
+        let run = |reply| finish(socket, &command, Some(&request), reply, Duration::ZERO);
+        let mut ready = json!({"data":{"patch_id":"patch","memory_id":"format","revision":12,
+            "sync_state":"succeeded","sync_job_id":sync}});
+        assert_eq!(run(ready.clone()).await.unwrap(), (ready.clone(), 0));
+        ready["data"]["sync_job_id"] = json!(retry);
+        assert_eq!(run(ready.clone()).await.unwrap(), (ready.clone(), 0));
+        for (field, value) in [
+            ("sync_state", json!("running")),
+            ("sync_job_id", json!("other")),
+            ("patch_id", json!("other")),
+            ("memory_id", json!("other")),
+            ("revision", json!(13)),
+            ("grill_job_id", json!("unrelated")),
+        ] {
+            let mut bad = ready.clone();
+            bad["data"][field] = value;
+            assert_eq!(run(bad).await.unwrap_err().0, "DAEMON_UNAVAILABLE");
+        }
+        ready["data"]["sync_error"] = json!("INDEX_TARGET_STALE");
+        let (reply, exit) = run(ready).await.unwrap();
+        assert_eq!(exit, 1);
+        assert_eq!(reply["error"]["code"], "INDEX_TARGET_STALE");
     }
 
     #[test]

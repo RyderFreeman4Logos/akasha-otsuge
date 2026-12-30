@@ -983,6 +983,7 @@ async fn execute(args: Vec<std::ffi::OsString>) -> Result<u8> {
             command: operation,
         };
         let replay = matches!(&request.command, Command::ReceiptReplay { .. });
+        let mut submitted = None;
         let response = if matches!(command.as_slice(), ["review", "apply", ..]) {
             review_apply(&socket, request).await?
         } else if replay {
@@ -993,6 +994,7 @@ async fn execute(args: Vec<std::ffi::OsString>) -> Result<u8> {
             })
             .await?
         } else {
+            submitted = Some(&request.command);
             let mut request_sent = false;
             match ipc::call_tracking_send(&socket, &request, &mut request_sent).await {
                 Err(error)
@@ -1018,6 +1020,7 @@ async fn execute(args: Vec<std::ffi::OsString>) -> Result<u8> {
         let (response, exit) = decision_command::finish(
             &socket,
             command.as_slice(),
+            submitted,
             response,
             resolved.timeouts().workflow,
         )

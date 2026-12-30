@@ -83,7 +83,7 @@ fn build(daemon: &Daemon, id: &str) -> Value {
     job["result"].clone()
 }
 
-pub(super) fn search(daemon: &Daemon, project: &str, id: &str) -> Value {
+fn start_search(daemon: &Daemon, project: &str, id: &str) {
     let file = daemon.root.join("scope.json");
     std::fs::write(&file, serde_json::to_vec(&scope(project)).unwrap()).unwrap();
     daemon.cli(&[
@@ -94,9 +94,17 @@ pub(super) fn search(daemon: &Daemon, project: &str, id: &str) -> Value {
         "--idempotency-key",
         id,
     ]);
+}
+
+fn search_output(daemon: &Daemon, id: &str) -> Value {
     let job = finished(daemon, id);
     assert_eq!(job["state"], "succeeded", "{job}");
     serde_json::from_str(job["result"]["output"].as_str().unwrap()).unwrap()
+}
+
+pub(super) fn search(daemon: &Daemon, project: &str, id: &str) -> Value {
+    start_search(daemon, project, id);
+    search_output(daemon, id)
 }
 
 #[test]
@@ -395,6 +403,55 @@ fn all_excluded_records_complete_the_prefix_without_embedding_calls() {
             assert_eq!(excluded, 3);
             store.close().await.unwrap();
         });
+}
+
+#[test]
+fn paused_reranking_allows_retirement_and_keeps_the_searched_generation() {
+    let rank = super::super::model_tests::Endpoint::retrieval();
+    let mut daemon = Daemon::new();
+    seed(&daemon);
+    daemon.configure(&format!(
+        "[runtime]\nmax_concurrent_jobs=2\n[retrieval]\nreranker='rank'\n[models.rank]\nkind='reranker'\nendpoint={:?}\nmodel='ranking'\nlocal=true\ntimeout='60s'",
+        rank.address
+    ));
+    daemon.start();
+    let old = build(&daemon, "initial");
+    let table = daemon.root.join("data/search/memory_lexical_v1.lance");
+    assert!(table.is_dir());
+
+    rank.pause();
+    start_search(&daemon, "alpha", "held");
+    let until = Instant::now() + Duration::from_secs(10);
+    while rank.requests.lock().unwrap().is_empty() {
+        assert!(Instant::now() < until, "search did not reach reranking");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(rank.requests.lock().unwrap()[0].0, "/v1/rerank");
+    daemon.cli(&["index", "rebuild", "--idempotency-key", "replacement"]);
+    let rebuilt = finished(&daemon, "replacement");
+    let held = daemon.cli(&["job", "show", "held"]);
+    let retired = !table.try_exists().unwrap();
+    rank.resume();
+    let output = search_output(&daemon, "held");
+    daemon.cli(&["daemon", "stop"]);
+    daemon.wait();
+
+    assert_eq!(held["data"]["state"], "running", "{held}");
+    assert_eq!(rebuilt["state"], "succeeded", "{rebuilt}");
+    assert_ne!(rebuilt["result"]["generation"], old["generation"]);
+    assert!(retired, "reranking pinned the old native table");
+    assert_eq!(output["mode"], "keyword_reranked");
+    assert_eq!(output["index"]["generation"], old["generation"]);
+    assert_eq!(
+        output["items"][0]["memory"]["revision"]["key"]["id"],
+        "offline"
+    );
+    assert!(
+        output["coverage"]["gaps"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("index_building"))
+    );
 }
 
 #[test]

@@ -1788,6 +1788,36 @@ fn hook(daemon: &Daemon, payload: &Value) -> Value {
 }
 
 #[test]
+fn codex_session_start_includes_complete_decision_commands() {
+    let (daemon, event, _) = consult_fixture("conclusion_found");
+    let session = json!({
+        "hook_event_name": "SessionStart",
+        "session_id": event["call"]["session_id"],
+        "cwd": daemon.root.join("workspace"),
+        "transcript_path": daemon.root.join("workspace/native.jsonl"),
+    });
+    let reply = hook(&daemon, &session);
+    let guidance = reply["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap();
+    for command in [
+        "akasha-otsuge current-turn",
+        "akasha-otsuge grill start TURN_ID --project PROJECT --idempotency-key KEY",
+        "akasha-otsuge decision correct TURN_ID MEMORY_ID --revision NUMBER --claim 'TEXT' --idempotency-key KEY",
+        "akasha-otsuge decision recall 'QUERY' --project PROJECT --idempotency-key KEY",
+        "Grill start reply's resume_command",
+        "akasha-otsuge job show SYNC_JOB_ID",
+        "not_queued, failed or cancelled sync, retry the exact correction with its original key",
+        "sync_recovery=new_index_sync",
+        "akasha-otsuge index sync --idempotency-key NEW_KEY",
+        "For recall only, a supplied --scope FILE replaces --project PROJECT.",
+        "akasha-otsuge decision result SEARCH_JOB_ID",
+    ] {
+        assert!(guidance.contains(command), "missing {command}");
+    }
+}
+
+#[test]
 fn consult_hook_submits_and_expands_durable_results_inside_the_read_only_sandbox() {
     let (mut daemon, _, _) = consult_fixture("conclusion_found");
     let mut payload: Value = serde_json::from_str(include_str!(
