@@ -8,11 +8,11 @@ import pathlib
 import selectors
 import subprocess
 import sys
-import tempfile
 import time
 
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / 'helix'))
-from run_case import digest, process_identity, publish
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2]))
+from spikes.helix.check_generation_workload import diagnostic_database, direct_child
+from spikes.helix.run_case import digest, process_identity, publish
 
 
 def main():
@@ -20,8 +20,8 @@ def main():
     output.mkdir(mode=0o700)
     (output / 'OWNER').write_text('akasha-otsuge MVP-003 fallback authority receipts\n')
     started, records = time.monotonic(), []
-    with tempfile.TemporaryDirectory(prefix='akasha-fallback-authority-') as temporary:
-        root = pathlib.Path(temporary)
+    units = []
+    with diagnostic_database(output, units, prefix='akasha-fallback-authority-') as root:
         (root / 'OWNER').write_text('akasha-otsuge MVP-003 owned corpus import and database\n')
         database, source, manifest, request = [root / p for p in ('database','source.jsonl','manifest.json','request.json')]
         rows = [dict(key=f'fixture:source:{i}', body=f'Original source body {i}', partition=f'p{i}') for i in range(3)]
@@ -30,15 +30,14 @@ def main():
         manifest.write_text(json.dumps(dict(corpus=dict(documents=3,vectors=0,prepared_bytes=len(raw),
             prepared_sha256=hashlib.sha256(raw).hexdigest(),indexed_body_utf8_bytes=sum(len(x['body']) for x in rows)))))
         publish(output/'admission.json',dict(binary_sha256=digest(binary),harness_sha256=digest(pathlib.Path(__file__)),
-            controller=process_identity(os.getpid()),temporary_root=temporary))
+            controller=process_identity(os.getpid()),temporary_root=str(root)))
 
         def invoke(*args, kill=None, error=None):
             command = [str(binary),str(database),*map(str,args)]
             name = f'{len(records):03d}'
-            child = subprocess.Popen(command,stdout=subprocess.PIPE,stderr=subprocess.PIPE,
-                env={**os.environ,'AKASHA_SPIKE_PROFILE':'low'})
-            identity, prefix = process_identity(child.pid), b''
-            try:
+            env = dict(os.environ, AKASHA_SPIKE_PROFILE='low')
+            with direct_child(units, command, stdout=subprocess.PIPE, env=env) as child:
+                identity, prefix = process_identity(child.pid), b''
                 if kill:
                     with selectors.DefaultSelector() as selector:
                         selector.register(child.stderr,selectors.EVENT_READ)
@@ -58,9 +57,6 @@ def main():
                 if error:assert error.encode() in stderr,(name,stderr)
                 if kill!='after-reply' and kill:assert not stdout
                 if kill=='after-reply':assert json.loads(stdout)['stage']=='committed'
-            finally:
-                if child.poll() is None:child.kill()
-                child.communicate(timeout=10)
             assert process_identity(child.pid) is None
             records.append(dict(command=command,child=identity,exit=child.returncode,
                 request=json.loads(request.read_text()) if args[0]=='--authority' else None,
@@ -159,7 +155,7 @@ def main():
         assert call('status')['commit_seq']==4
         assert len(records)==77,len(records)
     publish(output/'result.json',dict(status='passed',checks=len(records),seconds=time.monotonic()-started,
-        records=records,temporary_root_removed=not pathlib.Path(temporary).exists(),
+        records=records,temporary_root_removed=not root.exists(),
         artifact_sha256={p.name:digest(p) for p in output.iterdir() if p.is_file()},
         not_proven=['100k changes','concurrent readers/writers','full corpus','derived outbox application','power loss']))
     print(json.dumps(dict(status='passed',checks=len(records))))

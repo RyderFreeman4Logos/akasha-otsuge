@@ -5,13 +5,12 @@ import json
 import os
 import pathlib
 import selectors
-import subprocess
 import sys
-import tempfile
 import time
 
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / 'helix'))
-from run_case import digest, process_identity, publish
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2]))
+from spikes.helix.check_generation_workload import diagnostic_database, direct_child
+from spikes.helix.run_case import digest, process_identity, publish
 
 
 def main():
@@ -19,12 +18,12 @@ def main():
     output.mkdir(mode=0o700)
     (output / 'OWNER').write_text('akasha-otsuge MVP-003 fallback import receipts\n')
     records, started = [], time.monotonic()
-    with tempfile.TemporaryDirectory(prefix='akasha-fallback-import-') as temporary:
-        root = pathlib.Path(temporary)
+    units = []
+    with diagnostic_database(output, units, prefix='akasha-fallback-import-') as root:
         (root / 'OWNER').write_text('akasha-otsuge MVP-003 owned corpus import and database\n')
         publish(output / 'admission.json', dict(binary_sha256=digest(binary),
             harness_sha256=digest(pathlib.Path(__file__)), controller=process_identity(os.getpid()),
-            temporary_root=temporary, scope='synthetic bounded-import contract only'))
+            temporary_root=str(root), scope='synthetic bounded-import contract only'))
         source, manifest = root / 'source.jsonl', root / 'manifest.json'
         rows = [dict(key=f'fixture:{i}', body=f'synthetic {i} ' + ''.join(
                      hashlib.sha256(f'{i}:{j}'.encode()).hexdigest() for j in range(64)),
@@ -49,9 +48,8 @@ def main():
             if kill:
                 env['AKASHA_SPIKE_IMPORT_HOLD_AFTER'] = '128'
             with (output / (name + '.stdout')).open('xb') as stdout, (output / (name + '.stderr')).open('xb') as stderr:
-                child = subprocess.Popen(command, stdout=stdout, stderr=subprocess.PIPE, env=env)
-                identity = process_identity(child.pid)
-                try:
+                with direct_child(units, command, stdout=stdout, env=env) as child:
+                    identity = process_identity(child.pid)
                     prefix = b''
                     if kill:
                         with selectors.DefaultSelector() as selector:
@@ -72,10 +70,6 @@ def main():
                     assert child.returncode == (-9 if kill else 1 if error else 0), (name, tail[-3000:])
                     if error:
                         assert error.encode() in tail, (name, tail[-3000:])
-                finally:
-                    if child.poll() is None:
-                        child.kill()
-                    child.communicate(timeout=10)
             assert process_identity(child.pid) is None
             records.append(dict(name=name, command=command, child=identity, exit=child.returncode,
                                 expected_error=error, killed_after=128 if kill else None))
