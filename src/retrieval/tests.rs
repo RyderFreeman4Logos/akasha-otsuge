@@ -4053,6 +4053,80 @@ async fn count_tail_scans<T>(query: impl Future<Output = T>) -> (T, usize) {
         .await
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn long_keyword_rescore_opens_each_partition_document_file_once() {
+    use lance::index::DatasetIndexExt;
+
+    let fixture = Fixture::new();
+    let config = fixture.config();
+    let store = Storage::open(&config).await.unwrap();
+    let index = Index::open(&config, &store).await.unwrap();
+    let own = scope();
+    let key = hash(&serde_json::to_vec(&own).unwrap());
+    for rows in [0..512u64, 512..1024] {
+        let texts = rows.clone().map(|row| {
+            let mut text = match row % 512 {
+                0 => "alder",
+                1..=5 => "maple spruce",
+                _ => "maple",
+            }
+            .to_owned();
+            // Force multiple partitions within each 512-row segment.
+            for n in 0..40 {
+                text.push(' ');
+                text.push_str(&hash(&(row * 40 + n).to_le_bytes())[..24]);
+            }
+            text
+        });
+        append_lexical_texts(&index, rows, &own, texts).await;
+    }
+    lexical::ensure_indexes(&index.table, 1, true, true, &|| Ok(()))
+        .await
+        .unwrap();
+    // Warm the detached term IDs, then change the limit to force fresh scoring.
+    let query = format!("maple {}", "spruce ".repeat(16));
+    let warm = keyword::segmented(&index, &query, &key, 20)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(warm.len(), 20);
+
+    let dataset = index.table.dataset().unwrap().get().await.unwrap();
+    // Evict file metadata and row IDs, keeping detached term IDs warm.
+    dataset.session().file_metadata_cache().clear().await;
+    let segments = dataset.load_indices_by_name("body_idx").await.unwrap();
+    assert_eq!(segments.len(), 2);
+    let root = fixture
+        .0
+        .join("data/search")
+        .join(format!("{}.lance/_indices", index.table.name()));
+    let mut readers = Vec::new();
+    for segment in segments {
+        let before = readers.len();
+        for file in std::fs::read_dir(root.join(segment.uuid.to_string())).unwrap() {
+            let file = file.unwrap();
+            let name = file.file_name();
+            if name.as_encoded_bytes().ends_with(b"_docs.lance") {
+                // Readers within a segment may overlap. Count each file separately.
+                readers.push((name, reader_counts(vec![file.path()])));
+            }
+        }
+        assert!((2..=16).contains(&(readers.len() - before)));
+    }
+    let got = keyword::segmented(&index, &query, &key, 21)
+        .await
+        .unwrap()
+        .unwrap();
+    for (name, counts) in readers {
+        assert_eq!(counts(), (1, 1, 1), "{name:?}");
+    }
+    assert_eq!(got.len(), 21);
+    assert_native_bm25(&index, &query, &key, &got).await;
+    drop(index);
+    store.close().await.unwrap();
+}
+
 #[tokio::test]
 async fn cold_scoped_keyword_matches_native_global_bm25_across_segments() {
     let fixture = Fixture::new();
