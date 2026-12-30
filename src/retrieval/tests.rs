@@ -740,10 +740,11 @@ async fn bulk_crash_replays_appends_and_publishes_sparse_ranges_atomically() {
     assert!(store.current(&range(1)).unwrap().is_none());
     assert!(store.current(&range(2049)).unwrap().is_none());
     let mode = &mut SyncMode::for_backlog(target, false, &|| Ok(()));
-    let progress = index
+    let (progress, empty) = index
         .sync_window(&store, target, 1, mode, &|| Ok(()))
         .await
         .unwrap();
+    assert!(empty.is_none());
     assert_eq!(
         (progress.lexical_watermark, progress.indexed_rows),
         (target, 2)
@@ -777,7 +778,7 @@ async fn bulk_crash_replays_appends_and_publishes_sparse_ranges_atomically() {
     );
     let interim = memory(&store, "setting", "superseded setting", Some(original)).await;
     let final_seq = memory(&store, "setting", "updated setting", Some(interim)).await;
-    let update = index
+    let (update, _) = index
         .sync_window(&store, final_seq, 1, mode, &|| Ok(()))
         .await
         .unwrap();
@@ -833,10 +834,11 @@ async fn bulk_rechecks_the_lease_at_publication_and_recovers_in_the_same_writer(
     assert_eq!(status(&store).unwrap().lexical_watermark, 0);
     assert_eq!(index.table.count_rows(None).await.unwrap(), 1);
     // The source-only prefix cannot certify the unpublished native row as safe to append.
-    let prefix = index
+    let (prefix, empty) = index
         .sync_window(&store, target - 1, 1, &mut mode, &|| Ok(()))
         .await
         .unwrap();
+    assert!(empty.is_some());
     assert_eq!(prefix.lexical_watermark, target - 1);
     assert!(matches!(
         mode,
@@ -845,7 +847,7 @@ async fn bulk_rechecks_the_lease_at_publication_and_recovers_in_the_same_writer(
             ..
         }
     ));
-    let progress = index
+    let (progress, _) = index
         .sync_window(&store, target, 1, &mut mode, &|| Ok(()))
         .await
         .unwrap();
@@ -864,10 +866,11 @@ async fn bulk_rechecks_the_lease_at_publication_and_recovers_in_the_same_writer(
     let old = memory(&store, "partial", "old update", Some(target)).await;
     let updated = memory(&store, "partial", "new update", Some(old)).await;
     let mut mode = SyncMode::for_backlog(2048, false, &|| Ok(()));
-    let skipped = index
+    let (skipped, empty) = index
         .sync_window(&store, old, 1, &mut mode, &|| Ok(()))
         .await
         .unwrap();
+    assert!(empty.is_none());
     assert_eq!(skipped.lexical_watermark, old);
     assert!(matches!(
         mode,
@@ -878,7 +881,7 @@ async fn bulk_rechecks_the_lease_at_publication_and_recovers_in_the_same_writer(
     ));
     // A replacement forces a keyed merge, including first revisions that follow in this batch.
     let extra = memory(&store, "extra", "fresh addition", None).await;
-    let merged = index
+    let (merged, _) = index
         .sync_window(&store, extra, 1, &mut mode, &|| Ok(()))
         .await
         .unwrap();
@@ -895,7 +898,7 @@ async fn bulk_rechecks_the_lease_at_publication_and_recovers_in_the_same_writer(
         vec![("partial".into(), updated)]
     );
     let last = memory(&store, "last", "another addition", None).await;
-    let appended = index
+    let (appended, _) = index
         .sync_window(&store, last, 1, &mut mode, &|| Ok(()))
         .await
         .unwrap();
@@ -956,10 +959,11 @@ async fn dense_bulk_ranges_append_after_an_early_checkpoint_and_defer_candidate_
     .await
     .unwrap();
     let mut mode = SyncMode::for_backlog(target, true, &|| Ok(()));
-    let first = index
+    let (first, empty) = index
         .sync_window(&store, target, 1, &mut mode, &|| Ok(()))
         .await
         .unwrap();
+    assert!(empty.is_none());
     assert_eq!(first.indexed_rows, 4097);
     assert_eq!(first.lexical_watermark, target - 1);
     assert!(index.table.list_indices().await.unwrap().is_empty());
@@ -967,7 +971,7 @@ async fn dense_bulk_ranges_append_after_an_early_checkpoint_and_defer_candidate_
         matches!(mode, SyncMode::Bulk { native_ceiling: Some(high), .. } if high == first.lexical_watermark)
     );
     let version = index.table.version().await.unwrap();
-    let last = index
+    let (last, _) = index
         .sync_window(&store, target, 1, &mut mode, &|| Ok(()))
         .await
         .unwrap();
@@ -993,7 +997,7 @@ async fn dense_bulk_ranges_append_after_an_early_checkpoint_and_defer_candidate_
             .any(|i| i.columns == ["body"])
     );
     let new = memory(&store, "original", "replacement phrase", Some(original)).await;
-    let updated = index
+    let (updated, _) = index
         .sync_window(&store, new, 1, &mut mode, &|| Ok(()))
         .await
         .unwrap();
@@ -2186,21 +2190,125 @@ async fn candidate_read_stops_before_decoding_a_revoked_batch_or_polling_again()
     }
 }
 
+fn scoped_vector_config(fixture: &Fixture) -> ResolvedConfig {
+    let paths = Paths {
+        data_dir: fixture.0.join("data"),
+        socket_path: fixture.0.join("socket"),
+    };
+    resolve(
+        "[retrieval]\nembedding='e'\nembedding_scopes=[{user='fixture',project='beta'}]\n\
+         [models.e]\nkind='embedding'\nmodel='fixture'\nendpoint='http://127.0.0.1:1/v1'\ndimension=2\nlocal=true",
+        None, "", &paths,
+    ).unwrap()
+}
+
+#[tokio::test]
+async fn vector_reuses_only_the_paired_empty_outbox_and_rereads_after_cancellation() -> Result<()> {
+    use crate::config::deadline::{Deadline, Layer};
+    use crate::storage::crash_tests::TRANSACTION_BEGINS;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let fixture = Fixture::new();
+    let config = scoped_vector_config(&fixture);
+    let snapshot = crate::config::ConfigManager::new(1, config.clone(), |_| Ok(()))
+        .unwrap()
+        .pin();
+    let store = Storage::open(&config).await?;
+    let other_fixture = Fixture::new();
+    let other = Storage::open(&other_fixture.config()).await?;
+    for seq in 1..=128 {
+        let name = format!("metadata-{seq}");
+        Domain::new(&store)
+            .set_read_grant(&name, &name, None, None, 1)
+            .await
+            .unwrap();
+    }
+    let owner = Index::open(&config, &store).await?;
+    let vector = owner.vector_index(&store, &config).await?;
+    let client = crate::provider::Client::new().unwrap();
+    let clock = Deadline::start(Layer::Workflow, std::time::Duration::from_secs(30), None).unwrap();
+    for (target, reuse, cancel) in [(64, true, true), (64, false, false), (128, true, false)] {
+        let mut lexical = SyncMode::for_backlog(2048, false, &|| Ok(()));
+        let (_, empty) = owner
+            .sync_window(&store, target, 1, &mut lexical, &|| Ok(()))
+            .await?;
+        assert_eq!(empty.is_some(), reuse);
+        let before = target - 64;
+        if let Some(window) = &empty {
+            assert!(window.matches(&store, target, before, target));
+            assert!(!window.matches(&other, target, before, target));
+            assert!(!window.matches(&store, target + 1, before, target));
+            assert!(!window.matches(&store, target, before + 1, target));
+            assert!(!window.matches(&store, target, before, target - 1));
+        }
+        let checks = AtomicUsize::new(0);
+        let check = || {
+            // Between checks at offsets 32 and 64 the ordinary reader opens
+            // one snapshot at offset 33. The paired window opens none.
+            let begins = TRANSACTION_BEGINS.with(|n| n.replace(0));
+            if checks.fetch_add(1, Ordering::Relaxed) == 1 {
+                assert_eq!(begins, usize::from(!reuse));
+                if cancel {
+                    return Err(error("CANCELLED"));
+                }
+            }
+            Ok(())
+        };
+        let mut mode = SyncMode::for_backlog(2048, false, &check);
+        let result = TRANSACTION_BEGINS
+            .scope(
+                Default::default(),
+                vector.sync_batch(
+                    &store,
+                    target,
+                    empty,
+                    &snapshot,
+                    &client,
+                    &mut mode,
+                    &clock,
+                    std::future::pending,
+                    &|| Ok(()),
+                ),
+            )
+            .await;
+        let key = RecordKey {
+            kind: RecordKind::State,
+            id: format!(
+                "search/completion-range/{}/{:020}",
+                vector.generation,
+                before + 1
+            ),
+        };
+        if cancel {
+            assert!(matches!(result, Err(e) if e.code == "CANCELLED"));
+            assert_eq!(checks.load(Ordering::Relaxed), 2);
+            assert!(store.current(&key)?.is_none());
+            let status = vector::status(&store, &config, GENERATION)?.unwrap();
+            assert_eq!(status.watermark, before);
+            continue;
+        }
+        assert_eq!(result?.watermark, target);
+        // Two periodic checks plus the flush and publication guards.
+        assert!(checks.load(Ordering::Relaxed) >= 4);
+        let row: serde_json::Value = serde_json::from_str(&store.current(&key)?.unwrap().content)?;
+        assert_eq!(row["first"], before + 1);
+        assert_eq!(row["last"], target);
+        let expected = serde_json::json!(vec![Vec::<u8>::new(); 64]);
+        assert_eq!(row["outcomes_by_outbox_memory_order"], expected);
+    }
+    drop(vector);
+    drop(owner);
+    other.close().await?;
+    store.close().await
+}
+
 #[tokio::test]
 async fn excluded_vector_revisions_preserve_only_unchanged_rankings() {
     use crate::config::deadline::{Deadline, Layer};
     use arrow_array::{FixedSizeListArray, types::Float32Type};
 
     let fixture = Fixture::new();
-    let paths = Paths {
-        data_dir: fixture.0.join("data"),
-        socket_path: fixture.0.join("socket"),
-    };
-    let config = resolve(
-        "[retrieval]\nembedding='e'\nembedding_scopes=[{user='fixture',project='beta'}]\n\
-         [models.e]\nkind='embedding'\nmodel='fixture'\nendpoint='http://127.0.0.1:1/v1'\ndimension=2\nlocal=true",
-        None, "", &paths,
-    ).unwrap();
+    let config = scoped_vector_config(&fixture);
     let snapshot = crate::config::ConfigManager::new(1, config.clone(), |_| Ok(()))
         .unwrap()
         .pin();
@@ -2243,6 +2351,7 @@ async fn excluded_vector_revisions_preserve_only_unchanged_rankings() {
             .sync_batch(
                 &store,
                 target,
+                None,
                 &snapshot,
                 &client,
                 &mut SyncMode::Incremental(&|| Ok(())),
@@ -3042,7 +3151,7 @@ async fn fragmented_lexical_build_resumes_each_column_before_final_maintenance()
         (8, ROWS as usize - 8)
     );
     let mut mode = SyncMode::for_backlog(backlog, false, &|| Ok(()));
-    let resumed = index
+    let (resumed, _) = index
         .sync_window(&store, target, 1, &mut mode, &|| Ok(()))
         .await
         .unwrap();
