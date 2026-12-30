@@ -128,8 +128,17 @@ impl PageBudget {
     }
 }
 
+enum StateRead {
+    Listing,
+    Rules,
+}
+
 fn scope_prefix(scope: &Scope) -> Result<String> {
-    Ok(format!("scope/{}/", hash(&serde_json::to_vec(scope)?)))
+    Ok(format!(
+        "{}{}/",
+        RecordKey::SCOPE_PREFIX,
+        hash(&serde_json::to_vec(scope)?)
+    ))
 }
 
 pub(super) fn scope_key(scope: &Scope, memory: &str) -> Result<RecordKey> {
@@ -156,6 +165,7 @@ struct ReadGrant {
 
 #[cfg(test)]
 tokio::task_local! {
+    pub(super) static SCOPE_VISITS: std::cell::Cell<usize>;
     pub(super) static GRANT_READS: std::cell::Cell<usize>;
 }
 
@@ -486,6 +496,8 @@ impl Domain<'_> {
         scope: &Scope,
         point: &crate::storage::ReadPoint,
     ) -> Result<Option<TimedMemory>> {
+        #[cfg(test)]
+        let _ = SCOPE_VISITS.try_with(|n| n.set(n.get() + 1));
         let Some(state) = point.get(key)? else {
             return Ok(None);
         };
@@ -520,7 +532,7 @@ impl Domain<'_> {
         cursor: Option<&StateCursor>,
         budget: PageBudget,
     ) -> Result<ReadResult<StatePage>> {
-        self.state_page(context, scope, at, cursor, budget, true)
+        self.state_page(context, scope, at, cursor, budget, StateRead::Listing)
             .await
     }
 
@@ -531,7 +543,7 @@ impl Domain<'_> {
         at: u64,
         cursor: Option<&StateCursor>,
         budget: PageBudget,
-        remember_members: bool,
+        purpose: StateRead,
     ) -> Result<ReadResult<StatePage>> {
         budget.validate()?;
         scope.validate()?;
@@ -545,7 +557,7 @@ impl Domain<'_> {
                 self.read_permission_with(context, |key| read.live_head(key))?
                     .check(Some(scope))?;
                 let point = self.storage.read_point(at)?;
-                let (empty, members) = read.state_ranges();
+                let (empty, members, rules) = read.state_ranges();
                 let prefix = scope_prefix(scope)?;
                 let start = RecordKey {
                     kind: RecordKind::State,
@@ -559,6 +571,32 @@ impl Domain<'_> {
                 if let Some(after) = after {
                     start.check_head_cursor(&end, after)?;
                 }
+                let finish = |items, examined, next: Option<&str>, query| {
+                    let next = next.map(|id| StateCursor {
+                        query_sha256: query,
+                        after: id.to_owned(),
+                    });
+                    Ok(ReadResult {
+                        data: StatePage {
+                            items,
+                            next,
+                            examined,
+                        },
+                        read_seq: at,
+                        validated_at_seq: point.validated_at_seq,
+                        retrieval_mode: RetrievalMode::HistoricalState,
+                    })
+                };
+                // A page predating the first observed clock may have different membership.
+                let page_budget = (budget.limit, budget.max_bytes);
+                let rule_prefix = matches!(purpose, StateRead::Rules)
+                    && after.is_none()
+                    && empty.through(&query, after).is_none()
+                    && at >= *rules.since.get_or_insert(point.validated_at_seq);
+                if rule_prefix && let Some((examined, next)) = rules.page(&prefix, page_budget) {
+                    return finish(Vec::new(), examined, next, query);
+                }
+                let remember_members = matches!(purpose, StateRead::Listing);
                 let cached = if remember_members {
                     members.page(&query, after, budget.limit)
                 } else {
@@ -578,13 +616,17 @@ impl Domain<'_> {
                 let mut items = Vec::new();
                 let mut examined = 0;
                 let mut bytes = 0;
+                let mut encoded = Vec::new();
+                let mut active_count = 0;
                 // Future heads still spend the page budget and advance the cursor.
                 for (key, possible) in keys.iter().take(budget.limit) {
                     if *possible
                         && let Some(timed) = self.scoped_memory_at(key, scope, &point)?
                         && timed.memory.record.lifecycle == Lifecycle::Active
                     {
-                        let size = serde_json::to_vec(&timed)?.len();
+                        encoded.clear();
+                        serde_json::to_writer(&mut encoded, &timed)?;
+                        let size = encoded.len();
                         if bytes + size > budget.max_bytes {
                             if examined == 0 {
                                 return Err(error("RESULT_TOO_LARGE"));
@@ -595,31 +637,30 @@ impl Domain<'_> {
                         if remember_members {
                             active.push(key);
                         }
-                        items.push(timed);
+                        active_count += 1;
+                        if matches!(purpose, StateRead::Listing) || timed.memory.record.is_rule() {
+                            items.push(timed);
+                        }
                     }
                     examined += 1;
                 }
                 let next = (examined < keys.len()).then(|| keys[examined - 1].0.id.as_str());
-                if items.is_empty() && examined > 0 {
+                if active_count == 0 && examined > 0 {
                     empty.record(&query, after, &keys[examined - 1].0.id);
+                }
+                // A byte-limited page validated an extra member outside the retained prefix.
+                if rule_prefix
+                    && examined > 0
+                    && examined == keys.len().min(budget.limit)
+                    && active_count == examined
+                    && items.is_empty()
+                {
+                    rules.record(prefix, page_budget, &keys[..examined], next.is_some());
                 }
                 if remember_members {
                     members.record(&query, after, &active, next);
                 }
-                let next = next.map(|id| StateCursor {
-                    query_sha256: query,
-                    after: id.to_owned(),
-                });
-                Ok(ReadResult {
-                    data: StatePage {
-                        items,
-                        next,
-                        examined,
-                    },
-                    read_seq: at,
-                    validated_at_seq: point.validated_at_seq,
-                    retrieval_mode: RetrievalMode::HistoricalState,
-                })
+                finish(items, examined, next, query)
             })
             .await
     }
@@ -688,16 +729,17 @@ impl Domain<'_> {
                         // A legal 128 KiB record also needs its bounded revision envelope.
                         max_bytes: 256 * 1024,
                     },
-                    // Rule lookups only read a prefix. Keep the historical traversal intact.
-                    false,
+                    StateRead::Rules,
                 )
                 .await?
                 .data;
             examined += page.examined;
             complete &= page.next.is_none();
-            items.extend(page.items.into_iter().filter(|item| {
-                item.memory.record.is_rule() && item.memory.record.draft.valid_at(now_ms)
-            }));
+            items.extend(
+                page.items
+                    .into_iter()
+                    .filter(|item| item.memory.record.draft.valid_at(now_ms)),
+            );
         }
         Ok((items, complete))
     }

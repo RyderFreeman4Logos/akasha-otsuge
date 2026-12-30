@@ -128,6 +128,16 @@ grant and validity window. Without a reranker, it stops fetching candidates
 once rules and distinct valid hits fill `top_k`. With a reranker, search
 checks the entire bounded ranking before sending eligible candidates for scoring.
 
+Rule lookup can reuse the boundary of a fully checked prefix of active
+non-rule memories across metadata commits. It rechecks the live grant, read
+point and page budget. It retains at most 64 membership keys per scope
+for up to 16 scopes. A memory or adoption write invalidates pages that
+include that member. A scope membership write clears the affected page.
+A rule outside its current validity window still counts as a rule for
+this check. Byte-limited pages are read again. Historical state listing
+always returns the actual records. As with other cached reads, damage can go undetected
+until the next physical read.
+
 For a segmented keyword ranking with distinct candidates, the search cache
 can keep the first page of Memory IDs and revisions alongside the row addresses.
 The page contains up to `top_k` rows without fusion or reranking and up to

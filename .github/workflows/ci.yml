@@ -43,6 +43,7 @@ jobs:
           set -euo pipefail
           scratch=$(mktemp -d "$RUNNER_TEMP/reference-check.XXXXXXXX")
           python3 -B scripts/evaluation/build_reference.py --product-commit "$GITHUB_SHA" \
+            --publish-only reference-import \
             --output "$scratch/observers" --target-dir "$GITHUB_WORKSPACE/target"
           python3 -B scripts/evaluation/reference_suite.py --product-commit "$GITHUB_SHA" \
             --observer "$scratch/observers/reference-import" --build "$scratch/observers/reference-import.json" \

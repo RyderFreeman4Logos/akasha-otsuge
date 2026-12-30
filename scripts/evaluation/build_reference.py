@@ -104,10 +104,17 @@ def main():
     p.add_argument(
         "--target-dir", required=True, type=Path, help="reusable Cargo build cache"
     )
-    p.add_argument(
+    publication = p.add_mutually_exclusive_group()
+    publication.add_argument(
         "--prepare-only",
         action="store_true",
         help="export and validate Cargo targets without compiling",
+    )
+    publication.add_argument(
+        "--publish-only",
+        choices=sorted(OBSERVERS),
+        action="append",
+        help="publish only these binaries and receipts after checking all selected observers",
     )
     p.add_argument(
         "--observer",
@@ -123,19 +130,23 @@ def main():
         for k, v in OBSERVERS.items()
         if args.observer is None or k in args.observer
     }
+    publish = set(args.publish_only or inputs)
+    if not publish.issubset(inputs):
+        p.error("--publish-only must name observers selected for building")
+    outputs = [name for name in inputs if name in publish]
     os.umask(0o077)
     output = args.output.resolve()
     output.mkdir(mode=0o700)
     with tempfile.TemporaryDirectory(dir=output, prefix=".build-") as tmp:
         stage = Path(tmp)
-        build(args, inputs, stage)
+        build(args, inputs, outputs, stage)
         if args.prepare_only:
             (stage / "source").rename(output / "source")
             return
         # Publish receipts before binaries without overwriting an existing path.
         published = []
         try:
-            for name in inputs:
+            for name in outputs:
                 receipt = name + ".json"
                 (output / receipt).hardlink_to(stage / receipt)
                 published.append(name)
@@ -151,7 +162,7 @@ def main():
             raise
 
 
-def build(args, inputs, stage):
+def build(args, inputs, outputs, stage):
     tree = stage / "source"
     tree.mkdir()
     archive = stage / "source.tar"
@@ -222,12 +233,14 @@ def build(args, inputs, stage):
         command.extend(["--bin", name])
     subprocess.run(command, cwd=tree, check=True)
     for name, source in inputs.items():
-        dest = stage / name
-        shutil.copy2(target / ("release" if args.release else "debug") / name, dest)
+        binary = target / ("release" if args.release else "debug") / name
+        if name in outputs:
+            shutil.copy2(binary, stage / name)
+            binary = stage / name
         receipt = {
             "base": args.product_commit,
             "compiled_library_commit": args.product_commit,
-            "binary_sha256": sha(dest),
+            "binary_sha256": sha(binary),
             "source_sha256": sha(
                 tree / "src/daemon/jobs/reference_fixture.rs"
                 if name == "reference-service"
@@ -239,7 +252,8 @@ def build(args, inputs, stage):
             "build": "Cargo --locked --offline"
             + (" --release" if args.release else ""),
         }
-        (stage / (name + ".json")).write_text(json.dumps(receipt, indent=2) + "\n")
+        if name in outputs:
+            (stage / (name + ".json")).write_text(json.dumps(receipt, indent=2) + "\n")
 
 
 if __name__ == "__main__":

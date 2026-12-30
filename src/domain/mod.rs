@@ -316,7 +316,7 @@ fn memory_key(memory: &str) -> RecordKey {
 fn adoption_key(memory: &str) -> RecordKey {
     RecordKey {
         kind: RecordKind::State,
-        id: format!("adoption/{}", hash(memory.as_bytes())),
+        id: format!("{}{}", RecordKey::ADOPTION_PREFIX, hash(memory.as_bytes())),
     }
 }
 

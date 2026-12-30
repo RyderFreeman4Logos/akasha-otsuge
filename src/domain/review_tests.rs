@@ -255,6 +255,139 @@ async fn rule_selection_reads_one_grant_then_rechecks_each_allowed_scope() {
 }
 
 #[tokio::test]
+async fn rule_prefix_rechecks_grants_versions_and_time_without_skipping_state() {
+    use history::SCOPE_VISITS;
+    let root = std::env::temp_dir().join(format!("akasha-rule-prefix-{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    let _fixture = Fixture(root.clone());
+    let store = Storage::open(&config(&root)).await.unwrap();
+    let domain = Domain::new(&store);
+    let reader = context();
+    let approve = async |request: &str, decision: ReviewDecision| {
+        let preview = domain
+            .preview_decision(&reader, request, &decision, &policy())
+            .await
+            .unwrap();
+        domain
+            .apply_decision(
+                &reader,
+                request,
+                &decision,
+                &preview.preview_sha256,
+                "fixture-operator",
+                &policy(),
+            )
+            .await
+            .unwrap();
+        store.sequence().unwrap()
+    };
+    let at = approve("fact", seed(&store).await).await;
+    let scan = async |at, now, limit| {
+        SCOPE_VISITS
+            .scope(std::cell::Cell::new(0), async {
+                let (items, complete) = domain
+                    .applicable_rules(&reader, &scope(), at, now, limit)
+                    .await
+                    .unwrap();
+                assert!(complete);
+                (items.len(), SCOPE_VISITS.with(std::cell::Cell::get))
+            })
+            .await
+    };
+    assert_eq!(scan(at, 0, 8).await, (0, 1));
+    let other = domain
+        .set_read_grant("other", "other", Some(&scope()), None, 1)
+        .await
+        .unwrap()
+        .commit_seq;
+    assert_eq!(scan(other, 0, 8).await, (0, 0));
+    assert_eq!(scan(other, 0, 1).await, (0, 1));
+    let budget = PageBudget {
+        limit: 1,
+        max_bytes: 256 * 1024,
+    };
+    assert_eq!(
+        domain
+            .state(&reader, &scope(), other, None, budget)
+            .await
+            .unwrap()
+            .data
+            .items
+            .len(),
+        1
+    );
+    let grant = store.receipt("grant").unwrap().unwrap().commit_seq;
+    let revoked = domain
+        .set_read_grant("revoke", "operator", None, Some(grant), 1)
+        .await
+        .unwrap();
+    assert_eq!(
+        domain
+            .applicable_rules(&reader, &scope(), other, 0, 1)
+            .await
+            .unwrap_err()
+            .code,
+        "READ_DENIED"
+    );
+    domain
+        .set_read_grant(
+            "renew",
+            "operator",
+            Some(&scope()),
+            Some(revoked.commit_seq),
+            1,
+        )
+        .await
+        .unwrap();
+
+    let mut draft = domain.memory("memory").unwrap().unwrap().record.draft;
+    draft.kind = MemoryKind::Preference;
+    draft.valid_from_ms = Some(1000);
+    draft.valid_until_ms = Some(2000);
+    let open = domain
+        .propose(
+            &MemoryWrite {
+                request_id: "propose-preference".into(),
+                memory_id: "preference".into(),
+                expected_revision: None,
+                draft,
+            },
+            &Ingress::tool("compiler", "controlled-fixture", scope()).unwrap(),
+            &policy(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(scan(open.commit_seq, 0, 8).await, (0, 1));
+    assert_eq!(scan(open.commit_seq, 0, 8).await, (0, 0));
+    let review = domain
+        .review_list(&reader, &scope(), None)
+        .await
+        .unwrap()
+        .items
+        .into_iter()
+        .find(|item| item.revision == open.commit_seq)
+        .unwrap();
+    let changed = approve(
+        "preference",
+        ReviewDecision {
+            id: review.id,
+            expected_revision: review.revision,
+            action: ReviewAction::Approve,
+            draft: None,
+            reason: "confirmed preference".into(),
+        },
+    )
+    .await;
+    // An old page must not repopulate the current prefix after invalidation.
+    assert_eq!(scan(at, 0, 8).await.0, 0);
+    assert_eq!(scan(changed, 0, 8).await, (0, 2));
+    assert_eq!(scan(changed, 1000, 8).await, (1, 2));
+    assert_eq!(scan(changed, 2000, 8).await, (0, 2));
+    assert_eq!(scan(changed, 1999, 8).await, (1, 2));
+    store.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn recall_selection_shares_one_snapshot_without_changing_revision_checks() {
     use crate::storage::crash_tests::TRANSACTION_BEGINS;
     let root = std::env::temp_dir().join(format!("akasha-selection-{}", std::process::id()));

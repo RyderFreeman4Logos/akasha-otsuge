@@ -25,7 +25,7 @@ class ReferenceBuild(unittest.TestCase):
         self.binary.parent.mkdir(parents=True)
         self.binary.write_bytes(b"cached binary")
 
-    def build(self, *options, fail=None):
+    def build(self, *options, fail=None, all_observers=False):
         def run(cmd, *, cwd=None, check):
             if cmd[:2] == ["git", "archive"]:
                 Path(cmd[3]).write_bytes(b"archive")
@@ -38,6 +38,12 @@ class ReferenceBuild(unittest.TestCase):
                 self.assertEqual(cmd[:2], ["cargo", "build"])
                 self.assertEqual(cmd[cmd.index("--target-dir") + 1], str(self.target))
                 self.assertNotIn("--prepare-only", options)
+                if all_observers:
+                    self.compiled = [
+                        cmd[i + 1] for i, arg in enumerate(cmd) if arg == "--bin"
+                    ]
+                    fixture = cwd / "src/daemon/jobs/reference_fixture.rs"
+                    self.assertEqual(fixture.read_bytes(), b"fixture")
                 if fail == "collision":
                     (self.output / "reference-import").write_bytes(b"unrelated")
             if cmd[0] == fail:
@@ -49,11 +55,11 @@ class ReferenceBuild(unittest.TestCase):
             str(self.output),
             "--target-dir",
             str(self.target),
-            "--observer",
-            "reference-import",
             "--release",
             *options,
         ]
+        if not all_observers:
+            argv.extend(["--observer", "reference-import"])
         targets = [{"name": name, "kind": ["bin"]} for name in builder.OBSERVERS]
         metadata = json.dumps({"packages": [{"targets": targets}]})
         with (
@@ -63,6 +69,46 @@ class ReferenceBuild(unittest.TestCase):
             patch.object(subprocess, "check_output", return_value=metadata),
         ):
             builder.main()
+
+    def test_publish_only_checks_all_observers_and_copies_only_importer(self):
+        others = [
+            self.binary.with_name(name) for name in ("reference-read", "reference-service")
+        ]
+        for path in others:
+            path.write_bytes(b"cached observer")
+        with (
+            patch.object(builder.shutil, "copy2", wraps=builder.shutil.copy2) as copy,
+            patch.object(builder, "sha", wraps=builder.sha) as digest,
+        ):
+            self.build("--publish-only", "reference-import", all_observers=True)
+        self.assertCountEqual(self.compiled, builder.OBSERVERS)
+        for path in others:
+            digest.assert_any_call(path)
+        copy.assert_called_once()
+        self.assertEqual(copy.call_args.args[0], self.binary)
+        binary = self.output / "reference-import"
+        receipt = self.output / "reference-import.json"
+        self.assertCountEqual(self.output.iterdir(), [binary, receipt])
+        self.assertEqual(
+            json.loads(receipt.read_bytes())["binary_sha256"], builder.sha(binary)
+        )
+
+    def test_missing_unpublished_observer_prevents_publication(self):
+        self.binary.with_name("reference-read").write_bytes(b"cached observer")
+        with self.assertRaises(FileNotFoundError) as error:
+            self.build("--publish-only", "reference-import", all_observers=True)
+        self.assertEqual(
+            Path(error.exception.filename), self.binary.with_name("reference-service")
+        )
+        self.assertEqual(list(self.output.iterdir()), [])
+
+    def test_publish_only_rejects_unbuilt_observers_and_prepare_only(self):
+        for options in (("--publish-only", "reference-read"), ("--prepare-only",)):
+            with self.subTest(options=options), patch.object(sys, "stderr"):
+                with self.assertRaises(SystemExit) as error:
+                    self.build("--publish-only", "reference-import", *options)
+                self.assertEqual(error.exception.code, 2)
+                self.assertFalse(self.output.exists())
 
     def test_unpack_and_compile_failures_discard_partial_exports(self):
         for step in ("tar", "cargo"):
