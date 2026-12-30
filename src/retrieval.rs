@@ -17,6 +17,7 @@ use arrow_array::{Array, RecordBatch, RecordBatchIterator, StringArray, UInt64Ar
 use arrow_schema::{DataType, Field, Schema};
 use futures::TryStreamExt;
 use lance::cache::{LanceCache, QuickCacheBackend};
+use lance::deps::datafusion::arrow::buffer::BooleanBuffer;
 use lancedb::{
     Connection, ObjectStoreRegistry, Session, Table,
     index::{
@@ -1239,7 +1240,7 @@ impl Index {
         config_generation: u64,
         mode: &mut SyncMode<'_>,
         authorize: &(impl Fn() -> Result<()> + Sync),
-    ) -> Result<(Status, Option<EmptyMemoryWindow<'a>>)> {
+    ) -> Result<(Status, Option<OutboxWindow<'a>>)> {
         let mut progress = storage
             .serialized_read(|| {
                 authorize()?;
@@ -1347,10 +1348,19 @@ impl Index {
         progress.indexed_rows = native_row_count(&self.table).await?;
         #[cfg(test)]
         crate::storage::crash_tests::checkpoint("index-before-progress");
-        // Even superseded references count here. A window without native writes
-        // can still have Memory outcomes the vector ledger must compute.
-        let empty = progress.lexical_watermark == end
-            && matches!(&completions, CompletionLedger::Range { records: 0, .. });
+        // A superseded revision still has a ledger entry. Only an empty entry
+        // proves that the vector pass can skip this sequence's outbox read.
+        let window = match &completions {
+            CompletionLedger::Range { outcomes, .. } if progress.lexical_watermark == end => {
+                Some(OutboxWindow {
+                    storage,
+                    target,
+                    before,
+                    empty: BooleanBuffer::collect_bool(outcomes.len(), |i| outcomes[i].is_empty()),
+                })
+            }
+            _ => None,
+        };
         publish_progress(
             storage,
             if self.pending {
@@ -1370,12 +1380,6 @@ impl Index {
         mode.published(&pending, progress.lexical_watermark);
         #[cfg(test)]
         crate::storage::crash_tests::checkpoint("index-after-progress");
-        let window = empty.then_some(EmptyMemoryWindow {
-            storage,
-            target,
-            before,
-            end,
-        });
         Ok((progress, window))
     }
 
@@ -1500,19 +1504,20 @@ struct Completion {
 
 /// Consumed by the paired vector sync in this iteration. The committed outbox
 /// prefix is immutable, and the borrow binds the proof to its open store.
-pub(crate) struct EmptyMemoryWindow<'a> {
+pub(crate) struct OutboxWindow<'a> {
     storage: &'a Storage,
     target: u64,
     before: u64,
-    end: u64,
+    // One bit per sequence starting at before + 1 (at most 1 KiB).
+    empty: BooleanBuffer,
 }
 
-impl EmptyMemoryWindow<'_> {
+impl OutboxWindow<'_> {
     fn matches(&self, storage: &Storage, target: u64, before: u64, end: u64) -> bool {
         std::ptr::eq(self.storage, storage)
             && self.target == target
             && self.before == before
-            && self.end == end
+            && end.checked_sub(before) == Some(self.empty.len() as u64)
     }
 }
 

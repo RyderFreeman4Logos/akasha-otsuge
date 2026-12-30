@@ -248,7 +248,7 @@ impl VectorIndex {
         &self,
         storage: &Storage,
         target: u64,
-        empty: Option<EmptyMemoryWindow<'_>>,
+        window: Option<OutboxWindow<'_>>,
         snapshot: &crate::config::Snapshot<()>,
         client: &Client,
         mode: &mut SyncMode<'_>,
@@ -286,16 +286,17 @@ impl VectorIndex {
         };
         let mut through = before;
         let mut embedding_rows = Vec::new();
-        let skip_outbox = empty.is_some_and(|w| w.matches(storage, target, before, end));
-        let mut memory_outbox = (!skip_outbox).then(|| storage.memory_outbox());
-        for seq in before + 1..=end {
+        let window = window.filter(|w| w.matches(storage, target, before, end));
+        let mut memory_outbox = storage.memory_outbox();
+        for (offset, seq) in (before + 1..=end).enumerate() {
             if (seq - before).is_multiple_of(32) {
                 mode.check()?;
             }
             let mut records = Vec::new();
-            let references = match &mut memory_outbox {
-                Some(read) => read(seq)?,
-                None => Vec::new(),
+            let references = if window.as_ref().is_some_and(|w| w.empty.value(offset)) {
+                Vec::new()
+            } else {
+                memory_outbox(seq)?
             };
             for reference in &references {
                 let row_key = hash(reference.key.id.as_bytes());
