@@ -7,10 +7,33 @@ import fcntl
 import json
 import os
 from pathlib import Path
+import runpy
 import select
 import shutil
+import signal
 import subprocess
 import tempfile
+
+
+available_bytes = runpy.run_path(str(Path(__file__).resolve().parents[1] /
+                                     "spikes/data/scratch_space.py"))["available_bytes"]
+terminating = False
+
+
+def request_stop(_signum, _frame):
+    # Defer termination until the copy child can be reaped before staging cleanup.
+    global terminating
+    terminating = True
+
+
+def headroom(directory, needed=0):
+    if terminating:
+        raise SystemExit(128 + signal.SIGTERM)
+    # Preserve the closeout reserve used by src/storage/disk.rs.
+    free = available_bytes(directory) - 8 * 1024 * 1024
+    if free < needed:
+        raise SystemExit(f"Not enough space for rollback on {directory}")
+    return free
 
 
 def cli(binary, *args):
@@ -38,8 +61,36 @@ def install(source, target):
         staged.replace(target)
 
 
+def copy_bytes(directory, block):
+    size = 0
+    with os.scandir(directory) as entries:
+        for entry in entries:
+            info = entry.stat(follow_symlinks=False)
+            size += max(info.st_blocks * 512, (info.st_size + block - 1) // block * block)
+            if entry.is_dir(follow_symlinks=False):
+                size += copy_bytes(entry.path, block)
+    return size
+
+
 def copy_store(source, target):
-    subprocess.run(["cp", "--archive", "--reflink=auto", "--", source, target], check=True)
+    root = target.parent
+    needed = copy_bytes(source, os.statvfs(root).f_frsize)
+    # Never let cp silently fall back to a full copy when only a clone fits.
+    mode = "auto" if headroom(root) >= needed else "always"
+    with subprocess.Popen(["cp", "--archive", f"--reflink={mode}", "--", source, target]) as child:
+        try:
+            while True:
+                try:
+                    status = child.wait(timeout=1)
+                    break
+                except subprocess.TimeoutExpired:
+                    headroom(root)
+        except BaseException:
+            child.kill()
+            raise
+    if status:
+        raise subprocess.CalledProcessError(status, child.args)
+    headroom(root)
 
 
 def daemon_config(proc):
@@ -117,17 +168,27 @@ def upgrade(args, backup):
     config = daemon_config(proc)
     if args.config and config != args.config.resolve(strict=True):
         raise SystemExit("Choose the configuration used by the running daemon.")
-    backup.mkdir(mode=0o700)
-    stop(app, socket, pid)
-    shutil.copy2(app, backup / "binary")
-    if config.exists():
-        shutil.copy2(config, backup / "config")
-    with stopped_store(store):
-        copy_store(store, backup / "store")
-        manifest = dict(app=str(app), config=str(config), store=str(store), socket=str(socket),
-                        config_present=config.exists(), profile=args.profile)
-        (backup / "snapshot.json").write_text(json.dumps(manifest) + "\n")
-        install(candidate, app)
+    if os.path.lexists(backup):
+        raise FileExistsError(backup)
+    headroom(backup.parent, app.stat().st_size + (config.stat().st_size if config.exists() else 0))
+    headroom(app.parent, candidate.stat().st_size)
+    with tempfile.TemporaryDirectory(dir=backup.parent, prefix=".rollback-") as tmp:
+        staged = Path(tmp) / "snapshot"
+        staged.mkdir(mode=0o700)
+        stop(app, socket, pid)
+        with stopped_store(store), exclusive(staged, directory=True):
+            shutil.copy2(app, staged / "binary")
+            present = config.exists()
+            if present:
+                shutil.copy2(config, staged / "config")
+            copy_store(store, staged / "store")
+            manifest = dict(app=str(app), config=str(config), store=str(store), socket=str(socket),
+                            config_present=present, profile=args.profile)
+            (staged / "snapshot.json").write_text(json.dumps(manifest) + "\n")
+            headroom(staged)
+            publish(staged, backup, exchange=False)
+            headroom(app.parent, candidate.stat().st_size)
+            install(candidate, app)
     print(f"Installed candidate. Rollback directory: {backup}")
 
 
@@ -136,8 +197,20 @@ def restore(backup):
     app, store, config, socket = (Path(saved[key]) for key in ("app", "store", "config", "socket"))
     if (backup / "restored").exists():
         raise SystemExit("This rollback has already completed.")
+    old = backup / "binary"
+
+    def check_install():
+        size = old.stat().st_size
+        if saved["config_present"]:
+            config_size = (backup / "config").stat().st_size
+            headroom(config.parent, config_size)
+            if config.parent.stat().st_dev == app.parent.stat().st_dev:
+                size += config_size
+        headroom(app.parent, size)
+        headroom(backup)
+
+    check_install()
     if socket.exists():
-        old = backup / "binary"
         live = cli(old, "--socket", socket, "config", "show", "--effective")
         if Path(live["config"]["paths"]["data_dir"]).resolve() != store:
             raise SystemExit("The socket now serves a different store.")
@@ -149,11 +222,14 @@ def restore(backup):
         if present:
             locks.enter_context(stopped_store(store))
         if config.exists() and not (backup / "failed-config").exists():
+            headroom(backup, config.stat().st_size)
             install(config, backup / "failed-config")
         if not identity.exists():
             with tempfile.TemporaryDirectory(dir=backup) as tmp:
                 staged = Path(tmp) / "store"
                 copy_store(backup / "store", staged)
+                # A full copy can consume space on the installation volume.
+                check_install()
                 meta = staged.stat()
                 record = Path(tmp) / "identity"
                 record.write_text(json.dumps([meta.st_dev, meta.st_ino]))
@@ -170,8 +246,10 @@ def restore(backup):
             meta = failed.stat()
             if [meta.st_dev, meta.st_ino] != expected:
                 raise SystemExit("Restore directories changed. Inspect the preserved snapshot.")
+            # Recheck on retries too. Defer termination through the switch.
+            check_install()
             publish(failed, store, exchange=present)
-        install(backup / "binary", app)
+        install(old, app)
         if saved["config_present"]:
             install(backup / "config", config)
         else:
@@ -192,8 +270,9 @@ if __name__ == "__main__":
     commands.add_parser("restore").add_argument("backup", type=Path)
     args = parser.parse_args()
     os.umask(0o077)
+    signal.signal(signal.SIGTERM, request_stop)
     if args.action == "upgrade":
-        upgrade(args, args.backup.resolve())
+        upgrade(args, args.backup.parent.resolve(strict=True) / args.backup.name)
     else:
         backup = args.backup.resolve(strict=True)
         with exclusive(backup, directory=True):

@@ -740,11 +740,15 @@ async fn bulk_crash_replays_appends_and_publishes_sparse_ranges_atomically() {
     assert!(store.current(&range(1)).unwrap().is_none());
     assert!(store.current(&range(2049)).unwrap().is_none());
     let mode = &mut SyncMode::for_backlog(target, false, &|| Ok(()));
-    let (progress, empty) = index
+    let (progress, window) = index
         .sync_window(&store, target, 1, mode, &|| Ok(()))
         .await
         .unwrap();
-    assert!(empty.is_none());
+    let window = window.unwrap();
+    assert!(window.matches(&store, target, 0, target));
+    assert_eq!(window.empty.count_set_bits(), target as usize - 2);
+    assert!(!window.empty.value(original as usize - 1));
+    assert!(!window.empty.value(target as usize - 1));
     assert_eq!(
         (progress.lexical_watermark, progress.indexed_rows),
         (target, 2)
@@ -834,11 +838,12 @@ async fn bulk_rechecks_the_lease_at_publication_and_recovers_in_the_same_writer(
     assert_eq!(status(&store).unwrap().lexical_watermark, 0);
     assert_eq!(index.table.count_rows(None).await.unwrap(), 1);
     // The source-only prefix cannot certify the unpublished native row as safe to append.
-    let (prefix, empty) = index
+    let (prefix, window) = index
         .sync_window(&store, target - 1, 1, &mut mode, &|| Ok(()))
         .await
         .unwrap();
-    assert!(empty.is_some());
+    let empty = window.unwrap().empty;
+    assert_eq!(empty.count_set_bits(), empty.len());
     assert_eq!(prefix.lexical_watermark, target - 1);
     assert!(matches!(
         mode,
@@ -866,11 +871,13 @@ async fn bulk_rechecks_the_lease_at_publication_and_recovers_in_the_same_writer(
     let old = memory(&store, "partial", "old update", Some(target)).await;
     let updated = memory(&store, "partial", "new update", Some(old)).await;
     let mut mode = SyncMode::for_backlog(2048, false, &|| Ok(()));
-    let (skipped, empty) = index
+    let (skipped, window) = index
         .sync_window(&store, old, 1, &mut mode, &|| Ok(()))
         .await
         .unwrap();
-    assert!(empty.is_none());
+    let window = window.unwrap();
+    assert!(window.matches(&store, old, target, old));
+    assert!(!window.empty.value((old - target - 1) as usize));
     assert_eq!(skipped.lexical_watermark, old);
     assert!(matches!(
         mode,
@@ -959,11 +966,11 @@ async fn dense_bulk_ranges_append_after_an_early_checkpoint_and_defer_candidate_
     .await
     .unwrap();
     let mut mode = SyncMode::for_backlog(target, true, &|| Ok(()));
-    let (first, empty) = index
+    let (first, window) = index
         .sync_window(&store, target, 1, &mut mode, &|| Ok(()))
         .await
         .unwrap();
-    assert!(empty.is_none());
+    assert!(window.is_none());
     assert_eq!(first.indexed_rows, 4097);
     assert_eq!(first.lexical_watermark, target - 1);
     assert!(index.table.list_indices().await.unwrap().is_empty());
@@ -2216,30 +2223,48 @@ async fn vector_reuses_only_the_paired_empty_outbox_and_rereads_after_cancellati
     let store = Storage::open(&config).await?;
     let other_fixture = Fixture::new();
     let other = Storage::open(&other_fixture.config()).await?;
-    for seq in 1..=128 {
-        let name = format!("metadata-{seq}");
-        Domain::new(&store)
-            .set_read_grant(&name, &name, None, None, 1)
-            .await
-            .unwrap();
-    }
+    let metadata = async |range: std::ops::RangeInclusive<u64>| {
+        for seq in range {
+            let name = format!("metadata-{seq}");
+            Domain::new(&store)
+                .set_read_grant(&name, &name, None, None, 1)
+                .await
+                .unwrap();
+        }
+    };
+    metadata(1..=128).await;
+    let old = memory(&store, "edited", "first", None).await;
+    let current = memory(&store, "edited", "second", Some(old)).await;
+    metadata(133..=190).await;
+    let excluded = memory(&store, "excluded", "outside beta", None).await;
+    assert_eq!((old, current, excluded), (130, 132, 192));
     let owner = Index::open(&config, &store).await?;
     let vector = owner.vector_index(&store, &config).await?;
     let client = crate::provider::Client::new().unwrap();
     let clock = Deadline::start(Layer::Workflow, std::time::Duration::from_secs(30), None).unwrap();
-    for (target, reuse, cancel) in [(64, true, true), (64, false, false), (128, true, false)] {
+    for (target, reuse, cancel) in [
+        (64, true, true),
+        (64, false, false),
+        (128, true, false),
+        (192, true, false),
+    ] {
         let mut lexical = SyncMode::for_backlog(2048, false, &|| Ok(()));
-        let (_, empty) = owner
+        let (_, window) = owner
             .sync_window(&store, target, 1, &mut lexical, &|| Ok(()))
             .await?;
-        assert_eq!(empty.is_some(), reuse);
+        assert_eq!(window.is_some(), reuse);
         let before = target - 64;
-        if let Some(window) = &empty {
+        if let Some(window) = &window {
             assert!(window.matches(&store, target, before, target));
             assert!(!window.matches(&other, target, before, target));
             assert!(!window.matches(&store, target + 1, before, target));
             assert!(!window.matches(&store, target, before + 1, target));
             assert!(!window.matches(&store, target, before, target - 1));
+        }
+        if target == excluded {
+            // The lexical pass saw the second revision as current. The vector
+            // pass must read it again and record the new outcome.
+            memory(&store, "edited", "third", Some(current)).await;
         }
         let checks = AtomicUsize::new(0);
         let check = || {
@@ -2261,7 +2286,7 @@ async fn vector_reuses_only_the_paired_empty_outbox_and_rereads_after_cancellati
                 vector.sync_batch(
                     &store,
                     target,
-                    empty,
+                    window,
                     &snapshot,
                     &client,
                     &mut mode,
@@ -2293,8 +2318,16 @@ async fn vector_reuses_only_the_paired_empty_outbox_and_rereads_after_cancellati
         let row: serde_json::Value = serde_json::from_str(&store.current(&key)?.unwrap().content)?;
         assert_eq!(row["first"], before + 1);
         assert_eq!(row["last"], target);
-        let expected = serde_json::json!(vec![Vec::<u8>::new(); 64]);
-        assert_eq!(row["outcomes_by_outbox_memory_order"], expected);
+        let mut expected = vec![Vec::new(); 64];
+        if target == excluded {
+            expected[1].push("superseded");
+            expected[3].push("superseded");
+            expected[63].push("scope_excluded");
+        }
+        assert_eq!(
+            row["outcomes_by_outbox_memory_order"],
+            serde_json::json!(expected)
+        );
     }
     drop(vector);
     drop(owner);
