@@ -4,7 +4,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import call, patch
+from unittest.mock import Mock, call, patch
 
 data = Path(__file__).resolve().parents[1] / "spikes/data"
 arrow = SimpleNamespace(parquet=SimpleNamespace())
@@ -63,6 +63,17 @@ class BulkPrefixTests(unittest.TestCase):
         bulk.publish(receipt, result)
         self.assertEqual(bulk.read_baseline(args),
                          (seed, result, {"receipt": str(receipt.resolve()), "sha256": bulk.sha(receipt)}))
+
+    def test_wait_stops_when_scratch_quota_drops_during_a_job(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        floor = 32 * 1024**3
+        cli = Mock(side_effect=[{"state": "running"}, {"state": "succeeded"}])
+        with patch.object(bulk, "available_bytes", side_effect=[floor, floor - 1]) as probe, \
+                patch.object(bulk.time, "sleep"):
+            with self.assertRaisesRegex(ValueError, "32 GiB"):
+                bulk.wait_job(cli, "job-1", bulk.time.monotonic() + 60, root)
+        self.assertEqual(probe.call_args_list, [call(root), call(root)])
+        cli.assert_called_once_with("job", "show", "job-1")
 
     def test_recheck_space_for_each_independent_copy(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))

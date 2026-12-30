@@ -11,7 +11,6 @@ import math
 import os
 import pathlib
 import re
-import shutil
 import subprocess
 import tempfile
 import threading
@@ -44,11 +43,8 @@ def allocation(directory):
     return sum(path.stat().st_blocks * 512 for path in directory.rglob("*") if path.is_file())
 
 
-def headroom(root, *, admission_bytes=None):
-    if admission_bytes is None:
-        free = shutil.disk_usage(root).free
-    else:
-        free = available_bytes(root) - admission_bytes
+def headroom(root, *, admission_bytes=0):
+    free = available_bytes(root) - admission_bytes
     require(free >= RESERVE + 2 * 1024**3, "SSD operation would breach 32 GiB reserve")
 
 
@@ -414,7 +410,7 @@ def main():
     p.add_argument("--reuse-baseline", type=pathlib.Path,
                    help="Reuse a completed baseline from the same binaries, source, seed and controller")
     args = p.parse_args()
-    headroom(args.output.parent, admission_bytes=0)
+    headroom(args.output.parent)
     for path in (args.baseline, args.candidate, args.seeder, args.auditor):
         require(path.is_file() and os.access(path, os.X_OK), f"executable missing: {path}")
     require(sha(args.baseline) != sha(args.candidate), "baseline and candidate binaries are identical")
