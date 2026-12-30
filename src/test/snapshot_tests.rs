@@ -920,22 +920,11 @@ fn create_iter_state_with_tables(
 	l2_tables: Vec<Arc<Table>>,
 	_opts: Arc<Options>,
 ) -> IterState {
-	let mut level0 = Level::default();
-	for table in l0_tables {
-		level0.tables.push(table);
-	}
-
-	let mut level1 = Level::default();
-	for table in l1_tables {
-		level1.tables.push(table);
-	}
-
-	let mut level2 = Level::default();
-	for table in l2_tables {
-		level2.tables.push(table);
-	}
-
-	let levels = Levels(vec![Arc::new(level0), Arc::new(level1), Arc::new(level2)]);
+	let levels = Levels(vec![
+		Arc::new(Level::from_tables(l0_tables)),
+		Arc::new(Level::from_tables(l1_tables)),
+		Arc::new(Level::from_tables(l2_tables)),
+	]);
 
 	IterState {
 		active: Arc::new(MemTable::default()),

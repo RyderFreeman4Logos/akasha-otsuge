@@ -661,7 +661,7 @@ async fn tree_recovers_exactly_the_acknowledged_commits_after_a_failed_append() 
 		..Default::default()
 	});
 
-	let tree = Tree::new(Arc::clone(&o)).unwrap();
+	let tree = super::open_stopped(Arc::clone(&o)).await;
 	// Opening continues in a fresh segment, so the one commits go to is not segment 0.
 	let active = tree.core.inner.wal.read().get_active_log_number();
 	let segment = o.wal_dir().join(segment_name(active, "wal"));
@@ -681,19 +681,23 @@ async fn tree_recovers_exactly_the_acknowledged_commits_after_a_failed_append() 
 	assert_eq!(file_len(&segment), acked_len, "no part of the failed record may stay");
 
 	// The writer is poisoned: the next commit replaces the segment, so it never lands after
-	// damage. The segment that failed is not written to again, and is gone once the background
-	// flush of its memtable has run.
+	// damage. The segment that failed is not written to again.
 	let mut txn = tree.begin().unwrap();
 	txn.set(b"later", &[b'z'; 64]).unwrap();
 	let outcome = tokio::time::timeout(Duration::from_secs(20), txn.commit()).await;
 	assert!(matches!(outcome, Ok(Ok(()))), "a later commit must succeed: {outcome:?}");
-	assert!(!segment.exists() || file_len(&segment) == acked_len);
+	assert_eq!(file_len(&segment), acked_len);
 
+	tree.core.is_closed.store(true, std::sync::atomic::Ordering::SeqCst);
+	tree.core.abort_background_tasks();
 	tree.core.inner.lockfile.lock().unwrap().release().unwrap();
 	drop(tree);
 
 	// Recovery in the strictest mode: nothing to repair, nothing lost, nothing extra.
 	let tree = Tree::new(Arc::clone(&o)).expect("the segment must recover without repair");
+	let report = tree.recovery_report();
+	assert_eq!(report.segments_replayed, 2);
+	assert_eq!(report.records_replayed, 6);
 	let txn = tree.begin().unwrap();
 	for i in 0..5 {
 		assert_eq!(txn.get(format!("acked{i}").as_bytes()).unwrap(), Some(vec![b'x'; 64]));

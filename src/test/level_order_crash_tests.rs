@@ -69,7 +69,7 @@ use std::time::Duration;
 use tempdir::TempDir;
 use test_log::test;
 
-use super::collect_transaction_all;
+use super::{collect_transaction_all, open_stopped};
 use crate::compaction::compactor::{CompactionStage, CompactionStageHook};
 use crate::compaction::leveled::Strategy;
 use crate::compaction::{CompactionChoice, CompactionInput, CompactionStrategy};
@@ -136,15 +136,6 @@ fn options(path: &Path, shape: Shape) -> Arc<Options> {
 		l0_stall_threshold: 10_000,
 		..Default::default()
 	})
-}
-
-/// Opens a tree and stops its background tasks before they ran: nothing flushes or compacts
-/// unless the test does. The commit flusher stays, so commits work.
-async fn open_stopped(opts: Arc<Options>) -> Tree {
-	let tree = Tree::new(opts).unwrap();
-	let tasks = tree.core.task_manager.lock().unwrap().take().unwrap();
-	tasks.stop().await;
-	tree
 }
 
 /// Abandons a tree the way a crash does, without a flush and without a close.
@@ -1829,6 +1820,34 @@ async fn last_sequence_is_restored_so_a_write_after_a_reopen_outranks_every_tabl
 // ---------------------------------------------------------------------------
 // a table that holds only a range deletion
 // ---------------------------------------------------------------------------
+
+#[test(tokio::test)]
+async fn range_deletion_tables_preserve_cross_table_reads_after_reopen() {
+	let mut db = Db::open(Shape::WIDE).await;
+	db.put_all(&["m", "z"], "old").await;
+	db.flush();
+	db.compact_level(0);
+	let (old, model, universe) = db.snapshot();
+	let before = old.snapshot.as_ref().unwrap().collect_iter_state().unwrap();
+	assert_eq!(before.levels.0[1].len(), 1);
+	assert!(before.levels.0[1].range_deletion_tables().is_empty());
+	assert!(before.range_deletions(None).is_empty());
+	db.assert_reads("only points in L1").await;
+
+	// L0's only point is "a". Its range still hides "m" in L1 and excludes "z".
+	db.del_range("a", "z").await;
+	db.flush();
+	let after = old.snapshot.as_ref().unwrap().collect_iter_state().unwrap();
+	assert_eq!(after.levels.0[0].range_deletion_tables().len(), 1);
+	assert!(!after.range_deletions(Some(b"m")).is_empty());
+	assert!(after.range_deletions(Some(b"z")).is_empty());
+	assert!(before.levels.0[0].range_deletion_tables().is_empty());
+	assert_reads_in(&old, &model, &universe, "snapshot before deletion").await;
+	drop((old, before, after));
+	db.assert_reads("range deletion in another table").await;
+	verify(&db.image("range deletion in another table"), Shape::WIDE).await;
+	finish(db.tree);
+}
 
 /// A memtable that holds only a range delete is flushed to an L0 table that hides the older
 /// versions of the keys it covers, in the tables below it and after a crash.

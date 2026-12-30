@@ -217,6 +217,15 @@ pub mod wal_tests;
 #[cfg(test)]
 pub mod wal_torn_tail_tests;
 
+/// Keep the commit pipeline live, but prevent background SST publication and WAL
+/// removal from racing a simulated crash and reopen in the same process.
+async fn open_stopped(opts: std::sync::Arc<crate::Options>) -> crate::Tree {
+	let tree = crate::Tree::new(opts).unwrap();
+	let tasks = tree.core.task_manager.lock().unwrap().take().unwrap();
+	tasks.stop().await;
+	tree
+}
+
 /// Collects all (key, value) pairs from an LSMIterator into a Vec
 /// Assumes iterator is already positioned (e.g., after seek_first or seek)
 fn collect_iter(iter: &mut impl LSMIterator) -> Vec<(InternalKey, Vec<u8>)> {

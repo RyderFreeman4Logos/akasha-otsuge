@@ -156,10 +156,8 @@ impl IterState {
 			}
 		}
 		for level in &self.levels {
-			for table in &level.tables {
-				if table.has_range_deletions() {
-					add(&table.range_deletions.read());
-				}
+			for table in level.range_deletion_tables() {
+				add(&table.range_deletions.read());
 			}
 		}
 		range_deletions
@@ -236,6 +234,21 @@ impl Snapshot {
 		})
 	}
 
+	/// The newest visible range deletion covering the key may be in a different table.
+	fn max_table_range_delete_seq(&self, levels: &Levels, key: &[u8]) -> Option<u64> {
+		let mut max_seq = None;
+		for level in levels {
+			for table in level.range_deletion_tables() {
+				for (start, end, seq) in table.range_deletions.read().iter() {
+					if *seq <= self.seq_num && key >= start.as_slice() && key < end.as_slice() {
+						max_seq = max_seq.max(Some(*seq));
+					}
+				}
+			}
+		}
+		max_seq
+	}
+
 	/// Gets a single key from the snapshot.
 	///
 	/// # Read Path in LSM Trees
@@ -305,18 +318,8 @@ impl Snapshot {
 		// 3. Check SSTables in level manifest
 		let level_manifest = self.core.level_manifest.read()?;
 
-		for level in &level_manifest.levels {
-			for table in &level.tables {
-				if table.has_range_deletions() {
-					for (start, end, seq) in table.range_deletions.read().iter() {
-						if *seq <= self.seq_num && key >= start.as_slice() && key < end.as_slice() {
-							max_range_delete_seq =
-								Some(max_range_delete_seq.map_or(*seq, |s| s.max(*seq)));
-						}
-					}
-				}
-			}
-		}
+		max_range_delete_seq =
+			max_range_delete_seq.max(self.max_table_range_delete_seq(&level_manifest.levels, key));
 
 		let ikey = InternalKey::new(key.to_vec(), self.seq_num, InternalKeyKind::Set);
 
@@ -428,21 +431,8 @@ impl Snapshot {
 		let ikey = InternalKey::new(key.to_vec(), self.seq_num, InternalKeyKind::Set);
 		let tables_to_check: Vec<Arc<Table>> = {
 			let level_manifest = self.core.level_manifest.read()?;
-			for level in &level_manifest.levels {
-				for table in &level.tables {
-					if table.has_range_deletions() {
-						for (start, end, seq) in table.range_deletions.read().iter() {
-							if *seq <= self.seq_num
-								&& key >= start.as_slice()
-								&& key < end.as_slice()
-							{
-								max_range_delete_seq =
-									Some(max_range_delete_seq.map_or(*seq, |s| s.max(*seq)));
-							}
-						}
-					}
-				}
-			}
+			max_range_delete_seq = max_range_delete_seq
+				.max(self.max_table_range_delete_seq(&level_manifest.levels, key));
 
 			let mut tables = Vec::new();
 			for (level_idx, level) in level_manifest.levels.get_levels().iter().enumerate() {
@@ -1142,7 +1132,7 @@ impl SnapshotIterator<'_> {
 			range_deletions.extend(memtable.range_deletions.read().clone());
 		}
 		for level in &iter_state.levels {
-			for table in &level.tables {
+			for table in level.range_deletion_tables() {
 				range_deletions.extend(table.range_deletions.read().clone());
 			}
 		}

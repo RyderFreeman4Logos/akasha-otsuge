@@ -8,9 +8,12 @@ use crate::{InternalKeyRange, Result};
 /// Each level contains a sorted collection of SSTables.
 #[derive(Clone)]
 pub(crate) struct Level {
-	/// Vector of tables in this level, sorted by sequence numbers in descending
-	/// order
+	/// Sorted by descending sequence number in L0 and ascending key in L1+.
+	/// Only mutate via the insertion and removal methods to keep both lists in sync.
 	pub(crate) tables: Vec<Arc<Table>>,
+	/// The same order, restricted to tables with range deletions. Their flags are set
+	/// before publication and their deletions can extend beyond their point bounds.
+	range_deletion_tables: Vec<Arc<Table>>,
 }
 
 impl std::ops::Deref for Level {
@@ -24,29 +27,46 @@ impl std::ops::Deref for Level {
 impl Default for Level {
 	fn default() -> Self {
 		const DEFAULT_CAPACITY: usize = 10;
-		Self {
-			tables: Vec::with_capacity(DEFAULT_CAPACITY),
-		}
+		Self::with_capacity(DEFAULT_CAPACITY)
 	}
 }
 
 impl Level {
 	/// Creates a new Level with a specified maximum capacity
-	#[cfg(test)]
 	pub(crate) fn with_capacity(capacity: usize) -> Self {
+		Self::from_tables(Vec::with_capacity(capacity))
+	}
+
+	/// Rebuild the in-memory subset without changing the manifest's table order.
+	pub(crate) fn from_tables(tables: Vec<Arc<Table>>) -> Self {
+		let range_deletion_tables =
+			tables.iter().filter(|table| table.has_range_deletions()).cloned().collect();
 		Self {
-			tables: Vec::with_capacity(capacity),
+			tables,
+			range_deletion_tables,
 		}
+	}
+
+	pub(crate) fn range_deletion_tables(&self) -> &[Arc<Table>] {
+		&self.range_deletion_tables
+	}
+
+	fn insert_by(&mut self, table: Arc<Table>, before: impl Fn(&Table, &Table) -> bool) {
+		if table.has_range_deletions() {
+			let pos = self.range_deletion_tables.partition_point(|t| before(t, &table));
+			self.range_deletion_tables.insert(pos, Arc::clone(&table));
+		}
+		let pos = self.tables.partition_point(|t| before(t, &table));
+		self.tables.insert(pos, table);
 	}
 
 	/// Inserts a new table into the level and maintains sorted order
 	/// Tables are sorted by sequence numbers in descending order
 	/// Using for Level 0 where tables can overlap
 	pub(crate) fn insert(&mut self, table: Arc<Table>) {
-		let insert_pos = self
-			.tables
-			.partition_point(|x| x.meta.properties.seqnos.1 > table.meta.properties.seqnos.1);
-		self.tables.insert(insert_pos, table);
+		self.insert_by(table, |existing, new| {
+			existing.meta.properties.seqnos.1 > new.meta.properties.seqnos.1
+		});
 	}
 
 	/// Inserts a new table sorted by smallest key (ascending)
@@ -57,8 +77,8 @@ impl Level {
 	/// tables that have points, so the binary searches over the level see them in order and it
 	/// stays at the end.
 	pub(crate) fn insert_sorted_by_key(&mut self, table: Arc<Table>) {
-		let insert_pos = self.tables.partition_point(|existing| {
-			match (&existing.meta.smallest_point, &table.meta.smallest_point) {
+		self.insert_by(table, |existing, new| {
+			match (&existing.meta.smallest_point, &new.meta.smallest_point) {
 				(Some(existing_smallest), Some(new_smallest)) => {
 					existing_smallest.user_key < new_smallest.user_key
 				}
@@ -67,13 +87,13 @@ impl Level {
 				(None, None) => true,
 			}
 		});
-		self.tables.insert(insert_pos, table);
 	}
 
 	/// Removes a table by its ID and maintains sorted order
 	pub(crate) fn remove(&mut self, table_id: u64) -> bool {
 		let len_before = self.tables.len();
 		self.tables.retain(|table| table.id != table_id);
+		self.range_deletion_tables.retain(|table| table.id != table_id);
 		len_before > self.tables.len()
 	}
 

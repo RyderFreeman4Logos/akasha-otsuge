@@ -621,11 +621,7 @@ impl LevelManifest {
 				Self::validate_table_sequence_numbers(&tables)?;
 			}
 
-			// Create the level with the loaded tables
-			let level = Level {
-				tables,
-			};
-			levels_vec.push(Arc::new(level));
+			levels_vec.push(Arc::new(Level::from_tables(tables)));
 		}
 
 		// Create and return the complete manifest

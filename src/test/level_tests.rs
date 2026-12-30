@@ -64,9 +64,7 @@ fn create_test_level(table_ranges: &[(&str, &str)], opts: Arc<Options>) -> Level
 		tables.push(table);
 	}
 
-	Level {
-		tables,
-	}
+	Level::from_tables(tables)
 }
 
 // ============================================================================
@@ -437,9 +435,7 @@ fn single_point_query() {
 
 #[test]
 fn empty_level() {
-	let level = Level {
-		tables: vec![],
-	};
+	let level = Level::default();
 
 	let range = make_range(Some((b"aa", true)), Some((b"zz", true)));
 	let start = level.find_first_overlapping_table(&range);
@@ -529,12 +525,10 @@ mod min_oldest_vlog_file_id_tests {
 	fn all_tables_have_zero_vlog_id() {
 		let opts = Arc::new(Options::default());
 		// Tables with default vlog_file_id = 0 (no vlog references)
-		let level = Level {
-			tables: vec![
-				create_test_table_with_vlog_id(1, &["a", "b"], Arc::clone(&opts), 0),
-				create_test_table_with_vlog_id(2, &["c", "d"], Arc::clone(&opts), 0),
-			],
-		};
+		let level = Level::from_tables(vec![
+			create_test_table_with_vlog_id(1, &["a", "b"], Arc::clone(&opts), 0),
+			create_test_table_with_vlog_id(2, &["c", "d"], Arc::clone(&opts), 0),
+		]);
 		let manifest = create_test_manifest(vec![level]);
 		assert_eq!(manifest.min_oldest_vlog_file_id(), 0);
 	}
@@ -542,9 +536,12 @@ mod min_oldest_vlog_file_id_tests {
 	#[test]
 	fn single_table_with_vlog_id() {
 		let opts = Arc::new(Options::default());
-		let level = Level {
-			tables: vec![create_test_table_with_vlog_id(1, &["a", "b"], Arc::clone(&opts), 5)],
-		};
+		let level = Level::from_tables(vec![create_test_table_with_vlog_id(
+			1,
+			&["a", "b"],
+			Arc::clone(&opts),
+			5,
+		)]);
 		let manifest = create_test_manifest(vec![level]);
 		assert_eq!(manifest.min_oldest_vlog_file_id(), 5);
 	}
@@ -552,13 +549,11 @@ mod min_oldest_vlog_file_id_tests {
 	#[test]
 	fn returns_minimum_across_tables() {
 		let opts = Arc::new(Options::default());
-		let level = Level {
-			tables: vec![
-				create_test_table_with_vlog_id(1, &["a", "b"], Arc::clone(&opts), 10),
-				create_test_table_with_vlog_id(2, &["c", "d"], Arc::clone(&opts), 3),
-				create_test_table_with_vlog_id(3, &["e", "f"], Arc::clone(&opts), 7),
-			],
-		};
+		let level = Level::from_tables(vec![
+			create_test_table_with_vlog_id(1, &["a", "b"], Arc::clone(&opts), 10),
+			create_test_table_with_vlog_id(2, &["c", "d"], Arc::clone(&opts), 3),
+			create_test_table_with_vlog_id(3, &["e", "f"], Arc::clone(&opts), 7),
+		]);
 		let manifest = create_test_manifest(vec![level]);
 		assert_eq!(manifest.min_oldest_vlog_file_id(), 3);
 	}
@@ -567,14 +562,12 @@ mod min_oldest_vlog_file_id_tests {
 	fn ignores_zero_vlog_ids() {
 		let opts = Arc::new(Options::default());
 		// Mix of zero and non-zero vlog_file_ids
-		let level = Level {
-			tables: vec![
-				create_test_table_with_vlog_id(1, &["a", "b"], Arc::clone(&opts), 0),
-				create_test_table_with_vlog_id(2, &["c", "d"], Arc::clone(&opts), 5),
-				create_test_table_with_vlog_id(3, &["e", "f"], Arc::clone(&opts), 0),
-				create_test_table_with_vlog_id(4, &["g", "h"], Arc::clone(&opts), 2),
-			],
-		};
+		let level = Level::from_tables(vec![
+			create_test_table_with_vlog_id(1, &["a", "b"], Arc::clone(&opts), 0),
+			create_test_table_with_vlog_id(2, &["c", "d"], Arc::clone(&opts), 5),
+			create_test_table_with_vlog_id(3, &["e", "f"], Arc::clone(&opts), 0),
+			create_test_table_with_vlog_id(4, &["g", "h"], Arc::clone(&opts), 2),
+		]);
 		let manifest = create_test_manifest(vec![level]);
 		assert_eq!(manifest.min_oldest_vlog_file_id(), 2);
 	}
@@ -582,18 +575,14 @@ mod min_oldest_vlog_file_id_tests {
 	#[test]
 	fn tables_across_multiple_levels() {
 		let opts = Arc::new(Options::default());
-		let level0 = Level {
-			tables: vec![
-				create_test_table_with_vlog_id(1, &["a", "b"], Arc::clone(&opts), 10),
-				create_test_table_with_vlog_id(2, &["c", "d"], Arc::clone(&opts), 8),
-			],
-		};
-		let level1 = Level {
-			tables: vec![
-				create_test_table_with_vlog_id(3, &["e", "f"], Arc::clone(&opts), 15),
-				create_test_table_with_vlog_id(4, &["g", "h"], Arc::clone(&opts), 4),
-			],
-		};
+		let level0 = Level::from_tables(vec![
+			create_test_table_with_vlog_id(1, &["a", "b"], Arc::clone(&opts), 10),
+			create_test_table_with_vlog_id(2, &["c", "d"], Arc::clone(&opts), 8),
+		]);
+		let level1 = Level::from_tables(vec![
+			create_test_table_with_vlog_id(3, &["e", "f"], Arc::clone(&opts), 15),
+			create_test_table_with_vlog_id(4, &["g", "h"], Arc::clone(&opts), 4),
+		]);
 		let manifest = create_test_manifest(vec![level0, level1]);
 		// Minimum across all levels: 4
 		assert_eq!(manifest.min_oldest_vlog_file_id(), 4);
@@ -602,13 +591,11 @@ mod min_oldest_vlog_file_id_tests {
 	#[test]
 	fn all_tables_same_nonzero_vlog_id() {
 		let opts = Arc::new(Options::default());
-		let level = Level {
-			tables: vec![
-				create_test_table_with_vlog_id(1, &["a", "b"], Arc::clone(&opts), 42),
-				create_test_table_with_vlog_id(2, &["c", "d"], Arc::clone(&opts), 42),
-				create_test_table_with_vlog_id(3, &["e", "f"], Arc::clone(&opts), 42),
-			],
-		};
+		let level = Level::from_tables(vec![
+			create_test_table_with_vlog_id(1, &["a", "b"], Arc::clone(&opts), 42),
+			create_test_table_with_vlog_id(2, &["c", "d"], Arc::clone(&opts), 42),
+			create_test_table_with_vlog_id(3, &["e", "f"], Arc::clone(&opts), 42),
+		]);
 		let manifest = create_test_manifest(vec![level]);
 		assert_eq!(manifest.min_oldest_vlog_file_id(), 42);
 	}
@@ -616,18 +603,14 @@ mod min_oldest_vlog_file_id_tests {
 	#[test]
 	fn tables_unordered() {
 		let opts = Arc::new(Options::default());
-		let level0 = Level {
-			tables: vec![
-				create_test_table_with_vlog_id(1, &["a", "b"], Arc::clone(&opts), 8),
-				create_test_table_with_vlog_id(2, &["c", "d"], Arc::clone(&opts), 10),
-			],
-		};
-		let level1 = Level {
-			tables: vec![
-				create_test_table_with_vlog_id(3, &["e", "f"], Arc::clone(&opts), 4),
-				create_test_table_with_vlog_id(4, &["g", "h"], Arc::clone(&opts), 15),
-			],
-		};
+		let level0 = Level::from_tables(vec![
+			create_test_table_with_vlog_id(1, &["a", "b"], Arc::clone(&opts), 8),
+			create_test_table_with_vlog_id(2, &["c", "d"], Arc::clone(&opts), 10),
+		]);
+		let level1 = Level::from_tables(vec![
+			create_test_table_with_vlog_id(3, &["e", "f"], Arc::clone(&opts), 4),
+			create_test_table_with_vlog_id(4, &["g", "h"], Arc::clone(&opts), 15),
+		]);
 		let manifest = create_test_manifest(vec![level0, level1]);
 		// Minimum across all levels: 4
 		assert_eq!(manifest.min_oldest_vlog_file_id(), 4);
@@ -655,6 +638,35 @@ mod table_without_points_tests {
 
 	fn ids(level: &Level) -> Vec<u64> {
 		level.tables.iter().map(|t| t.id).collect()
+	}
+
+	#[test]
+	fn range_deletion_tables_follow_manifest_changes_and_rollback() {
+		let opts = Arc::new(Options::default());
+		let deletion = create_table_without_points(9, Arc::clone(&opts));
+		let mut manifest = create_test_manifest(vec![
+			Level::from_tables(vec![Arc::clone(&deletion)]),
+			create_test_level(&[("a", "c"), ("f", "h"), ("m", "p")], opts),
+		]);
+		let before = manifest.levels.clone();
+		assert_eq!(before.0[1].len(), 3);
+		assert!(before.0[1].range_deletion_tables().is_empty());
+
+		let mut changes = crate::levels::ManifestChangeSet::default();
+		changes.deleted_tables.insert((0, 9));
+		changes.new_tables.push((1, deletion));
+		let rollback = manifest.apply_changeset(&changes).unwrap();
+		let moved = manifest.levels.clone();
+		assert!(moved.0[0].range_deletion_tables().is_empty());
+		assert_eq!(moved.0[1].range_deletion_tables().len(), 1);
+		assert_eq!(moved.0[1].range_deletion_tables()[0].id, 9);
+		assert_eq!(before.0[0].range_deletion_tables()[0].id, 9);
+		assert!(before.0[1].range_deletion_tables().is_empty());
+
+		manifest.revert_changeset(rollback);
+		assert_eq!(manifest.levels.0[0].range_deletion_tables()[0].id, 9);
+		assert!(manifest.levels.0[1].range_deletion_tables().is_empty());
+		assert_eq!(moved.0[1].range_deletion_tables()[0].id, 9);
 	}
 
 	#[test]

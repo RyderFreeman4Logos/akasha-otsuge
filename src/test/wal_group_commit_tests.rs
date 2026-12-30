@@ -659,7 +659,7 @@ async fn a_failing_group_aborts_every_waiter_and_acknowledges_nothing() {
 	for fail_after in 0..=17 {
 		let dir = TempDir::new("wal_group").unwrap();
 		let opts = options(dir.path());
-		let tree = Arc::new(Tree::new(Arc::clone(&opts)).unwrap());
+		let tree = Arc::new(super::open_stopped(Arc::clone(&opts)).await);
 		let segment = active_segment_path(dir.path(), &tree);
 
 		let acked: Vec<(String, Vec<u8>)> =
@@ -700,14 +700,16 @@ async fn a_failing_group_aborts_every_waiter_and_acknowledges_nothing() {
 		let later =
 			commit_group(&tree, &[(key_of(2, 0), vec![b'l'; 40])], Durability::Immediate).await;
 		assert!(later[0].is_ok(), "fail_after={fail_after}: the next commit replaces the segment");
-		// The segment that failed is not written to again; the background flush of its memtable
-		// removes it.
-		assert!(!segment.exists() || std::fs::metadata(&segment).unwrap().len() == acked_len);
+		// The segment that failed is not written to again.
+		assert_eq!(std::fs::metadata(&segment).unwrap().len(), acked_len);
 
 		release_lock(&tree);
 		mark_closed(&tree);
 		drop(tree);
 		let reopened = Tree::new(opts).unwrap();
+		let report = reopened.recovery_report();
+		assert_eq!(report.segments_replayed, 2);
+		assert_eq!(report.records_replayed, acked.len() + 1);
 		{
 			let txn = reopened.begin_with_mode(Mode::ReadOnly).unwrap();
 			for (k, v) in &acked {
