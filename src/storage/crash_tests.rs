@@ -1170,6 +1170,49 @@ fn capture_input() -> (
 }
 
 #[tokio::test]
+async fn capture_receipt_probe_only_covers_its_own_request() {
+    let root = std::env::temp_dir().join(format!("akasha-capture-receipt-{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    let _fixture = OwnedFixture(root.clone());
+    let store = Storage::open(&config(&root)).await.unwrap();
+    let mut write = request("published");
+    let first = store.commit(&write).await.unwrap();
+    assert_eq!(
+        store
+            .commit_capture("published", || panic!("replay prepared a write"))
+            .await
+            .unwrap(),
+        first
+    );
+    assert_eq!(
+        store
+            .commit_capture("fresh", || Ok(CommitPlan::Write(request("other"))))
+            .await
+            .unwrap_err()
+            .code,
+        "INVALID_STORAGE_REQUEST"
+    );
+    write.config_generation += 1;
+    assert_eq!(
+        store.commit(&write).await.unwrap_err().code,
+        "IDEMPOTENCY_CONFLICT"
+    );
+    write.request_id = "fresh".into();
+    assert_eq!(
+        store
+            .commit_capture("fresh", || Ok(CommitPlan::Write(write)))
+            .await
+            .unwrap_err()
+            .code,
+        "REVISION_CONFLICT"
+    );
+    assert_eq!(store.sequence().unwrap(), first.commit_seq);
+    assert!(store.receipt("fresh").unwrap().is_none());
+    assert!(store.receipt("other").unwrap().is_none());
+    store.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn single_frame_capture_reads_each_current_event_in_one_snapshot() {
     use crate::capture::{Capture, CaptureFrame, EventKind, Visibility, encode_hex};
     let root = std::env::temp_dir().join(format!("akasha-event-point-{}", std::process::id()));
@@ -1197,8 +1240,14 @@ async fn single_frame_capture_reads_each_current_event_in_one_snapshot() {
                 .unwrap();
             assert_eq!((report.processed, report.deduplicated), (1, 0));
             assert_eq!(report.checkpoint.checkpoint.pending, None);
-            // Three event reads, three checkpoint reads, two receipt reads and three writes.
-            assert_eq!(TRANSACTION_BEGINS.with(std::cell::Cell::get), 11);
+            // Three event reads, two checkpoint reads and three writes including receipt probes.
+            assert_eq!(TRANSACTION_BEGINS.with(std::cell::Cell::get), 8);
+            assert_eq!(store.head_hits().await, 1);
+            assert_eq!(
+                Capture::new(&store).checkpoint(&binding).unwrap().unwrap(),
+                report.checkpoint
+            );
+            assert_eq!(TRANSACTION_BEGINS.with(std::cell::Cell::get), 9);
         })
         .await;
     store.close().await.unwrap();

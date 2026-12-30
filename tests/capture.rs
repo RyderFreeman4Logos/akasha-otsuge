@@ -174,7 +174,28 @@ async fn checkpoint_retry_is_scoped_to_the_stream_and_stale_publication_is_atomi
             .unwrap(),
         committed
     );
+    assert_eq!(
+        c.ingest(&one, &pending, b"new", &ingress(), None, 2)
+            .await
+            .unwrap(),
+        committed
+    );
     assert_eq!(store.sequence().unwrap(), seq);
+
+    // A lost reply can be retried after the stream has advanced under a new config.
+    let three = binding("three");
+    let original = c.advance_checkpoint(&three, &advance, 1).await.unwrap();
+    let next = Advance {
+        expected_revision: Some(original.revision),
+        ..fixed
+    };
+    let latest = c.advance_checkpoint(&three, &next, 2).await.unwrap();
+    assert_eq!(
+        c.advance_checkpoint(&three, &advance, 2).await.unwrap(),
+        original
+    );
+    assert_eq!(c.checkpoint(&three).unwrap().unwrap(), latest);
+    assert_eq!(store.sequence().unwrap(), latest.revision);
     store.close().await.unwrap();
 }
 
