@@ -163,6 +163,61 @@ fn generation_switch(jobs: usize) {
             .count(),
         0
     );
+
+    if jobs == 1 {
+        // The queued search has drained. Reopen without live handles and switch back
+        // with only metadata commits since the original three memories were embedded.
+        let first = &original["result"]["vector"];
+        let second = &built["result"]["vector"];
+        assert_ne!(first["generation"], second["generation"]);
+        assert_eq!(after["active_vector"]["generation"], second["generation"]);
+        let calls = || old.requests.lock().unwrap().len() + next.requests.lock().unwrap().len();
+        let before = calls();
+        daemon.start();
+        daemon.configure(&settings(&old.address, 2));
+        daemon.cli(&["config", "reload"]);
+        daemon.cli(&["index", "sync", "--idempotency-key", "return-to-first"]);
+        let resumed = finished(&daemon, "return-to-first");
+        assert_eq!(resumed["state"], "succeeded", "{resumed}");
+        let vector = &resumed["result"]["vector"];
+        assert_eq!(vector["generation"], first["generation"]);
+        assert_eq!(vector["indexed_rows"], 3);
+        assert!(vector["watermark"].as_u64().unwrap() > first["watermark"].as_u64().unwrap());
+        let status = daemon.cli(&["index", "status"]);
+        assert_eq!(
+            status["data"]["active_vector"]["generation"],
+            first["generation"]
+        );
+        assert_eq!(
+            calls(),
+            before,
+            "switching back re-embedded unchanged memories"
+        );
+
+        let root = daemon.root.join("data/search");
+        let table = |v: &Value| {
+            let generation = v["generation"].as_str().unwrap();
+            root.join(format!("memory_vector_{generation}.lance"))
+        };
+        let prior = [
+            table(first),
+            table(second),
+            root.join("memory_lexical_v1.lance"),
+        ];
+        assert!(prior.iter().all(|path| path.is_dir()));
+        daemon.cli(&["index", "rebuild", "--idempotency-key", "retire-both"]);
+        let rebuilt = finished(&daemon, "retire-both");
+        assert_eq!(rebuilt["state"], "succeeded", "{rebuilt}");
+        assert!(table(&rebuilt["result"]["vector"]).is_dir());
+        for path in prior {
+            assert!(
+                !path.try_exists().unwrap(),
+                "retained {path:?} after rebuild"
+            );
+        }
+        daemon.cli(&["daemon", "stop"]);
+        daemon.wait();
+    }
 }
 
 #[test]

@@ -1,4 +1,4 @@
-use super::ranking::{Ranking, RankingKey, bounded_prefix, project};
+use super::ranking::{Projection, Ranking, RankingKey, bounded_prefix, project};
 use super::*;
 mod tail;
 use lance::{
@@ -274,6 +274,66 @@ impl RemainingRows {
     }
 }
 
+async fn cached_page(dataset: Arc<Dataset>, hit: Arc<Ranking>, first: usize) -> Result<Page> {
+    let offset = first.min(hit.ids.len());
+    let rows = match hit.prefix.get(..offset) {
+        Some(rows) => rows.to_vec(),
+        None => project(&dataset, &hit.ids[..offset], offset).await?,
+    };
+    let tail = (offset < hit.ids.len()).then_some(RemainingRows {
+        dataset,
+        ranking: hit,
+        offset,
+    });
+    Ok(Page { rows, tail })
+}
+
+// A physical address is meaningful only in the same immutable Lance files.
+fn projection_digest(dataset: &Dataset, ids: &[u64]) -> Option<[u8; 32]> {
+    if dataset.manifest().uses_stable_row_ids() {
+        return None;
+    }
+    let mut digest = MaskDigest(Sha256::new());
+    for (name, ty) in [("id", DataType::Utf8), ("revision", DataType::UInt64)] {
+        let field = dataset.schema().field(name)?;
+        if field.data_type() != ty || field.nullable {
+            return None;
+        }
+        digest.0.update(field.id.to_le_bytes());
+    }
+    serde_json::to_writer(&mut digest, &dataset.data_dir().to_string()).ok()?;
+    digest_fragments(digest, dataset.fragments(), ids)
+}
+
+fn digest_fragments(
+    mut digest: MaskDigest,
+    fragments: &[Fragment],
+    ids: &[u64],
+) -> Option<[u8; 32]> {
+    if !fragments.is_sorted_by(|a, b| a.id < b.id) {
+        return None;
+    }
+    for &row in ids {
+        let pos = fragments
+            .binary_search_by_key(&(row >> 32), |f| f.id)
+            .ok()?;
+        let f = &fragments[pos];
+        if row as u32 as usize >= f.physical_rows?
+            || f.files.is_empty()
+            || f.row_id_meta.is_some()
+            || !f.overlays.is_empty()
+            || f.files.iter().any(|file| file.base_id.is_some())
+            || f.deletion_file
+                .as_ref()
+                .is_some_and(|d| d.base_id.is_some())
+        {
+            return None;
+        }
+        serde_json::to_writer(&mut digest, f).ok()?;
+    }
+    Some(digest.0.finalize().into())
+}
+
 #[cfg(test)]
 pub(super) async fn segmented(
     index: &Index,
@@ -303,22 +363,12 @@ pub(super) async fn segmented_page(
         .with_key_prefix("akasha-segmented-fts")
         .with_key_prefix(dataset.uri());
     let key = RankingKey(format!("{scope}:{limit}:{}", hash(query.as_bytes())));
-    // A replacement can reuse the table URI and version. Only reuse this exact snapshot.
     let snapshot = Arc::downgrade(&dataset);
-    if let Some(hit) = search_cache.get_with_key(&key).await
+    let cached = search_cache.get_with_key(&key).await;
+    if let Some(hit) = &cached
         && hit.snapshot.ptr_eq(&snapshot)
     {
-        let offset = first.min(hit.ids.len());
-        let rows = match hit.prefix.get(..offset) {
-            Some(rows) => rows.to_vec(),
-            None => project(&dataset, &hit.ids[..offset], limit).await?,
-        };
-        let tail = (offset < hit.ids.len()).then_some(RemainingRows {
-            dataset,
-            ranking: hit,
-            offset,
-        });
-        return Ok(Some(Page { rows, tail }));
+        return cached_page(dataset, hit.clone(), first).await.map(Some);
     }
     let indices = dataset.load_indices().await.map_err(index_error)?;
     let by_name = |name: &str| {
@@ -677,13 +727,13 @@ pub(super) async fn segmented_page(
         best.truncate(limit);
     }
     if !retained.is_empty()
-        && let Some((stats_key, objects)) = binding
+        && let Some((stats_key, objects)) = &binding
     {
         search_cache
             .insert_with_key(
-                &stats_key,
+                stats_key,
                 Arc::new(SegmentStats {
-                    store: objects,
+                    store: objects.clone(),
                     rows: retained.into_boxed_slice(),
                     indexed: indexed.map(|binding| IndexedScores {
                         version,
@@ -703,6 +753,30 @@ pub(super) async fn segmented_page(
         return Ok(Some(Page::default()));
     }
     let ids = best.into_iter().map(|d| d.row_id).collect::<Box<[_]>>();
+    let projection = binding.and_then(|(_, store)| {
+        Some(Projection {
+            store,
+            version,
+            fragments: projection_digest(&dataset, &ids)?,
+        })
+    });
+    // Reuse only a verified unique projection after scoring all current winners.
+    if let Some(hit) = cached
+        && hit.ids == ids
+        && let (Some(old), Some(new)) = (&hit.projection, &projection)
+        && old.version < new.version
+        && old.store.ptr_eq(&new.store)
+        && old.fragments == new.fragments
+    {
+        let refreshed = Arc::new(Ranking {
+            snapshot,
+            projection,
+            ids,
+            prefix: hit.prefix.clone(),
+        });
+        search_cache.insert_with_key(&key, refreshed.clone()).await;
+        return cached_page(dataset, refreshed, first).await.map(Some);
+    }
     let rows = project(&dataset, &ids, limit).await?;
     // Fusion keeps the last lexical rank of a repeated key. Only a unique
     // ranking can be consumed in order without first projecting its tail.
@@ -716,6 +790,7 @@ pub(super) async fn segmented_page(
             .insert_with_key(
                 &key,
                 Arc::new(Ranking {
+                    projection,
                     snapshot,
                     ids,
                     prefix,
@@ -724,6 +799,31 @@ pub(super) async fn segmented_page(
             .await;
     }
     Ok(Some(Page { rows, tail: None }))
+}
+
+#[test]
+fn projection_binds_reused_addresses_to_their_files() {
+    use lance::table::format::DataFile;
+    let mut f = Fragment::new(7);
+    f.physical_rows = Some(1);
+    f.files.push(DataFile::new_legacy_from_fields(
+        "a.lance",
+        vec![1, 2],
+        None,
+    ));
+    let digest = |f: &Fragment, offset: u64| {
+        digest_fragments(
+            MaskDigest(Sha256::new()),
+            std::slice::from_ref(f),
+            &[(7 << 32) | offset],
+        )
+    };
+    let original = digest(&f, 0).unwrap();
+    assert!(digest(&f, 1).is_none());
+    f.files[0].path = "b.lance".into();
+    assert_ne!(digest(&f, 0).unwrap(), original);
+    f.files[0].base_id = Some(1);
+    assert!(digest(&f, 0).is_none());
 }
 
 #[test]

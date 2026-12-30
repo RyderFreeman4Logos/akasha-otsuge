@@ -18,7 +18,14 @@ impl CacheKey for RankingKey {
     }
 }
 
+pub(super) struct Projection {
+    pub(super) store: std::sync::Weak<lance_io::object_store::ObjectStore>,
+    pub(super) version: u64,
+    pub(super) fragments: [u8; 32],
+}
+
 pub(super) struct Ranking {
+    pub(super) projection: Option<Projection>,
     pub(super) snapshot: std::sync::Weak<Dataset>,
     pub(super) ids: Box<[u64]>,
     // Physical ID and revision columns, before any authority checks.
@@ -46,6 +53,9 @@ impl DeepSizeOf for Ranking {
         // A weak reference retains the Arc allocation after the dataset is dropped.
         size_of::<Dataset>()
             + 2 * size_of::<usize>()
+            + self.projection.as_ref().map_or(0, |_| {
+                size_of::<lance_io::object_store::ObjectStore>() + 2 * size_of::<usize>()
+            })
             + size_of_val(&*self.ids)
             + prefix_bytes(&self.prefix)
     }
@@ -81,6 +91,7 @@ fn oversized_prefix_keeps_only_the_row_addresses() {
     ];
     let bytes = size_of_val(&rows[..2]) + rows[0].0.capacity() + rows[1].0.capacity();
     let mut ranking = Ranking {
+        projection: None,
         snapshot: std::sync::Weak::new(),
         ids: Box::new([10, 20, 30]),
         prefix: bounded_prefix(&rows, 2, bytes - 1),

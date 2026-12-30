@@ -767,6 +767,7 @@ impl VectorIndex {
                 .insert_with_key(
                     &key,
                     Arc::new(Ranking {
+                        projection: None,
                         snapshot,
                         ids: ids.into_boxed_slice(),
                         prefix: bounded_prefix(
