@@ -372,24 +372,38 @@ impl Storage {
     }
 
     pub(crate) fn current_for_poll(&self, key: &RecordKey) -> Result<Option<Revision>> {
-        let before = {
-            let Some(mut state) = self.try_poll_state() else {
-                return self.current(key);
+        self.poll_heads()(key)
+    }
+
+    /// Poll a bounded group of heads whose updates the caller excludes for this scan.
+    /// Reuse a snapshot only while the writer is busy. Never cache those rows.
+    pub(crate) fn poll_heads(&self) -> impl FnMut(&RecordKey) -> Result<Option<Revision>> + '_ {
+        let mut snapshot: Option<super::RevisionSnapshot> = None;
+        move |key| {
+            let before = {
+                let Some(mut state) = self.try_poll_state() else {
+                    return match &mut snapshot {
+                        Some(read) => read,
+                        None => snapshot.insert(self.revision_snapshot()?),
+                    }
+                    .current(key);
+                };
+                snapshot = None;
+                if let Some(row) = state.cached_head(key, None) {
+                    return Ok(Some(row));
+                }
+                state.invalidations
             };
-            if let Some(row) = state.cached_head(key, None) {
-                return Ok(Some(row));
+            // A cold read must not hold up writers. Only cache it if no commit intervened.
+            let row = self.current(key)?;
+            if let Some(row) = &row
+                && let Some(mut state) = self.try_poll_state()
+            {
+                let cap = super::head_cache_mib(self.budget_mib()) * super::MIB;
+                state.remember_poll(row, cap, before);
             }
-            state.invalidations
-        };
-        // A cold read must not hold up writers. Only cache it if no commit intervened.
-        let row = self.current(key)?;
-        if let Some(row) = &row
-            && let Some(mut state) = self.try_poll_state()
-        {
-            let cap = super::head_cache_mib(self.budget_mib()) * super::MIB;
-            state.remember_poll(row, cap, before);
+            Ok(row)
         }
-        Ok(row)
     }
 
     pub(crate) async fn read_current<T>(

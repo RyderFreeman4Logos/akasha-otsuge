@@ -1814,6 +1814,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn admission_reuses_a_busy_snapshot_without_filling_the_poll_cache() {
+        use crate::storage::crash_tests::TRANSACTION_BEGINS;
+
+        let (dir, service, binding) = fixture("admission-poll", "").await;
+        let id = "waiting";
+        service
+            .submit(id.into(), binding, dir.0.join("capture.jsonl"))
+            .await
+            .unwrap();
+        let mut poll = service.storage.poll_heads();
+        let mut scan = |expected, state| {
+            TRANSACTION_BEGINS.sync_scope(Default::default(), || {
+                let (_, ids) = Service::decode_active(poll(&active_key()).unwrap()).unwrap();
+                assert_eq!(ids, [id]);
+                let row = poll(&job_key(id)).unwrap().unwrap();
+                assert_eq!(Service::decode_job(id, &row).unwrap().state, state);
+                assert_eq!(TRANSACTION_BEGINS.with(std::cell::Cell::get), expected);
+            });
+        };
+        service
+            .storage
+            .serialized_read(|| {
+                scan(1, "queued");
+                Ok(())
+            })
+            .await
+            .unwrap();
+        scan(2, "queued");
+        scan(0, "queued");
+        assert!(service.claim(id, 0).await.unwrap());
+        service
+            .storage
+            .serialized_read(|| {
+                scan(1, "running");
+                Ok(())
+            })
+            .await
+            .unwrap();
+        service.storage.close().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn index_queue_observation_preserves_its_point_across_claim_and_cancellation() {
         let (dir, service, binding) = fixture("queue-observation-history", "").await;
         let empty = service.storage.sequence().unwrap();
@@ -2840,7 +2882,8 @@ impl Service {
                 None => live.clone(),
             };
             let runtime = &live.resolved().config().runtime;
-            let (previous, mut ids) = service.active()?;
+            let mut poll = service.storage.poll_heads();
+            let (previous, mut ids) = Self::decode_active(poll(&active_key())?)?;
             // Claims change individual jobs without changing the active list.
             // Read every head and reuse only facts from the same validated revision.
             let mut summaries = BTreeMap::new();
@@ -2851,7 +2894,8 @@ impl Service {
             let mut rebuild_admitted = false;
             let mut sync_admitted = false;
             for id in &ids {
-                let (key, summary) = admission.take_summary(id, service.job_revision(id)?)?;
+                let revision = poll(&job_key(id))?.ok_or(Error("JOB_NOT_FOUND"))?;
+                let (key, summary) = admission.take_summary(id, revision)?;
                 sync_admitted |= matches!(summary.kind, QueueKind::Sync);
                 rebuild_admitted |= matches!(summary.kind, QueueKind::Rebuild);
                 queued += usize::from(summary.queued);
@@ -2861,6 +2905,7 @@ impl Service {
                 }
                 summaries.insert(key, summary);
             }
+            drop(poll);
             admission.summaries = summaries;
             if service.stopping.load(std::sync::atomic::Ordering::Acquire)
                 || service.storage_reopen_required()
