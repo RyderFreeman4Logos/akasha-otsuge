@@ -3801,7 +3801,7 @@ async fn segmented_keyword_defers_only_unique_rows_on_the_same_snapshot() {
     assert!(cold.tail.is_none());
     // A request wider than the cached first page must still project the full ranking.
     assert_eq!(index.keyword("pine", &own, 3).await.unwrap(), expected);
-    let smaller = index.keyword_page("pine", &own, 2, 1).await.unwrap();
+    let smaller = index.keyword_page("pine", &own, 2, 2).await.unwrap();
     assert_eq!(smaller.rows, expected[..2]);
     assert!(smaller.tail.is_none());
     let wrapper = index.table.dataset().unwrap();
@@ -3820,6 +3820,13 @@ async fn segmented_keyword_defers_only_unique_rows_on_the_same_snapshot() {
                 .collect(),
         )
     };
+    // The smaller ranking already has both pages cached.
+    let narrow = index.keyword_page("pine", &own, 2, 1).await.unwrap();
+    assert_eq!(narrow.rows, expected[..1]);
+    assert_eq!(
+        narrow.tail.unwrap().project().await.unwrap(),
+        expected[1..2]
+    );
     let warm = index.keyword_page("pine", &own, 3, 1).await.unwrap();
     assert_eq!(warm.rows, expected[..1]);
     #[cfg(target_os = "linux")]

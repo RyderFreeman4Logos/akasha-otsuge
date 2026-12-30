@@ -266,6 +266,9 @@ pub(crate) struct RemainingRows {
 
 impl RemainingRows {
     pub(crate) async fn project(self) -> Result<Vec<(String, u64)>> {
+        if self.ranking.prefix.len() == self.ranking.ids.len() {
+            return Ok(self.ranking.prefix[self.offset..].to_vec());
+        }
         let ids = &self.ranking.ids[self.offset..];
         project(&self.dataset, ids, ids.len()).await
     }

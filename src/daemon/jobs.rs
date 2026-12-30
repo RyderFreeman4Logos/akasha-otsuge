@@ -1366,6 +1366,8 @@ mod tests {
 
     #[tokio::test]
     async fn unrelated_notification_tail_replays_after_reopen_with_bounded_cursor_writes() {
+        use crate::storage::crash_tests::TRANSACTION_BEGINS;
+
         let (directory, mut service, _) = fixture("notification-tail", "").await;
         let cursor = RecordKey {
             kind: RecordKind::State,
@@ -1401,10 +1403,19 @@ mod tests {
                 .await
                 .unwrap();
             last_source = committed.commit_seq;
-            service
-                .advance_notifications(&mut scan, &mut None, true)
-                .await
-                .unwrap();
+            TRANSACTION_BEGINS
+                .scope(Default::default(), async {
+                    service
+                        .advance_notifications(&mut scan, &mut None, true)
+                        .await
+                        .unwrap();
+                    if i == 12 {
+                        // Replay all 13 unrelated commits in one snapshot, then scan inbox keys.
+                        assert_eq!(last_source, first + 13);
+                        assert_eq!(TRANSACTION_BEGINS.with(std::cell::Cell::get), 2);
+                    }
+                })
+                .await;
             assert!(scan >= last_source);
         }
         let writes = (first + 1..=service.storage.sequence().unwrap())
@@ -1597,6 +1608,8 @@ mod tests {
             ),
             "a ninth model fits the item limit but exceeds 128 KiB of queued bytes"
         );
+        // Each existing model was decoded once across all admission scans.
+        assert_eq!(service.admission.lock().await.summary_decodes, 8);
         assert_eq!(service.job("model-8").err().unwrap().0, "JOB_NOT_FOUND");
         assert_eq!(
             service
@@ -1605,8 +1618,11 @@ mod tests {
                 .unwrap()["state"],
             "queued"
         );
+        assert_eq!(service.admission.lock().await.summary_decodes, 8);
         assert!(service.claim("model-0", 0).await.unwrap());
         service.submit_model("model-8".into(), plan).await.unwrap();
+        // Only the new sync and the changed model need fresh validation.
+        assert_eq!(service.admission.lock().await.summary_decodes, 10);
         // Running model work leaves its waiting slot available. Cap counts waiters.
         service
             .submit_retrieval("last".into(), crate::retrieval::Request::Sync)
@@ -1617,6 +1633,31 @@ mod tests {
                 .submit_retrieval("count".into(), crate::retrieval::Request::Sync)
                 .await,
             Err(Error("RESOURCE_BUSY"))
+        ));
+        // A matching sequence alone cannot identify a revision across restores.
+        let mut restored = service.job_revision("model-2").unwrap();
+        restored.content = "{}".into();
+        restored.content_sha256 = hash(restored.content.as_bytes());
+        assert!(
+            service
+                .admission
+                .lock()
+                .await
+                .take_summary("model-2", restored)
+                .is_err()
+        );
+        // A changed, invalid row still fails validation before the queue cap.
+        let (revision, mut job) = service.job("model-1").unwrap();
+        job.attempt = MAX_ATTEMPTS + 1;
+        service
+            .save_job(&job, Some(revision), vec![])
+            .await
+            .unwrap();
+        assert!(matches!(
+            service
+                .submit_retrieval("count".into(), crate::retrieval::Request::Sync)
+                .await,
+            Err(Error("JOB_CORRUPT"))
         ));
         service.storage.close().await.unwrap();
     }
@@ -2257,6 +2298,55 @@ pub(super) struct JobAdmission {
     kinds: Arc<MixedQueue>,
     turns: CaptureTurns,
     capture_since_scan: bool,
+    // Only the last admission scan (at most MAX_ACTIVE validated revisions).
+    summaries: BTreeMap<String, AdmissionSummary>,
+    #[cfg(test)]
+    summary_decodes: usize,
+}
+
+struct AdmissionSummary {
+    commit_seq: u64,
+    content_sha256: String,
+    kind: QueueKind,
+    queued: bool,
+    reserved_bytes: usize,
+}
+
+impl JobAdmission {
+    fn take_summary(
+        &mut self,
+        id: &str,
+        revision: crate::storage::Revision,
+    ) -> Result<(String, AdmissionSummary)> {
+        if let Some((key, cached)) = self.summaries.remove_entry(id)
+            && cached.commit_seq == revision.commit_seq
+            && cached.content_sha256 == revision.content_sha256
+        {
+            return Ok((key, cached));
+        }
+        #[cfg(test)]
+        {
+            self.summary_decodes += 1;
+        }
+        let job = Service::decode_job(id, &revision)?;
+        let summary = AdmissionSummary {
+            commit_seq: revision.commit_seq,
+            content_sha256: revision.content_sha256,
+            kind: job.queue_kind(),
+            queued: job.state == "queued",
+            reserved_bytes: job.queue_reservation(revision.content.len()),
+        };
+        Ok((job.id, summary))
+    }
+}
+
+#[derive(Clone, Copy)]
+enum QueueKind {
+    Capture,
+    Search,
+    Sync,
+    Rebuild,
+    Other,
 }
 
 #[derive(Clone, Default)]
@@ -2266,11 +2356,15 @@ struct MixedQueue {
 }
 
 impl MixedQueue {
-    fn observe(&mut self, job: &Job) {
-        if job.binding.is_some() {
-            self.captures.insert(job.id.clone());
-        } else if job.is_search() {
-            self.searches.insert(job.id.clone());
+    fn observe(&mut self, id: &str, kind: QueueKind) {
+        match kind {
+            QueueKind::Capture => {
+                self.captures.insert(id.to_owned());
+            }
+            QueueKind::Search => {
+                self.searches.insert(id.to_owned());
+            }
+            _ => {}
         }
     }
 
@@ -2382,11 +2476,18 @@ impl Job {
         }
     }
 
+    fn queue_kind(&self) -> QueueKind {
+        match self.retrieval_plan {
+            Some(crate::retrieval::Request::Search { .. }) => QueueKind::Search,
+            Some(crate::retrieval::Request::Sync) => QueueKind::Sync,
+            Some(crate::retrieval::Request::Rebuild) => QueueKind::Rebuild,
+            None if self.binding.is_some() => QueueKind::Capture,
+            None => QueueKind::Other,
+        }
+    }
+
     fn is_search(&self) -> bool {
-        matches!(
-            self.retrieval_plan,
-            Some(crate::retrieval::Request::Search { .. })
-        )
+        matches!(self.queue_kind(), QueueKind::Search)
     }
 
     fn can_requeue(&self) -> bool {
@@ -2458,18 +2559,20 @@ impl Service {
     }
 
     fn job(&self, id: &str) -> Result<(u64, Job)> {
-        let (seq, job, _) = self.job_with_size(id)?;
-        Ok((seq, job))
+        let revision = self.job_revision(id)?;
+        Ok((revision.commit_seq, Self::decode_job(id, &revision)?))
     }
 
-    fn job_with_size(&self, id: &str) -> Result<(u64, Job, usize)> {
+    fn job_revision(&self, id: &str) -> Result<crate::storage::Revision> {
         if !ipc::identifier(id) {
             return Err(Error("INVALID_REQUEST"));
         }
-        let revision = self
-            .storage
+        self.storage
             .current_for_poll(&job_key(id))?
-            .ok_or(Error("JOB_NOT_FOUND"))?;
+            .ok_or(Error("JOB_NOT_FOUND"))
+    }
+
+    fn decode_job(id: &str, revision: &crate::storage::Revision) -> Result<Job> {
         let job: Job = serde_json::from_str(&revision.content)?;
         if job.schema_version != 1
             || job.id != id
@@ -2515,8 +2618,9 @@ impl Service {
         {
             return Err(Error("JOB_CORRUPT"));
         }
-        Ok((revision.commit_seq, job, revision.content.len()))
+        Ok(job)
     }
+
     fn active(&self) -> Result<(Option<u64>, Vec<String>)> {
         Self::decode_active(self.storage.current_for_poll(&active_key())?)
     }
@@ -2534,16 +2638,22 @@ impl Service {
         }
         Ok((Some(revision.commit_seq), ids))
     }
-    async fn save_job(
+    async fn save_job(&self, job: &Job, previous: Option<u64>, changes: Vec<Change>) -> Result<()> {
+        self.save_encoded_job(job, previous, changes, serde_json::to_string(job)?)
+            .await
+    }
+
+    async fn save_encoded_job(
         &self,
         job: &Job,
         previous: Option<u64>,
         mut changes: Vec<Change>,
+        content: String,
     ) -> Result<()> {
         changes.push(Change {
             key: job_key(&job.id),
             expected_revision: previous,
-            content: serde_json::to_string(job)?,
+            content,
         });
         let request = CommitRequest {
             request_id: format!("job/{}/{}", hash(job.id.as_bytes()), previous.unwrap_or(0)),
@@ -2712,8 +2822,8 @@ impl Service {
             } else {
                 hash(&serde_json::to_vec(&(&binding, &path))?)
             };
-            if service.storage.current(&job_key(&id))?.is_some() {
-                let (_, job) = service.job(&id)?;
+            if let Some(revision) = service.storage.current(&job_key(&id))? {
+                let job = Self::decode_job(&id, &revision)?;
                 if job.request_sha256 != fingerprint {
                     return Err(Error("IDEMPOTENCY_CONFLICT"));
                 }
@@ -2731,8 +2841,9 @@ impl Service {
             };
             let runtime = &live.resolved().config().runtime;
             let (previous, mut ids) = service.active()?;
-            // The admission scan already reads every active job. Only retain kinds
-            // while captures are present. Claims still read the current durable row.
+            // Claims change individual jobs without changing the active list.
+            // Read every head and reuse only facts from the same validated revision.
+            let mut summaries = BTreeMap::new();
             let mixed = binding.is_some() || !admission.kinds.captures.is_empty();
             let mut kinds = MixedQueue::default();
             let mut queued = 0;
@@ -2740,19 +2851,17 @@ impl Service {
             let mut rebuild_admitted = false;
             let mut sync_admitted = false;
             for id in &ids {
-                let (_, job, content_bytes) = service.job_with_size(id)?;
-                sync_admitted |=
-                    matches!(job.retrieval_plan, Some(crate::retrieval::Request::Sync));
-                rebuild_admitted |=
-                    matches!(job.retrieval_plan, Some(crate::retrieval::Request::Rebuild));
-                if job.state == "queued" {
-                    queued += 1;
-                }
-                reserved_bytes += job.queue_reservation(content_bytes);
+                let (key, summary) = admission.take_summary(id, service.job_revision(id)?)?;
+                sync_admitted |= matches!(summary.kind, QueueKind::Sync);
+                rebuild_admitted |= matches!(summary.kind, QueueKind::Rebuild);
+                queued += usize::from(summary.queued);
+                reserved_bytes += summary.reserved_bytes;
                 if mixed {
-                    kinds.observe(&job);
+                    kinds.observe(id, summary.kind);
                 }
+                summaries.insert(key, summary);
             }
+            admission.summaries = summaries;
             if service.stopping.load(std::sync::atomic::Ordering::Acquire)
                 || service.storage_reopen_required()
                 || runtime.paused
@@ -2909,15 +3018,15 @@ impl Service {
             };
             let byte_limit = (runtime.memory_budget_mib as usize * (1024 * 1024 / 64))
                 .max(MAX_RECORD_CONTENT_BYTES);
-            if reserved_bytes + job.queue_reservation(serde_json::to_vec(&job)?.len()) > byte_limit
-            {
+            let content = serde_json::to_string(&job)?;
+            if reserved_bytes + job.queue_reservation(content.len()) > byte_limit {
                 return Err(Error("RESOURCE_BUSY"));
             }
             // A busy serial worker already wakes the scheduler on completion.
             let wake_scheduler = runtime.max_concurrent_jobs > 1 || ids.len() == queued;
             ids.push(id);
             service
-                .save_job(
+                .save_encoded_job(
                     &job,
                     None,
                     vec![Change {
@@ -2925,11 +3034,12 @@ impl Service {
                         expected_revision: previous,
                         content: serde_json::to_string(&ids)?,
                     }],
+                    content,
                 )
                 .await?;
             if mixed {
                 admission.capture_since_scan |= job.binding.is_some();
-                kinds.observe(&job);
+                kinds.observe(&job.id, job.queue_kind());
                 admission.kinds = if kinds.captures.is_empty() {
                     Arc::default()
                 } else {
@@ -3228,7 +3338,7 @@ impl Service {
                 job.lease_until_ms = None;
                 self.save_job(&job, Some(revision), vec![]).await?;
             }
-            kinds.observe(&job);
+            kinds.observe(&job.id, job.queue_kind());
         }
         // Same-process storage reopen carries turns across a budget change.
         admission.turns.retain(|id, _| kinds.searches.contains(id));
@@ -3276,6 +3386,7 @@ impl Service {
             kinds,
             turns,
             capture_since_scan,
+            ..
         } = &mut *admission;
         let mut row = self.local_job(&ids[index])?;
         let now = ipc::now_ms()?;
