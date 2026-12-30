@@ -3,6 +3,7 @@
 import argparse
 import collections
 import contextlib
+import ctypes
 import hashlib
 import itertools
 import json
@@ -19,6 +20,7 @@ import time
 from download import available_bytes, publish, verify
 from precomputed import Lookup, server
 from prepare_corpus import records, vector_fingerprint
+import prepare_vectors
 
 MIB = 1024**2
 RESERVE = 30 * 1024**3
@@ -245,6 +247,8 @@ def audit_native(auditor, data, mode):
 
 
 def copy_seed(seed, data):
+    if os.path.lexists(data):
+        raise FileExistsError(data)
     block = os.statvfs(data.parent).f_frsize
     required = 0
     for path in seed.rglob("*"):
@@ -252,13 +256,26 @@ def copy_seed(seed, data):
             info = path.stat()
             required += max(info.st_blocks * 512, (info.st_size + block - 1) // block * block)
     headroom(data.parent, admission_bytes=required)
-    # Allocate separate data extents. Evict only this trial's copied seed from the file cache.
-    subprocess.run(["cp", "--reflink=never", "-a", seed, data], check=True)
-    for path in data.rglob("*"):
-        if path.is_file():
-            with path.open("rb") as stream:
-                os.fsync(stream.fileno())
-                os.posix_fadvise(stream.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
+    with prepare_vectors.defer_termination(cli=__name__ == "__main__") as check:
+        with tempfile.TemporaryDirectory(dir=data.parent, prefix=".seed-") as tmp:
+            check()
+            partial = pathlib.Path(tmp) / data.name
+            # Allocate separate extents and evict only this trial's copied files.
+            subprocess.run(["cp", "--reflink=never", "-a", seed, partial], check=True)
+            for path in partial.rglob("*"):
+                check()
+                if not path.is_symlink() and path.is_file():
+                    with path.open("rb") as stream:
+                        os.fsync(stream.fileno())
+                        os.posix_fadvise(stream.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
+            check()
+            # Linux RENAME_NOREPLACE also protects an empty directory created during the copy.
+            libc = ctypes.CDLL(None, use_errno=True)
+            if libc.renameat2(-100, os.fsencode(partial), -100, os.fsencode(data), 1):
+                code = ctypes.get_errno()
+                raise OSError(code, os.strerror(code), str(data))
+        # After publication the complete copy belongs to the trial.
+        check()
 
 
 def run_arm(args, label, binary, httpd, lookup, expected, text_bytes, witnesses):
@@ -405,7 +422,7 @@ def main():
     publish(args.output / "admission.json", {"rows": args.rows, "first": args.first, "started_unix_s": time.time(),
             "binaries": {k: sha(getattr(args, k)) for k in ("baseline", "candidate", "seeder", "auditor")},
             "scripts": {p.name: sha(p) for p in map(pathlib.Path, (__file__, Lookup.__init__.__code__.co_filename,
-                                                                records.__code__.co_filename,
+                                                                records.__code__.co_filename, prepare_vectors.__file__,
                                                                 verify.__code__.co_filename,
                                                                 available_bytes.__code__.co_filename))}})
     manifest, pairs, text_bytes, witnesses = prepare(args)
