@@ -9,6 +9,8 @@ python3 -B scripts/evaluation/build_reference.py \
     --output "$OBSERVERS" --target-dir "$CARGO_TARGET_DIR"
 ```
 
+On SIGTERM the builder lets the current child or file operation finish, then tries to remove its staging directory and roll back incomplete publications. It keeps the Cargo cache and any fully published set. If cleanup fails, inspect the reported files. Allow time for cleanup before sending SIGKILL. Use a new output directory on retry.
+
 ## Replay one release candidate
 
 Select the full SHA of the release candidate once. The builder reads its library and observers from that commit. The commands below reuse the same product SHA, Codex installation and private receipt directory. Set `PRIVATE_SCRATCH` to an existing directory with room for one disposable store. `OBSERVERS` must be a new directory. Each model arm has its own immutable receipt. A resumed campaign checks those receipts and stops on an unresolved in-progress turn. It never resubmits that turn.

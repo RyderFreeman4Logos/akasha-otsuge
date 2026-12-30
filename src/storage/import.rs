@@ -299,6 +299,7 @@ impl Storage {
         Ok(Self {
             tree: Self::open_tree(config, root)?,
             writer: Default::default(),
+            read_state: Default::default(),
             root: root.path(),
             budget_mib: config.config().runtime.memory_budget_mib,
         })
