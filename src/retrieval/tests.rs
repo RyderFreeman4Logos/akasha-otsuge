@@ -2294,7 +2294,7 @@ async fn excluded_vector_revisions_preserve_only_unchanged_rankings() {
     assert_eq!(search().await, hits);
     assert_eq!(
         index.projections.load(std::sync::atomic::Ordering::Relaxed),
-        1
+        0
     );
 
     // A stale native write can be in either the indexed prefix or an unindexed tail.
@@ -2307,6 +2307,27 @@ async fn excluded_vector_revisions_preserve_only_unchanged_rankings() {
     assert_eq!(advance(tail).await, 1);
     assert!(!Arc::ptr_eq(&pending, &current().await));
     assert_eq!(search().await, [("keep".into(), 1)]);
+
+    // A synthetic native ID larger than the entire page allowance forces a physical read.
+    let oversized = "x".repeat(1 << 16);
+    table.add(rows(&[&oversized])).execute().await.unwrap();
+    let expected = search().await;
+    assert!(expected.iter().any(|(id, _)| id == &oversized));
+    let projections = || index.projections.load(std::sync::atomic::Ordering::Relaxed);
+    let stopped = index
+        .search(&[1.0, 0.0], &beta, 8, || {
+            if projections() > 0 {
+                Err(error("CANCELLED"))
+            } else {
+                Ok(())
+            }
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(stopped.code, "CANCELLED");
+    assert_eq!(projections(), 1);
+    assert_eq!(search().await, expected);
+    assert_eq!(projections(), 2);
     store.close().await.unwrap();
 }
 
@@ -2436,9 +2457,11 @@ async fn constrained_wide_ann_routes_only_fully_indexed_sparse_scopes() {
         }
         let projections = || index.projections.load(std::sync::atomic::Ordering::Relaxed);
         assert_eq!(projections(), 0);
+        let calls = std::cell::Cell::new(0);
         let stopped = index
             .search(&query, &scope(), 8, || {
-                if projections() > 0 {
+                calls.set(calls.get() + 1);
+                if calls.get() == 5 {
                     Err(error("CANCELLED"))
                 } else {
                     Ok(())
@@ -2447,7 +2470,7 @@ async fn constrained_wide_ann_routes_only_fully_indexed_sparse_scopes() {
             .await
             .unwrap_err();
         assert_eq!(stopped.code, "CANCELLED");
-        assert_eq!(projections(), 1);
+        assert_eq!(projections(), 0);
         table.add(batch(ROWS..ROWS + 1)).execute().await.unwrap();
         let scans = || {
             index
@@ -2470,6 +2493,18 @@ async fn constrained_wide_ann_routes_only_fully_indexed_sparse_scopes() {
         );
         // Both the ordinary scan and the grouped scan cache the final snapshot ranking.
         current.session().file_metadata_cache().clear().await;
+        #[cfg(target_os = "linux")]
+        let reads = {
+            let data =
+                f.0.join("data/search")
+                    .join(format!("{}.lance/data", table.name()));
+            reader_counts(
+                current
+                    .iter_fragments()
+                    .map(|fragment| data.join(&fragment.files[0].path))
+                    .collect(),
+            )
+        };
         for _ in 0..2 {
             assert_eq!(scans(), before_append_read + usize::from(budget == 2048));
             assert_eq!(
@@ -2478,11 +2513,9 @@ async fn constrained_wide_ann_routes_only_fully_indexed_sparse_scopes() {
             );
         }
         assert_eq!(scans(), before_append_read + usize::from(budget == 2048));
-        assert_eq!(
-            projections(),
-            3,
-            "both repeated reads must reproject the winners"
-        );
+        assert_eq!(projections(), 0);
+        #[cfg(target_os = "linux")]
+        assert_eq!(reads(), (0, 0, current.count_fragments()));
         assert!(
             vector::segments::search(&old, &query, &filter, 8, &mut Vec::new(), &|| Ok(()))
                 .await
@@ -2614,7 +2647,7 @@ async fn segmented_ann_preserves_unindexed_rows_and_snapshot_during_native_updat
             vector
                 .projections
                 .load(std::sync::atomic::Ordering::Relaxed),
-            1
+            0
         );
     }
     for wave in 1..9 {
@@ -2714,7 +2747,7 @@ async fn segmented_ann_preserves_unindexed_rows_and_snapshot_during_native_updat
     assert_eq!(native_hits, hits(294, &[]));
     assert_eq!(scans(), 1, "ample budget should dispatch the ordinary scan");
     assert_eq!(run(query, scope(), 8).await, native_hits);
-    assert_eq!(scans(), 1, "a warm lookup should only project rows");
+    assert_eq!(scans(), 1, "a warm lookup must reuse the ranking");
     assert_eq!(run(query, scope(), 3).await, native_hits[..3]);
     let alternate = [0., 1.];
     let first_eight = (0..16)
@@ -2729,7 +2762,7 @@ async fn segmented_ann_preserves_unindexed_rows_and_snapshot_during_native_updat
         .collect::<Vec<_>>();
     assert_eq!(run(query, other, 8).await, others);
     assert_eq!(scans(), 4);
-    // Refuse after lookup, after a projection, after execute and after the first batch.
+    // Refuse after lookup, after a cache hit, after execute and after the first batch.
     for (limit, stop, expected) in [(8, 4, 4), (7, 4, 4), (8, 5, 4), (7, 5, 5), (7, 6, 6)] {
         let calls = std::cell::Cell::new(0);
         let denied = old_generation

@@ -147,8 +147,14 @@ revisions only on the same Lance snapshot and only when the cached page
 covers the request. Each candidate still goes through current authority
 checks. To fill a short page, search rechecks permission and reads the rest
 from the same snapshot. A cache hit or an unvisited tail can delay detection
-of file damage until a later read. Vector searches always read the IDs and
-revisions from the snapshot.
+of file damage until a later read.
+
+Vector rankings can reuse the same two physical columns within that budget
+when the entire ranking fits. The Lance snapshot, scope filter, limit and
+query vector must match. An oversized ranking keeps only row addresses and
+rereads the columns on each hit. Reuse can delay detection of damaged files.
+Search rechecks authorization before returning, and the daemon still
+validates candidates against current authority.
 
 Stale physical rows cannot make retired or corrected records current.
 Publication rechecks the selected

@@ -685,7 +685,7 @@ impl VectorIndex {
         limit: usize,
         authorize: impl Fn() -> Result<()>,
     ) -> Result<Vec<(String, u64)>> {
-        use super::ranking::{Ranking, RankingKey, project};
+        use super::ranking::{Ranking, RankingKey, bounded_prefix, project};
         use sha2::{Digest, Sha256};
 
         let filter = format!("scope = '{}'", hash(&serde_json::to_vec(scope)?));
@@ -730,10 +730,15 @@ impl VectorIndex {
         if let Some(hit) = cached
             && hit.snapshot.ptr_eq(&snapshot)
         {
-            let result = project(&dataset, &hit.ids, limit).await;
-            #[cfg(test)]
-            self.projections
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let result = if hit.prefix.len() == hit.ids.len() {
+                Ok(hit.prefix.to_vec())
+            } else {
+                let rows = project(&dataset, &hit.ids, limit).await;
+                #[cfg(test)]
+                self.projections
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                rows
+            };
             authorize()?;
             return result;
         }
@@ -764,7 +769,11 @@ impl VectorIndex {
                     Arc::new(Ranking {
                         snapshot,
                         ids: ids.into_boxed_slice(),
-                        prefix: Box::default(),
+                        prefix: bounded_prefix(
+                            &result,
+                            result.len(),
+                            cache.capacity_bytes().unwrap_or(0) / 32,
+                        ),
                     }),
                 )
                 .await;

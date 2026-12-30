@@ -21,7 +21,7 @@ impl CacheKey for RankingKey {
 pub(super) struct Ranking {
     pub(super) snapshot: std::sync::Weak<Dataset>,
     pub(super) ids: Box<[u64]>,
-    // The first lexical page's physical columns, before any authority checks.
+    // Physical ID and revision columns, before any authority checks.
     pub(super) prefix: Box<[(String, u64)]>,
 }
 
