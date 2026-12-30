@@ -403,6 +403,8 @@ mod tests {
                     .is_none()
             );
             assert!(matches!(blocked, ScanWait::Rescan));
+            assert!(!service.should_scan_jobs(owned.len(), false, &blocked));
+            assert!(service.should_scan_jobs(owned.len(), true, &blocked));
             assert!(service.job("waiting").unwrap().1.started_at_ms.is_none());
             let mut scan = service.active().unwrap().1;
             service
@@ -467,6 +469,7 @@ mod tests {
                 .is_none()
         );
         assert!(matches!(earlier_waiter, ScanWait::Waiting(_)));
+        assert!(service.should_scan_jobs(full.len(), false, &earlier_waiter));
         let one = BTreeSet::from(["one".into()]);
         assert!(
             service
@@ -654,17 +657,38 @@ mod tests {
 
     #[tokio::test]
     async fn a_busy_serial_worker_still_expires_queued_jobs() {
-        let (_fixture, service, _) =
-            fixture("serial-expiry", "[runtime]\nmax_concurrent_jobs=1\n").await;
+        assert_queue_expiry("serial-expiry", &["busy"], &[]).await;
+    }
+
+    #[tokio::test]
+    async fn a_deadline_sweep_visits_the_tail_after_a_rescan() {
+        // The first waiter fills ScanWait::Waiting, the second forces Rescan.
+        assert_queue_expiry("rescan-expiry", &["one", "two"], &["first", "second"]).await;
+    }
+
+    async fn assert_queue_expiry(name: &str, busy: &[&str], ahead: &[&str]) {
+        let config = format!("[runtime]\nmax_concurrent_jobs={}\n", busy.len());
+        let (_fixture, service, _) = fixture(name, &config).await;
         let builder = service.index_builder.lock().await;
-        service
-            .submit_retrieval("busy".into(), crate::retrieval::Request::Sync)
-            .await
-            .unwrap();
+        for &id in busy {
+            service
+                .submit_retrieval(id.into(), crate::retrieval::Request::Sync)
+                .await
+                .unwrap();
+        }
         let scheduler = tokio::spawn(service.clone().jobs());
         tokio::time::timeout(Duration::from_secs(5), async {
-            while service.job("busy").unwrap().1.state != "running" {
+            while busy
+                .iter()
+                .any(|id| service.job(id).unwrap().1.state != "running")
+            {
                 tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            for &id in ahead {
+                service
+                    .submit_retrieval(id.into(), crate::retrieval::Request::Sync)
+                    .await
+                    .unwrap();
             }
             service
                 .submit_retrieval("waiting".into(), crate::retrieval::Request::Sync)
@@ -684,13 +708,19 @@ mod tests {
             }
         })
         .await
-        .expect("queued job did not expire while the only slot was occupied");
+        .expect("queued job did not expire while all slots were occupied");
         let waiting = service.job("waiting").unwrap().1;
         assert_eq!(waiting.error.as_deref(), Some("QUEUE_TIMEOUT"));
         assert_eq!(waiting.attempt, 0);
         assert!(waiting.started_at_ms.is_none());
-        assert_eq!(service.job("busy").unwrap().1.state, "running");
-        service.cancel_job("busy".into()).await.unwrap();
+        for &id in ahead {
+            assert_eq!(service.job(id).unwrap().1.state, "queued");
+            service.cancel_job(id.into()).await.unwrap();
+        }
+        for &id in busy {
+            assert_eq!(service.job(id).unwrap().1.state, "running");
+            service.cancel_job(id.into()).await.unwrap();
+        }
         drop(builder);
         service
             .stopping
@@ -724,9 +754,9 @@ mod tests {
             .unwrap();
         assert!(service.claim("running", 0).await.unwrap());
         let owned = BTreeSet::from(["running".into()]);
-        assert!(!service.should_scan_jobs(owned.len(), false));
-        assert!(service.should_scan_jobs(owned.len(), true));
-        assert!(service.should_scan_jobs(0, false));
+        assert!(!service.should_scan_jobs(owned.len(), false, &ScanWait::Clear));
+        assert!(service.should_scan_jobs(owned.len(), true, &ScanWait::Clear));
+        assert!(service.should_scan_jobs(0, false, &ScanWait::Clear));
         let mut ids = service.active().unwrap().1;
         let mut earlier = ScanWait::Clear;
         assert!(
@@ -743,7 +773,7 @@ mod tests {
         );
         std::fs::write(&service.config_path, candidate).unwrap();
         assert_eq!(service.reload().await.unwrap()["status"], "applied");
-        assert!(service.should_scan_jobs(owned.len(), false));
+        assert!(service.should_scan_jobs(owned.len(), false, &earlier));
 
         assert!(
             service
@@ -3624,7 +3654,11 @@ impl Service {
             }
         }
     }
-    fn should_scan_jobs(&self, running: usize, sweep: bool) -> bool {
+    fn should_scan_jobs(&self, running: usize, sweep: bool, earlier: &ScanWait) -> bool {
+        // No later job can start on this scan. Deadline sweeps must still visit the tail.
+        if matches!(earlier, ScanWait::Rescan) {
+            return sweep;
+        }
         // A busy single slot cannot claim or reserve a turn. Still expire queued jobs on each tick.
         running == 0
             || sweep
@@ -3699,7 +3733,7 @@ impl Service {
                         self.scheduler_wake.notify_one();
                         result?;
                     }
-                    if !self.should_scan_jobs(owned.len(), check_deadlines) {
+                    if !self.should_scan_jobs(owned.len(), check_deadlines, &earlier_waiter) {
                         break;
                     }
                     if let Some((id, maintenance)) = self.claim_next(&mut ids, index, &owned, &mut earlier_waiter).await? {
