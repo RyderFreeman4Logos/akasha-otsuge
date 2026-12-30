@@ -23,6 +23,7 @@ use surrealkv::{
     CompressionType, Durability, Options, Transaction, VLogChecksumLevel, WalRecoveryMode,
 };
 use tokio::sync::Mutex;
+use zstd::zstd_safe;
 
 use crate::config::ResolvedConfig;
 
@@ -285,11 +286,23 @@ fn record<T: DeserializeOwned>(tx: &Transaction, key: &[u8]) -> Result<Option<T>
         .transpose()
 }
 
+fn decompress_revision(compressed: &[u8]) -> Result<Vec<u8>> {
+    // The advertised length covers only the first frame of a concatenated stream.
+    let capacity = match zstd_safe::get_frame_content_size(compressed) {
+        Ok(Some(size))
+            if zstd_safe::find_frame_compressed_size(compressed) == Ok(compressed.len()) =>
+        {
+            size.min(MIB as u64) as usize
+        }
+        _ => MIB,
+    };
+    zstd::bulk::decompress(compressed, capacity).map_err(|_| StorageError::new("STORAGE_CORRUPT"))
+}
+
 fn read_revision(tx: &Transaction, key: &RecordKey, seq: u64) -> Result<Option<Revision>> {
     tx.get(key.revision(seq).as_bytes())?
         .map(|compressed| {
-            let bytes = zstd::bulk::decompress(&compressed, MIB)
-                .map_err(|_| StorageError::new("STORAGE_CORRUPT"))?;
+            let bytes = decompress_revision(&compressed)?;
             let revision: Revision = serde_json::from_slice(&bytes)?;
             if revision.key != *key
                 || revision.commit_seq != seq

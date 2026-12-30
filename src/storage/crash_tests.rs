@@ -645,6 +645,32 @@ fn commit_replaces_legacy_counter_history_and_preserves_active_readers() {
     });
 }
 
+#[test]
+fn revision_buffers_use_single_frame_sizes_and_preserve_the_decode_limit() {
+    let frame = zstd::bulk::compress(b"ab", 1).unwrap();
+    let bytes = decompress_revision(&frame).unwrap();
+    assert_eq!(bytes, b"ab");
+    assert_eq!(bytes.capacity(), bytes.len());
+
+    let stream = zstd::stream::encode_all(&b"cd"[..], 1).unwrap();
+    assert_eq!(zstd_safe::get_frame_content_size(&stream).unwrap(), None);
+    assert_eq!(decompress_revision(&stream).unwrap(), b"cd");
+    assert_eq!(
+        decompress_revision(&[&frame[..], &stream].concat()).unwrap(),
+        b"abcd"
+    );
+
+    let full = zstd::bulk::compress(&vec![0; MIB], 1).unwrap();
+    assert_eq!(decompress_revision(&full).unwrap().len(), MIB);
+    let oversized = zstd::bulk::compress(&vec![0; MIB + 1], 1).unwrap();
+    for invalid in [&oversized[..], &frame[..frame.len() - 1]] {
+        assert_eq!(
+            decompress_revision(invalid).unwrap_err().code,
+            "STORAGE_CORRUPT"
+        );
+    }
+}
+
 #[tokio::test]
 async fn read_point_bounds_revision_and_clock_to_the_same_snapshot() {
     let root = std::env::temp_dir().join(format!("akasha-point-clock-{}", std::process::id()));
