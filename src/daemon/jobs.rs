@@ -1833,17 +1833,22 @@ mod tests {
                 assert_eq!(TRANSACTION_BEGINS.with(std::cell::Cell::get), expected);
             });
         };
-        service
-            .storage
-            .serialized_read(|| {
-                scan(1, "queued");
-                Ok(())
-            })
-            .await
-            .unwrap();
-        scan(2, "queued");
-        scan(0, "queued");
+        // Busy scans check both heads in one snapshot. Only idle scans fill the cache.
+        for (busy_hits, idle_begins) in [(0, 2), (2, 0)] {
+            let hits = service.storage.head_hits().await;
+            service
+                .storage
+                .serialized_read(|| {
+                    scan(1, "queued");
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            assert_eq!(service.storage.head_hits().await, hits + busy_hits);
+            scan(idle_begins, "queued");
+        }
         assert!(service.claim(id, 0).await.unwrap());
+        let hits = service.storage.head_hits().await;
         service
             .storage
             .serialized_read(|| {
@@ -1852,6 +1857,9 @@ mod tests {
             })
             .await
             .unwrap();
+        // Claim changed only the job. Its new revision must still be cold.
+        assert_eq!(service.storage.head_hits().await, hits + 1);
+        scan(1, "running");
         service.storage.close().await.unwrap();
     }
 

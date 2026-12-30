@@ -4,6 +4,7 @@ use super::{
 };
 use std::collections::BTreeMap;
 use surrealkv::{LSMIterator, Transaction};
+use tokio::sync::MutexGuard;
 
 #[derive(Default)]
 pub(crate) struct ReadState {
@@ -361,14 +362,28 @@ impl RecordKey {
 impl Storage {
     #[cfg(test)]
     pub(crate) async fn head_hits(&self) -> usize {
-        self.writer.lock().await.head_hits
+        self.read_state.lock().await.head_hits
     }
 
-    fn try_poll_state(&self) -> Option<tokio::sync::MutexGuard<'_, ReadState>> {
-        self.writer
-            .try_lock()
-            .ok()
-            .filter(|_| self.tree.can_cache_poll())
+    fn try_poll_state(&self) -> Option<(MutexGuard<'_, ()>, MutexGuard<'_, ReadState>)> {
+        let lease = self.writer.try_lock().ok()?;
+        let state = self.read_state.try_lock().ok()?;
+        self.tree.can_cache_poll().then_some((lease, state))
+    }
+
+    fn busy_head(
+        &self,
+        read: &super::RevisionSnapshot,
+        key: &RecordKey,
+    ) -> Result<Option<Revision>> {
+        let seq = read.head_seq(key)?;
+        if seq != 0
+            && let Ok(mut state) = self.read_state.try_lock()
+            && let Some(row) = state.cached_revision(key, seq)
+        {
+            return Ok(Some(row));
+        }
+        Self::current_in(&read.0, key, seq)
     }
 
     pub(crate) fn current_for_poll(&self, key: &RecordKey) -> Result<Option<Revision>> {
@@ -381,12 +396,12 @@ impl Storage {
         let mut snapshot: Option<super::RevisionSnapshot> = None;
         move |key| {
             let before = {
-                let Some(mut state) = self.try_poll_state() else {
-                    return match &mut snapshot {
+                let Some((_lease, mut state)) = self.try_poll_state() else {
+                    let read = match &mut snapshot {
                         Some(read) => read,
                         None => snapshot.insert(self.revision_snapshot()?),
-                    }
-                    .current(key);
+                    };
+                    return self.busy_head(read, key);
                 };
                 snapshot = None;
                 if let Some(row) = state.cached_head(key, None) {
@@ -397,7 +412,7 @@ impl Storage {
             // A cold read must not hold up writers. Only cache it if no commit intervened.
             let row = self.current(key)?;
             if let Some(row) = &row
-                && let Some(mut state) = self.try_poll_state()
+                && let Some((_lease, mut state)) = self.try_poll_state()
             {
                 let cap = super::head_cache_mib(self.budget_mib()) * super::MIB;
                 state.remember_poll(row, cap, before);
@@ -410,7 +425,8 @@ impl Storage {
         &self,
         read: impl FnOnce(CurrentRead<'_>) -> Result<T>,
     ) -> Result<T> {
-        let mut state = self.writer.lock().await;
+        let _writer = self.writer.lock().await;
+        let mut state = self.read_state.lock().await;
         // Do not populate a head before an interrupted commit has reconciled.
         self.tree.ready_for_commit()?;
         read(CurrentRead {
@@ -633,6 +649,11 @@ mod tests {
         state.remember(&row, cap);
         assert_eq!(state.heads.len(), 1);
         assert_eq!(state.bytes, cap);
+        assert!(
+            state
+                .cached_revision(&row.key, row.commit_seq + 1)
+                .is_none()
+        );
         state.invalidate(&row.key);
         assert!(state.heads.is_empty());
         assert_eq!(state.bytes, 0);

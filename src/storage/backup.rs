@@ -207,6 +207,7 @@ impl Storage {
         let store = Self {
             tree: Self::open_tree(config, &root)?,
             writer: Default::default(),
+            read_state: Default::default(),
             root: root.path(),
             budget_mib: config.config().runtime.memory_budget_mib,
         };
@@ -221,6 +222,7 @@ impl Storage {
         let store = Self {
             tree: Self::open_tree(config, &store.tree.root)?,
             writer: Default::default(),
+            read_state: Default::default(),
             root: store.root,
             budget_mib: config.config().runtime.memory_budget_mib,
         };

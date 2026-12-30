@@ -225,7 +225,9 @@ impl CommitRequest {
 
 pub struct Storage {
     tree: Arc<PinnedTree>,
-    writer: Arc<Mutex<history::ReadState>>,
+    writer: Arc<Mutex<()>>,
+    // Writers take the lease first. Busy readers may only try the cache by exact revision.
+    read_state: Mutex<ReadState>,
     root: std::path::PathBuf,
     budget_mib: u32,
 }
@@ -328,9 +330,13 @@ impl RevisionSnapshot {
         read_revision(&self.0, key, seq)
     }
 
-    pub(crate) fn current(&self, key: &RecordKey) -> Result<Option<Revision>> {
+    fn head_seq(&self, key: &RecordKey) -> Result<u64> {
         check_id(&key.id)?;
-        Storage::current_in(&self.0, key, self.0.get(key.head().as_bytes())?)
+        number(self.0.get(key.head().as_bytes())?)
+    }
+
+    pub(crate) fn current(&self, key: &RecordKey) -> Result<Option<Revision>> {
+        Storage::current_in(&self.0, key, self.head_seq(key)?)
     }
 
     pub(crate) fn sequence(&self) -> Result<u64> {
@@ -382,6 +388,7 @@ impl Storage {
                 result => result?,
             },
             writer: Default::default(),
+            read_state: Default::default(),
             root: root.path(),
             budget_mib: config.config().runtime.memory_budget_mib,
         };
@@ -448,9 +455,10 @@ impl Storage {
         &self,
         read: impl FnOnce(Option<&mut ReadState>) -> Result<T>,
     ) -> Result<T> {
-        let mut writer = self.writer.lock().await;
+        let _writer = self.writer.lock().await;
+        let mut state = self.read_state.lock().await;
         // A replay may reconcile an interrupted commit. Preserve the uncached read path.
-        read(self.tree.can_cache_poll().then_some(&mut *writer))
+        read(self.tree.can_cache_poll().then_some(&mut *state))
     }
 
     pub(crate) async fn commit_checked(
@@ -500,7 +508,8 @@ impl Storage {
         use_reserved_space: bool,
         replay_id: Option<&str>,
     ) -> Result<CommitReceipt> {
-        let mut writer = self.writer.clone().lock_owned().await;
+        let writer = self.writer.clone().lock_owned().await;
+        let mut state = self.read_state.lock().await;
         self.tree.ready_for_commit()?;
         let mut early_tx = None;
         let vacant_key = if let Some(id) = replay_id {
@@ -515,7 +524,7 @@ impl Storage {
         } else {
             None
         };
-        let request = match prepare(&mut writer)? {
+        let request = match prepare(&mut state)? {
             CommitPlan::Write(request) => request,
             CommitPlan::Reuse(receipt) => return Ok(receipt),
         };
@@ -537,8 +546,9 @@ impl Storage {
         )?;
         if let Some((last, _)) = pending {
             for revision in &receipt.revisions {
-                writer.invalidate(&revision.key);
+                state.invalidate(&revision.key);
             }
+            drop(state);
             self.publish(tx, last, writer).await?;
         }
         Ok(receipt)
@@ -553,7 +563,8 @@ impl Storage {
         if changes.is_empty() || changes.len() > EVIDENCE_BATCH || config_generation == 0 {
             return Err(StorageError::new("INVALID_STORAGE_REQUEST"));
         }
-        let mut writer = self.writer.clone().lock_owned().await;
+        let writer = self.writer.clone().lock_owned().await;
+        let mut state = self.read_state.lock().await;
         self.tree.ready_for_commit()?;
         let mut tx = self.tree.begin()?;
         let mut pending = None;
@@ -572,7 +583,7 @@ impl Storage {
             }
             check_id(&change.key.id)?;
             let head_key = change.key.head();
-            let head = tx.get_for_update(head_key.as_bytes())?;
+            let head = number(tx.get_for_update(head_key.as_bytes())?)?;
             if let Some(old) = Self::current_in(&tx, &change.key, head)? {
                 if old.content != change.content {
                     return Err(StorageError::new("IMMUTABLE_EVIDENCE"));
@@ -607,8 +618,9 @@ impl Storage {
         }
         if let Some((last, _)) = pending {
             for change in changes {
-                writer.invalidate(&change.key);
+                state.invalidate(&change.key);
             }
+            drop(state);
             self.publish(tx, last, writer).await?;
         }
         Ok(seqs)
@@ -731,7 +743,7 @@ impl Storage {
         &self,
         mut tx: Transaction,
         seq: u64,
-        writer: tokio::sync::OwnedMutexGuard<history::ReadState>,
+        writer: tokio::sync::OwnedMutexGuard<()>,
     ) -> Result<()> {
         // Only live snapshots need older counter values. Historical reads use timestamped record heads.
         tx.replace(SEQUENCE, seq.to_be_bytes().as_slice())?;
@@ -813,15 +825,10 @@ impl Storage {
     pub fn current(&self, key: &RecordKey) -> Result<Option<Revision>> {
         check_id(&key.id)?;
         let tx = self.tree.begin()?;
-        Self::current_in(&tx, key, tx.get(key.head().as_bytes())?)
+        Self::current_in(&tx, key, number(tx.get(key.head().as_bytes())?)?)
     }
 
-    fn current_in(
-        tx: &Transaction,
-        key: &RecordKey,
-        head: Option<Vec<u8>>,
-    ) -> Result<Option<Revision>> {
-        let seq = number(head)?;
+    fn current_in(tx: &Transaction, key: &RecordKey, seq: u64) -> Result<Option<Revision>> {
         if seq == 0 {
             return Ok(None);
         }
