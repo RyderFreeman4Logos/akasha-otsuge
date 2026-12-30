@@ -14,7 +14,7 @@ def encode(value):
 
 async def finish_write(operation):
     # Repeated cancellation must not close a journal underneath its writer.
-    pending = asyncio.create_task(operation)
+    pending = asyncio.ensure_future(operation)
     cancelled = None
     while not pending.done():
         try:
@@ -38,6 +38,7 @@ class Journal:
     def __init__(self, path, *, on_commit=None):
         self.on_commit = on_commit
         self.broken = False
+        self.waiting = None
         self.sequence = 0
         self.previous = "0" * 64
         self.lock = asyncio.Lock()
@@ -63,37 +64,55 @@ class Journal:
             raise BaseExceptionGroup("journal initialization failed", errors)
 
     async def append(self, value):
+        if self.broken:
+            raise JournalError("journal previously failed")
+        # Only group callers already waiting when the writer takes the lock.
+        # Never delay an admission to fill a batch or let it proceed before fsync.
+        if self.waiting is None or len(self.waiting) == 8:
+            batch = self.waiting = [value]
+            self.writer = asyncio.create_task(self._commit(batch))
+        else:
+            self.waiting.append(value)
+        await finish_write(self.writer)
+
+    async def _commit(self, batch):
         async with self.lock:
+            if self.waiting is batch:
+                self.waiting = None
             if self.broken:
                 raise JournalError("journal previously failed")
-            record = dict(sequence=self.sequence + 1, previous_sha256=self.previous, value=value)
-            try:
-                line = encode(record) + b"\n"
-            except Exception as error:
-                raise JournalError(str(error)) from error
-            if len(line) > 4 * 1024**2:
-                raise JournalError("journal record exceeds bound")
+            lines = []
+            previous = self.previous
+            for seq, value in enumerate(batch, self.sequence + 1):
+                record = dict(sequence=seq, previous_sha256=previous, value=value)
+                try:
+                    line = encode(record) + b"\n"
+                except Exception as error:
+                    raise JournalError(str(error)) from error
+                if len(line) > 4 * 1024**2:
+                    raise JournalError("journal record exceeds bound")
+                previous = hashlib.sha256(line).hexdigest()
+                lines.append(line)
 
             def write():
-                remaining = memoryview(line)
-                while remaining:
-                    written = self.file.write(remaining)
-                    if written is None or written <= 0:
-                        raise OSError("short journal write")
-                    remaining = remaining[written:]
+                for line in lines:
+                    remaining = memoryview(line)
+                    while remaining:
+                        written = self.file.write(remaining)
+                        if written is None or written <= 0:
+                            raise OSError("short journal write")
+                        remaining = remaining[written:]
                 os.fsync(self.file.fileno())
 
-            async def commit():
-                await asyncio.to_thread(write)
-                self.sequence += 1
-                self.previous = hashlib.sha256(line).hexdigest()
-                if self.on_commit is not None:
-                    self.on_commit(value)
-
             try:
-                await finish_write(commit())
+                await asyncio.to_thread(write)
+                self.sequence += len(batch)
+                self.previous = previous
+                if self.on_commit is not None:
+                    for value in batch:
+                        self.on_commit(value)
             except Exception as error:
-                # A failed sync can leave a complete but unconfirmed line.
+                # A failed sync can leave complete but unconfirmed lines.
                 self.broken = True
                 raise JournalError(str(error)) from error
 
