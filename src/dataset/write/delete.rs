@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
+use crate::dataset::fragment::FileFragment;
 use crate::dataset::rowids::get_row_id_index;
 use crate::dataset::scanner::ExprFilter;
 use crate::{
@@ -46,49 +47,33 @@ pub struct UncommittedDelete {
     pub num_deleted_rows: u64,
 }
 
-/// Apply deletions to fragments based on a RoaringTreemap of row IDs.
-///
-/// Returns the set of modified fragments and removed fragments, if any.
-async fn apply_deletions(
-    dataset: &Dataset,
+/// Apply row addresses to every matching fragment, including duplicate IDs in legacy manifests.
+pub(super) async fn apply_deletions(
+    dataset: &Arc<Dataset>,
     removed_row_addrs: &RoaringTreemap,
 ) -> Result<(Vec<Fragment>, Vec<u64>)> {
-    let bitmaps = Arc::new(removed_row_addrs.bitmaps().collect::<BTreeMap<_, _>>());
-
-    enum FragmentChange {
-        Unchanged,
-        Modified(Box<Fragment>),
-        Removed(u64),
+    let bitmaps = removed_row_addrs.bitmaps().collect::<BTreeMap<_, _>>();
+    if bitmaps.is_empty() {
+        return Ok((Vec::new(), Vec::new()));
     }
+
+    let fragments = dataset.fragments();
+    let deletions = (0..fragments.len()).filter_map(|i| {
+        let metadata = &fragments[i];
+        let &bitmap = bitmaps.get(&(metadata.id as u32))?;
+        let fragment = FileFragment::new(dataset.clone(), metadata.clone());
+        let id = fragment.id() as u64;
+        Some(async move { (id, fragment.extend_deletions(bitmap).await) })
+    });
+    let mut stream =
+        futures::stream::iter(deletions).buffer_unordered(dataset.object_store.io_parallelism());
 
     let mut updated_fragments = Vec::new();
     let mut removed_fragments = Vec::new();
-
-    let mut stream = futures::stream::iter(dataset.get_fragments())
-        .map(move |fragment| {
-            let bitmaps_ref = bitmaps.clone();
-            async move {
-                let fragment_id = fragment.id();
-                if let Some(bitmap) = bitmaps_ref.get(&(fragment_id as u32)) {
-                    match fragment.extend_deletions(*bitmap).await {
-                        Ok(Some(new_fragment)) => {
-                            Ok(FragmentChange::Modified(Box::new(new_fragment.metadata)))
-                        }
-                        Ok(None) => Ok(FragmentChange::Removed(fragment_id as u64)),
-                        Err(e) => Err(e),
-                    }
-                } else {
-                    Ok(FragmentChange::Unchanged)
-                }
-            }
-        })
-        .buffer_unordered(dataset.object_store.io_parallelism());
-
-    while let Some(res) = stream.next().await.transpose()? {
-        match res {
-            FragmentChange::Unchanged => {}
-            FragmentChange::Modified(fragment) => updated_fragments.push(*fragment),
-            FragmentChange::Removed(fragment_id) => removed_fragments.push(fragment_id),
+    while let Some((id, result)) = stream.next().await {
+        match result? {
+            Some(fragment) => updated_fragments.push(fragment.metadata),
+            None => removed_fragments.push(id),
         }
     }
 

@@ -42,6 +42,7 @@ use assign_action::merge_insert_action;
 use inserted_rows::KeyExistenceFilter;
 
 use super::cleanup_data_fragments;
+use super::delete::apply_deletions;
 use super::retry::{RetryConfig, RetryExecutor, execute_with_retry};
 use super::{
     CommitBuilder, TargetBaseInfo, WriteMode, WriteParams,
@@ -132,9 +133,8 @@ use lance_table::format::{Fragment, IndexMetadata, RowIdMeta};
 use log::info;
 use roaring::{RoaringBitmap, RoaringTreemap};
 use snafu::ResultExt;
-use std::collections::HashMap;
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{HashMap, HashSet},
     iter::Peekable,
     sync::{
         Arc, Mutex,
@@ -2892,7 +2892,7 @@ impl MergeInsertJob {
             let removed_row_addrs = RoaringTreemap::from_iter(removed_row_addr_vec);
 
             let (updated_fragments, removed_fragment_ids) =
-                Self::apply_deletions(&self.dataset, &removed_row_addrs).await?;
+                apply_deletions(&self.dataset, &removed_row_addrs).await?;
 
             let operation = Operation::Update {
                 removed_fragment_ids,
@@ -3028,7 +3028,7 @@ impl MergeInsertJob {
                 }
             };
 
-            let deletions_result = Self::apply_deletions(&self.dataset, &removed_row_addrs).await;
+            let deletions_result = apply_deletions(&self.dataset, &removed_row_addrs).await;
             let (old_fragments, removed_fragment_ids) = match deletions_result {
                 Ok(v) => v,
                 Err(e) => {
@@ -3078,53 +3078,6 @@ impl MergeInsertJob {
             stats,
             inserted_rows_filter: None, // not implemented for v1
         })
-    }
-
-    // Delete a batch of rows by id, returns the fragments modified and the fragments removed
-    async fn apply_deletions(
-        dataset: &Dataset,
-        removed_row_ids: &RoaringTreemap,
-    ) -> Result<(Vec<Fragment>, Vec<u64>)> {
-        let bitmaps = Arc::new(removed_row_ids.bitmaps().collect::<BTreeMap<_, _>>());
-
-        enum FragmentChange {
-            Unchanged,
-            Modified(Box<Fragment>),
-            Removed(u64),
-        }
-
-        let mut updated_fragments = Vec::new();
-        let mut removed_fragments = Vec::new();
-
-        let mut stream = futures::stream::iter(dataset.get_fragments())
-            .map(move |fragment| {
-                let bitmaps_ref = bitmaps.clone();
-                async move {
-                    let fragment_id = fragment.id();
-                    if let Some(bitmap) = bitmaps_ref.get(&(fragment_id as u32)) {
-                        match fragment.extend_deletions(*bitmap).await {
-                            Ok(Some(new_fragment)) => {
-                                Ok(FragmentChange::Modified(Box::new(new_fragment.metadata)))
-                            }
-                            Ok(None) => Ok(FragmentChange::Removed(fragment_id as u64)),
-                            Err(e) => Err(e),
-                        }
-                    } else {
-                        Ok(FragmentChange::Unchanged)
-                    }
-                }
-            })
-            .buffer_unordered(dataset.object_store.io_parallelism());
-
-        while let Some(res) = stream.next().await.transpose()? {
-            match res {
-                FragmentChange::Unchanged => {}
-                FragmentChange::Modified(fragment) => updated_fragments.push(*fragment),
-                FragmentChange::Removed(fragment_id) => removed_fragments.push(fragment_id),
-            }
-        }
-
-        Ok((updated_fragments, removed_fragments))
     }
 
     /// Generate the execution plan and return it as a formatted string for debugging.
@@ -13486,12 +13439,34 @@ MergeInsert: on=[id], when_matched=DoNothing, when_not_matched=InsertAll, when_n
         }
     }
 
+    #[tokio::test]
+    async fn test_apply_deletions_sparse_and_duplicate_fragments() {
+        let mut ds = create_test_dataset("memory://", LanceFileVersion::V2_0, false).await;
+        let mut rows = RoaringTreemap::new();
+        let (updated, removed) = apply_deletions(&ds, &rows).await.unwrap();
+        assert!(updated.is_empty() && removed.is_empty());
+
+        let id = ds.fragments()[0].id;
+        rows.insert(RowAddress::first_row(id as u32).into());
+        rows.insert(RowAddress::first_row(42).into()); // Missing fragment
+        let (updated, removed) = apply_deletions(&ds, &rows).await.unwrap();
+        assert!(removed.is_empty());
+        assert_eq!(updated.len(), 1);
+        assert_eq!(updated[0].id, id);
+        assert_eq!(updated[0].num_rows(), Some(2));
+
+        // A legacy manifest may contain more than one fragment with the same ID.
+        let manifest = Arc::make_mut(&mut Arc::make_mut(&mut ds).manifest);
+        Arc::make_mut(&mut manifest.fragments)[1].id = id;
+        rows.extend(RowAddress::address_range(id as u32).take(3));
+        let (updated, removed) = apply_deletions(&ds, &rows).await.unwrap();
+        assert!(updated.is_empty());
+        assert_eq!(removed, [id, id]);
+    }
+
     /// Tests that apply_deletions correctly handles an error when applying the row deletions.
     #[tokio::test]
     async fn test_apply_deletions_invalid_row_address() {
-        use super::exec::apply_deletions;
-        use roaring::RoaringTreemap;
-
         let test_uri = "memory://test_apply_deletions_error.lance";
 
         // Create a dataset with 2 fragments, each with 3 rows
@@ -14516,7 +14491,7 @@ MergeInsert: on=[id], when_matched=DoNothing, when_not_matched=InsertAll, when_n
             .count()
     }
 
-    /// Site 3 in PR #6320: when `MergeInsertJob::apply_deletions` fails after
+    /// Site 3 in PR #6320: when `apply_deletions` fails after
     /// the new fragments have been written, the new data files must be cleaned up.
     #[tokio::test]
     async fn test_merge_insert_cleans_up_data_on_apply_deletions_failure() {

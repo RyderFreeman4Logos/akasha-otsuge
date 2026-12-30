@@ -829,12 +829,9 @@ impl CompactionPlanner for DefaultCompactionPlanner {
             ));
         }
 
-        // get_fragments should be returning fragments in sorted order (by id)
-        // and fragment ids should be unique
-        let fragments = dataset.get_fragments();
-
+        let fragments = dataset.fragments();
         debug_assert!(
-            fragments.windows(2).all(|w| w[0].id() < w[1].id()),
+            fragments.windows(2).all(|w| w[0].id < w[1].id),
             "fragments in manifest are not sorted"
         );
         // Without stable row ids a rewrite moves every row address, so the
@@ -865,13 +862,17 @@ impl CompactionPlanner for DefaultCompactionPlanner {
         }
         let excluded_fragment_ids = &excluded_fragment_ids;
 
-        let mut fragment_metrics = futures::stream::iter(fragments)
-            .map(|fragment| async move {
-                if u32::try_from(fragment.id())
+        // Excluded fragments still split bins, but need no owned file metadata.
+        let shared = &Arc::new(dataset.clone());
+        let mut fragment_metrics = futures::stream::iter(0..fragments.len())
+            .map(|i| async move {
+                let metadata = &fragments[i];
+                if u32::try_from(metadata.id as usize)
                     .is_ok_and(|fragment_id| excluded_fragment_ids.contains(fragment_id))
                 {
                     Ok(None)
                 } else {
+                    let fragment = FileFragment::new(shared.clone(), metadata.clone());
                     collect_metrics(&fragment)
                         .await
                         .map(|metrics| Some((fragment.metadata, metrics)))
@@ -9721,6 +9722,18 @@ mod tests {
     async fn test_excluded_fragments_are_planning_boundaries() {
         let test_dir = TempStrDir::default();
         let mut dataset = dataset_with_ten_small_fragments(&test_dir).await;
+        let all_excluded = CompactionOptions {
+            excluded_fragment_ids: (0..10).collect(),
+            ..Default::default()
+        };
+        assert!(
+            plan_compaction(&dataset, &all_excluded)
+                .await
+                .unwrap()
+                .tasks()
+                .is_empty()
+        );
+
         let excluded_fragment_id = 4;
         let options = CompactionOptions {
             target_rows_per_fragment: 250,

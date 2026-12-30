@@ -21,6 +21,7 @@ use futures::stream;
 use lance_core::utils::deletion::DeletionVector;
 use lance_core::utils::tokio::spawn_cpu;
 use lance_select::{RowAddrMask, RowAddrTreeMap};
+use lance_table::format::DeletionFile;
 use lance_table::format::Fragment;
 use lance_table::format::IndexMetadata;
 use lance_table::rowids::RowIdSequence;
@@ -31,8 +32,8 @@ use tracing::instrument;
 
 use crate::Dataset;
 use crate::Result;
-use crate::dataset::fragment::FileFragment;
 use crate::dataset::rowids::load_row_id_sequence;
+use crate::io::deletion::read_dataset_deletion_file;
 use crate::utils::future::SharedPrerequisite;
 
 pub use lance_index::prefilter::{FilterLoader, PreFilter};
@@ -137,28 +138,14 @@ impl DatasetPreFilter {
     async fn do_create_deletion_mask(
         dataset: Arc<Dataset>,
         missing_frags: Vec<u32>,
-        frags_with_deletion_files: Vec<u32>,
+        deletion_files: Vec<(u64, DeletionFile)>,
     ) -> Result<Arc<RowAddrMask>> {
-        let fragments = dataset.get_fragments();
-        let frag_map: Arc<HashMap<u32, &FileFragment>> = Arc::new(HashMap::from_iter(
-            fragments.iter().map(|frag| (frag.id() as u32, frag)),
-        ));
-        let frag_id_deletion_vectors = stream::iter(
-            frags_with_deletion_files
-                .iter()
-                .map(|frag_id| (frag_id, frag_map.clone())),
-        )
-        .map(|(frag_id, frag_map)| async move {
-            let frag = frag_map.get(frag_id).unwrap();
-            frag.get_deletion_vector()
-                .await
-                .transpose()
-                .unwrap()
-                .map(|deletion_vector| (*frag_id, RoaringBitmap::from(deletion_vector.as_ref())))
-        })
-        .collect::<Vec<_>>()
-        .await;
-        let mut frag_id_deletion_vectors = stream::iter(frag_id_deletion_vectors)
+        let dataset = dataset.as_ref();
+        let mut frag_id_deletion_vectors = stream::iter(deletion_files)
+            .map(|(id, file)| async move {
+                let vector = read_dataset_deletion_file(dataset, id, &file).await?;
+                Result::Ok((id as u32, RoaringBitmap::from(vector.as_ref())))
+            })
             .buffer_unordered(dataset.object_store.io_parallelism());
 
         let mut deleted_ids = RowAddrTreeMap::new();
@@ -317,7 +304,7 @@ impl DatasetPreFilter {
         restrict_to_fragments: bool,
     ) -> Option<BoxFuture<'static, Result<Arc<RowAddrMask>>>> {
         let mut missing_frags = Vec::new();
-        let mut frags_with_deletion_files = Vec::new();
+        let mut deletion_files = Vec::new();
         let frag_map: HashMap<u32, &Fragment> = HashMap::from_iter(
             dataset
                 .manifest
@@ -344,16 +331,15 @@ impl DatasetPreFilter {
         };
         let needs_allow_list = non_index_frags.is_some();
         for frag_id in fragments.iter() {
-            let frag = frag_map.get(&frag_id);
-            if let Some(frag) = frag {
-                if frag.deletion_file.is_some() {
-                    frags_with_deletion_files.push(frag_id);
+            if let Some(frag) = frag_map.get(&frag_id) {
+                if let Some(file) = &frag.deletion_file {
+                    deletion_files.push((frag.id, file.clone()));
                 }
             } else {
                 missing_frags.push(frag_id);
             }
         }
-        if missing_frags.is_empty() && frags_with_deletion_files.is_empty() && !needs_allow_list {
+        if missing_frags.is_empty() && deletion_files.is_empty() && !needs_allow_list {
             None
         } else if dataset.manifest.uses_stable_row_ids() {
             let restrict_to = if restrict_to_fragments {
@@ -362,7 +348,7 @@ impl DatasetPreFilter {
                 None
             };
             Some(Self::do_create_deletion_mask_row_id(dataset.clone(), restrict_to).boxed())
-        } else if missing_frags.is_empty() && frags_with_deletion_files.is_empty() {
+        } else if missing_frags.is_empty() && deletion_files.is_empty() {
             // No deletions to load, but the dataset has fragments outside the
             // index bitmap. Return a synchronous allow-list mask.
             let mut allow_list = RowAddrTreeMap::new();
@@ -376,8 +362,7 @@ impl DatasetPreFilter {
             // Equivalent to BlockList(deletions) | BlockList(non_index) — but
             // expressed via insert_fragment so we never materialize a
             // RoaringBitmap::full() per fragment.
-            let fut =
-                Self::do_create_deletion_mask(dataset, missing_frags, frags_with_deletion_files);
+            let fut = Self::do_create_deletion_mask(dataset, missing_frags, deletion_files);
             if let Some(non_index_frags) = non_index_frags {
                 Some(
                     async move {
@@ -564,6 +549,19 @@ mod test {
         let mut expected = RowAddrTreeMap::from_iter(vec![(2 << 32) + 2]);
         expected.insert_fragment(1);
         assert_eq!(mask.block_list(), Some(&expected));
+
+        // Fragment 0 is outside the restriction, 1 is missing, and 2 retains its first two rows.
+        let mask = DatasetPreFilter::create_restricted_deletion_mask(
+            datasets.deletions_missing_frags.clone(),
+            RoaringBitmap::from_iter(1..3),
+        )
+        .unwrap()
+        .await
+        .unwrap();
+        expected.insert_fragment(0);
+        assert_eq!(mask.block_list(), Some(&expected));
+        assert!(mask.selected(2 << 32));
+        assert!(mask.selected((2 << 32) + 1));
 
         // If we don't pass the missing fragment id, we should get a smaller mask.
         let mask = DatasetPreFilter::create_deletion_mask(
