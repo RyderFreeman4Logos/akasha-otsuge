@@ -2094,6 +2094,43 @@ async fn exact_statistics_accepts_valid_older_lance_dictionary_layout() {
 }
 
 #[tokio::test]
+async fn detached_exact_search_bounds_document_readers_to_one_request() {
+    let cache = Arc::new(LanceCache::no_cache());
+    let store = Arc::new(LanceIndexStore::new(
+        Arc::new(ObjectStore::memory()),
+        "docs".into(),
+        cache.clone(),
+    ));
+    write_pair_partition(&store, 0, &[("alpha", "beta", 2), ("beta", "gamma", 9)]).await;
+    write_test_metadata(&store, vec![0], InvertedIndexParams::default()).await;
+    let index = InvertedIndex::load(store.clone(), None, &cache)
+        .await
+        .unwrap();
+    let PartitionDocumentStore::Modern(docs) = &index.partitions[0].docs else {
+        panic!()
+    };
+    assert!(docs.query_reader.is_none());
+    let tokens = Arc::new(Tokens::new(
+        vec!["alpha".into(), "beta".into()],
+        DocType::Text,
+    ));
+    let plan = index.detach_exact_search(tokens, 8192).unwrap();
+    let search = InvertedIndex::load_for_search(store.clone(), None, &cache, Some(&plan), None)
+        .await
+        .unwrap();
+    let PartitionDocumentStore::Modern(docs) = &search.partitions[0].docs else {
+        panic!()
+    };
+    let reader = Arc::downgrade(docs.query_reader.as_ref().unwrap());
+    docs.lengths().await.unwrap();
+    docs.address_projection().await.unwrap();
+    let rebound = docs.with_store(store, None);
+    assert!(rebound.query_reader.is_none());
+    drop(search);
+    assert!(reader.upgrade().is_none());
+}
+
+#[tokio::test]
 async fn detached_exact_search_reopens_only_the_captured_immutable_segment() {
     let objects = Arc::new(ObjectStore::memory());
     let cache = Arc::new(LanceCache::no_cache());
@@ -2128,6 +2165,13 @@ async fn detached_exact_search_reopens_only_the_captured_immutable_segment() {
         .await
         .unwrap();
     let plan = index.detach_exact_search(tokens.clone(), 8192).unwrap();
+    let multi = InvertedIndex::load_for_search(store.clone(), None, &cache, Some(&plan), None)
+        .await
+        .unwrap();
+    assert!(multi.partitions.iter().all(
+        |part| matches!(&part.docs, PartitionDocumentStore::Modern(d) if d.query_reader.is_none())
+    ));
+    drop(multi);
     // Both partitions retain a slot for each occurrence, including missing IDs.
     assert_eq!(
         plan.retained_bytes(),

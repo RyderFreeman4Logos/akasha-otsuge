@@ -492,6 +492,7 @@ impl InvertedIndex {
                 if let Some(plan) = detached {
                     plan.check_partitions(&partitions, token_set_format, format_version)?;
                 }
+                let single_partition = partitions.len() == 1;
                 let format = token_set_format;
                 let partitions = partitions.into_iter().enumerate().map(|(priority, id)| {
                     let store = store.with_io_priority(priority as u64);
@@ -509,6 +510,7 @@ impl InvertedIndex {
                                 token_set_format,
                                 plan.partition_terms(id)?,
                                 plan.single_posting(),
+                                single_partition,
                             )
                             .await?
                         } else if let Some((terms, witnesses)) =
@@ -529,6 +531,7 @@ impl InvertedIndex {
                                 format,
                                 tokens,
                                 terms.len() == 1,
+                                false,
                             )
                             .await?
                         } else {

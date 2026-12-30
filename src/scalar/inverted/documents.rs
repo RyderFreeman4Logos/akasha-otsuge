@@ -1145,6 +1145,8 @@ impl DocVisibility {
 /// Modern query-side document state for one partition.
 pub(super) struct PartitionDocuments {
     store: Arc<dyn IndexStore>,
+    // Only a one-partition detached search keeps its footer reader during scoring.
+    pub(super) query_reader: Option<Arc<dyn IndexReader>>,
     path: String,
     partition_id: u64,
     index_cache: WeakLanceCache,
@@ -1476,6 +1478,7 @@ impl PartitionDocuments {
             path,
             partition_id,
             index_cache,
+            query_reader: None,
             num_docs,
             coordinate_rank,
             persisted_total_tokens,
@@ -1528,6 +1531,7 @@ impl PartitionDocuments {
             path: self.path.clone(),
             partition_id: self.partition_id,
             index_cache: self.index_cache.clone(),
+            query_reader: None,
             num_docs: self.num_docs,
             coordinate_rank: self.coordinate_rank,
             persisted_total_tokens: self.persisted_total_tokens,
@@ -1594,12 +1598,14 @@ impl PartitionDocuments {
     }
 
     async fn reader(&self) -> Result<Arc<dyn IndexReader>> {
+        if let Some(reader) = &self.query_reader {
+            return Ok(reader.clone());
+        }
         self.store.open_index_file(&self.path).await
     }
 
     async fn row_ids_column(&self) -> Result<Arc<UInt64Array>> {
-        let store = self.store.clone();
-        let path = self.path.clone();
+        let path = &self.path;
         let num_docs = self.num_docs;
         let cached = self
             .index_cache
@@ -1608,18 +1614,15 @@ impl PartitionDocuments {
                     partition_id: self.partition_id,
                 },
                 || async move {
-                    let reader = store.open_index_file(&path).await?;
+                    let reader = self.reader().await?;
                     let batch = reader.read_range(0..num_docs, Some(&[ROW_ID])).await?;
-                    let row_ids = required_u64_column(&batch, ROW_ID, &path)?;
+                    let row_ids = required_u64_column(&batch, ROW_ID, path)?;
                     if row_ids.null_count() != 0 {
-                        return Err(corrupt_docs(
-                            &path,
-                            format!("{ROW_ID} contains null values"),
-                        ));
+                        return Err(corrupt_docs(path, format!("{ROW_ID} contains null values")));
                     }
                     if row_ids.len() != num_docs {
                         return Err(corrupt_docs(
-                            &path,
+                            path,
                             format!(
                                 "{ROW_ID} has {} rows but the file footer reports {num_docs}",
                                 row_ids.len()
@@ -3156,6 +3159,40 @@ mod tests {
         assert_eq!(counts.rows.load(Ordering::Relaxed), 0);
         assert!(!documents.lengths_loaded());
         assert!(!documents.projection_loaded());
+    }
+
+    #[tokio::test]
+    async fn query_reader_avoids_reopening_each_document_column() {
+        for (reuse, opens) in [(false, 3), (true, 1)] {
+            let (_directory, store, cache) = test_store();
+            let path = "docs.lance";
+            write_documents(
+                store.as_ref(),
+                path,
+                UInt64Array::from(vec![10, 20, 30]),
+                UInt32Array::from(vec![2, 3, 5]),
+                None,
+            )
+            .await;
+            let (store, counts) = counted_store(store, path);
+            let reader = store.open_index_file(path).await.unwrap();
+            let mut docs = PartitionDocuments::try_new(
+                store,
+                path.into(),
+                0,
+                WeakLanceCache::from(cache.as_ref()),
+                reader.as_ref(),
+                None,
+                false,
+            )
+            .unwrap();
+            docs.query_reader = reuse.then_some(reader);
+            docs.lengths().await.unwrap();
+            docs.address_projection().await.unwrap();
+            assert_eq!(counts.open_calls.load(Ordering::Relaxed), opens);
+            assert_eq!(counts.length_rows.load(Ordering::Relaxed), 3);
+            assert_eq!(counts.address_rows.load(Ordering::Relaxed), 3);
+        }
     }
 
     #[tokio::test]

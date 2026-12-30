@@ -867,10 +867,12 @@ impl InvertedPartition {
             token_set_format,
             tokens,
             false,
+            false,
         )
         .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn open_postings_and_documents(
         store: Arc<dyn IndexStore>,
         id: u64,
@@ -879,6 +881,7 @@ impl InvertedPartition {
         token_set_format: TokenSetFormat,
         tokens: TokenSet,
         single_term: bool,
+        reuse_docs_reader: bool,
     ) -> Result<Self> {
         let name = posting_file_path(id);
         let invert_list_file =
@@ -893,7 +896,7 @@ impl InvertedPartition {
         let mut inverted_list = PostingListReader::try_new(invert_list_file, index_cache).await?;
         let docs_path = doc_file_path(id);
         let docs_reader = store.open_index_file(&docs_path).await?;
-        let docs = PartitionDocuments::try_new(
+        let mut docs = PartitionDocuments::try_new(
             store.clone(),
             docs_path,
             id,
@@ -903,6 +906,9 @@ impl InvertedPartition {
             // 256-document blocks score with quantized document lengths.
             inverted_list.block_size() == MAX_POSTING_BLOCK_SIZE,
         )?;
+        if reuse_docs_reader && store.as_any().is::<LanceIndexStore>() {
+            docs.query_reader = Some(docs_reader);
+        }
         inverted_list.modern_num_docs = Some(docs.len());
 
         Ok(Self {
