@@ -1194,7 +1194,7 @@ impl Index {
     pub(crate) fn status_report(
         storage: &Storage,
         config: &ResolvedConfig,
-    ) -> Result<serde_json::Value> {
+    ) -> Result<(serde_json::Value, Option<vector::ActiveVector>)> {
         let published = Self::status(storage, config)?;
         let mut value = serde_json::to_value(&published)?;
         if let Some(mut pending) = pending_rebuild(storage)? {
@@ -1209,7 +1209,8 @@ impl Index {
             }
             .into();
         }
-        Ok(value)
+        let active = vector::active_vector_for(storage, &published.generation)?;
+        Ok((value, active))
     }
 
     /// Publish one contiguous window after applying its native changes.
