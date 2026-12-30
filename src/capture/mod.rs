@@ -108,6 +108,13 @@ struct MessageState {
     final_sha256: Option<String>,
 }
 
+struct Payload<'a> {
+    raw: &'a [u8],
+    text: &'a str,
+    raw_sha256: String,
+    text_sha256: String,
+}
+
 pub struct Capture<'a> {
     storage: &'a Storage,
 }
@@ -163,20 +170,32 @@ impl<'a> Capture<'a> {
         advance: Option<&Advance>,
         config: u64,
     ) -> Result<EventView> {
-        validate(draft, raw, config)?;
+        let (metadata, payload) = validate(draft, raw, config)?;
+        self.ingest_validated(binding, metadata, payload, ingress, advance, config)
+            .await
+    }
+
+    async fn ingest_validated(
+        &self,
+        binding: &CaptureBinding,
+        metadata: EventDraft,
+        payload: Payload<'_>,
+        ingress: &Ingress,
+        advance: Option<&Advance>,
+        config: u64,
+    ) -> Result<EventView> {
         ingress.check_scope(&binding.scope)?;
         if let Some(a) = advance {
             validate_advance(binding, a)?;
         }
         let reference = EventRef {
             source: binding.source.clone(),
-            event_id: draft.event_id.clone(),
+            event_id: metadata.event_id.clone(),
         };
-        if draft.parent.as_ref() == Some(&reference) {
+        if metadata.parent.as_ref() == Some(&reference) {
             return Err(error("INVALID_CAPTURE_EVENT"));
         }
-        let mut stable = draft.clone();
-        stable.text.clear();
+        let mut stable = metadata.clone();
         stable.observed_time_ms = 0;
         stable.source_version.clear();
         let fingerprint = digest(&(
@@ -184,31 +203,30 @@ impl<'a> Capture<'a> {
             &binding.scope,
             binding.coverage,
             &stable,
-            hash(raw),
-            hash(draft.text.as_bytes()),
+            &payload.raw_sha256,
+            &payload.text_sha256,
             ingress,
         ))?;
-        let mut metadata = draft.clone();
-        metadata.text.clear();
         let candidate = Intent {
             schema_version: 1,
             reference: reference.clone(),
             metadata,
-            fingerprint: fingerprint.clone(),
+            fingerprint,
             config_generation: config,
         };
-        let stage = |group| self.stage_event(binding, &candidate, &draft.text, raw, ingress, group);
+        let stage = |group| self.stage_event(binding, &candidate, &payload, ingress, group);
         // A single raw chunk, source and intent fit in one evidence transaction.
         // Retry only an immutable-content conflict: the first observer may have
         // won with another timestamp or generation. Never retry a failed sync.
-        let (mut record, generation) = if raw.len() <= RAW_CHUNK && draft.text.len() <= TEXT_CHUNK {
-            match stage(true).await {
-                Err(e) if e.code == "CAPTURE_IDENTITY_CONFLICT" => stage(false).await?,
-                result => result?,
-            }
-        } else {
-            stage(false).await?
-        };
+        let (mut record, generation) =
+            if payload.raw.len() <= RAW_CHUNK && payload.text.len() <= TEXT_CHUNK {
+                match stage(true).await {
+                    Err(e) if e.code == "CAPTURE_IDENTITY_CONFLICT" => stage(false).await?,
+                    result => result?,
+                }
+            } else {
+                stage(false).await?
+            };
         let event_key = event_key(&reference)?;
         let checkpoint_key = binding.checkpoint_key()?;
         let request = format!(
@@ -262,11 +280,11 @@ impl<'a> Capture<'a> {
         &self,
         binding: &CaptureBinding,
         candidate: &Intent,
-        text: &str,
-        raw: &[u8],
+        payload: &Payload<'_>,
         ingress: &Ingress,
         together: bool,
     ) -> Result<(EventRecord, u64)> {
+        let (raw, text) = (payload.raw, payload.text);
         let token = digest(&candidate.reference)?;
         let change = Change {
             key: key(RecordKind::Evidence, "capture-intent", &token),
@@ -287,9 +305,9 @@ impl<'a> Capture<'a> {
             metadata: intent.metadata,
             fingerprint: intent.fingerprint,
             raw_bytes: raw.len(),
-            raw_sha256: hash(raw),
+            raw_sha256: payload.raw_sha256.clone(),
             text_bytes: text.len(),
-            text_sha256: hash(text.as_bytes()),
+            text_sha256: payload.text_sha256.clone(),
             raw: Vec::new(),
             normalized: Vec::new(),
             coverage: binding.coverage,
@@ -349,7 +367,11 @@ impl<'a> Capture<'a> {
             record.normalized.push(SourceSpan {
                 event_id,
                 revision: 0,
-                content_sha256: hash(text.as_bytes()),
+                content_sha256: if text.len() == record.text_bytes {
+                    record.text_sha256.clone()
+                } else {
+                    hash(text.as_bytes())
+                },
                 start: 0,
                 end: text.len(),
             });
@@ -538,7 +560,11 @@ impl<'a> Capture<'a> {
     }
 }
 
-fn validate(d: &EventDraft, raw: &[u8], config: u64) -> Result<()> {
+fn validate<'a>(
+    d: &'a EventDraft,
+    raw: &'a [u8],
+    config: u64,
+) -> Result<(EventDraft, Payload<'a>)> {
     let reference_ok = d.parent.iter().chain(&d.fork_cutoff).all(valid_ref);
     if config == 0
         || ![
@@ -574,12 +600,32 @@ fn validate(d: &EventDraft, raw: &[u8], config: u64) -> Result<()> {
         }
         _ => {}
     }
-    let mut metadata = d.clone();
-    metadata.text.clear();
+    // Metadata is bounded separately. Never clone the body just to clear it.
+    let metadata = EventDraft {
+        event_id: d.event_id.clone(),
+        source_version: d.source_version.clone(),
+        runtime_instance: d.runtime_instance.clone(),
+        branch: d.branch.clone(),
+        parent: d.parent.clone(),
+        fork_cutoff: d.fork_cutoff.clone(),
+        event_time_ms: d.event_time_ms,
+        observed_time_ms: d.observed_time_ms,
+        visibility: d.visibility,
+        kind: d.kind.clone(),
+        text: String::new(),
+    };
     if serde_json::to_vec(&metadata)?.len() > 32 * 1024 {
         return Err(error("INVALID_CAPTURE_EVENT"));
     }
-    Ok(())
+    Ok((
+        metadata,
+        Payload {
+            raw,
+            text: &d.text,
+            raw_sha256: hash(raw),
+            text_sha256: hash(d.text.as_bytes()),
+        },
+    ))
 }
 fn validate_advance(binding: &CaptureBinding, a: &Advance) -> Result<()> {
     if a.expected_revision == Some(0)

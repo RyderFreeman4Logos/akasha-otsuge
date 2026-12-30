@@ -248,6 +248,66 @@ class WorkloadMonitor(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(committed, [])
         self.assertEqual(list(records(path)), [1])
 
+    async def test_concurrent_records_share_sync_and_commit_before_cancellation(self):
+        path = self.root / "journal"
+        committed = []
+        journal = runner.Journal(path, on_commit=committed.append)
+        self.addCleanup(journal.close)
+        loop = asyncio.get_running_loop()
+        writing, release = asyncio.Event(), threading.Event()
+        sync = runner.os.fsync
+
+        def hold(fd):
+            loop.call_soon_threadsafe(writing.set)
+            self.assertTrue(release.wait(5))
+            sync(fd)
+
+        with patch.object(runner.os, "fsync", side_effect=hold) as calls:
+            tasks = [asyncio.create_task(journal.append(i)) for i in range(10)]
+            try:
+                await asyncio.wait_for(writing.wait(), 5)
+                for _ in range(2):
+                    tasks[1].cancel()
+                    await asyncio.sleep(0)
+                self.assertFalse(any(task.done() for task in tasks))
+                self.assertEqual(committed, [])
+            finally:
+                release.set()
+                results = await asyncio.gather(*tasks, return_exceptions=True)
+        self.assertEqual(calls.call_count, 2)
+        self.assertIsInstance(results.pop(1), asyncio.CancelledError)
+        self.assertEqual(results, [None] * 9)
+        self.assertEqual(committed, list(range(10)))
+        self.assertEqual(list(records(path)), committed)
+
+    async def test_shared_sync_failure_acknowledges_no_records_and_stops_later_batches(self):
+        path = self.root / "journal"
+        committed = []
+        journal = runner.Journal(path, on_commit=committed.append)
+        self.addCleanup(journal.close)
+        with patch.object(runner.os, "fsync", side_effect=OSError("uncertain sync")) as sync:
+            errors = await asyncio.gather(
+                *(journal.append(i) for i in range(9)), return_exceptions=True
+            )
+        self.assertEqual(sync.call_count, 1)
+        self.assertTrue(all(isinstance(e, JournalError) for e in errors))
+        self.assertEqual(
+            [str(e) for e in errors], ["uncertain sync"] * 8 + ["journal previously failed"]
+        )
+        self.assertEqual(committed, [])
+        self.assertEqual(list(records(path)), list(range(8)))
+
+    async def test_invalid_record_rejects_batch_before_any_write(self):
+        path = self.root / "journal"
+        journal = runner.Journal(path)
+        self.addCleanup(journal.close)
+        errors = await asyncio.gather(
+            journal.append(1), journal.append(float("nan")), return_exceptions=True
+        )
+        self.assertTrue(all(isinstance(e, JournalError) for e in errors))
+        await journal.append(3)
+        self.assertEqual(list(records(path)), [3])
+
     async def test_short_writes_complete_the_record_before_commit(self):
         path = self.root / "journal"
         journal = runner.Journal(path)

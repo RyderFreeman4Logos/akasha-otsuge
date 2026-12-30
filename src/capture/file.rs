@@ -93,6 +93,20 @@ fn next_anchor(file: &File, cursor: &FileCursor, line: &[u8]) -> Result<(String,
     ))
 }
 
+fn verify_frame(file: &File, mut offset: u64, line: &[u8]) -> Result<()> {
+    const BLOCK: usize = 64 * 1024;
+    let mut buf = vec![0; line.len().min(BLOCK)];
+    for part in line.chunks(BLOCK) {
+        let bytes = &mut buf[..part.len()];
+        file.read_exact_at(bytes, offset)?;
+        if bytes != part {
+            return Err(error("CAPTURE_SOURCE_CHANGED"));
+        }
+        offset += part.len() as u64;
+    }
+    Ok(())
+}
+
 impl Capture<'_> {
     /// Reconcile only the explicit akasha-capture-v1 JSONL interchange format.
     /// The path is supplied by a trusted server; this does not discover a host session.
@@ -264,33 +278,22 @@ impl Capture<'_> {
                 checkpoint.pending = Some(PendingReason::PartialTail);
                 break;
             }
-            let frame = match decode(&line) {
-                Ok(Some(v)) if v.schema_version == 1 => Some(v),
-                Ok(None) => None,
-                _ => {
-                    checkpoint.pending = Some(PendingReason::InvalidFrame);
-                    break;
+            let decoded = match decode(&line) {
+                Ok(Some(v)) if v.schema_version == 1 => {
+                    decode_hex(&v.raw_hex, MAX_RAW).map(|raw| Some((v.event, raw)))
                 }
+                Ok(None) => Ok(None),
+                _ => Err(error("INVALID_CAPTURE_FRAME")),
             };
-            let raw = match frame
-                .as_ref()
-                .map(|f| decode_hex(&f.raw_hex, MAX_RAW))
-                .transpose()
-            {
-                Ok(v) => v,
-                Err(_) => {
-                    checkpoint.pending = Some(PendingReason::InvalidFrame);
-                    break;
-                }
+            let validated = match &decoded {
+                Ok(Some((draft, raw))) => validate(draft, raw, config).map(Some),
+                Ok(None) => Ok(None),
+                Err(_) => Err(error("INVALID_CAPTURE_FRAME")),
             };
-            if frame
-                .as_ref()
-                .zip(raw.as_ref())
-                .is_some_and(|(f, raw)| validate(&f.event, raw, config).is_err())
-            {
+            let Ok(frame) = validated else {
                 checkpoint.pending = Some(PendingReason::InvalidFrame);
                 break;
-            }
+            };
             // Detect concurrent changes to the consumed boundary before publishing a cursor.
             let current = file.metadata()?;
             if current.len() < cursor.offset + line.len() as u64
@@ -299,11 +302,7 @@ impl Capture<'_> {
             {
                 return Err(error("CAPTURE_SOURCE_CHANGED"));
             }
-            let mut verify = vec![0; line.len()];
-            file.read_exact_at(&mut verify, cursor.offset)?;
-            if verify != line {
-                return Err(error("CAPTURE_SOURCE_CHANGED"));
-            }
+            verify_frame(&file, cursor.offset, &line)?;
             boundary("frame-validated");
             let mut next = cursor.clone();
             next.offset = next
@@ -311,16 +310,17 @@ impl Capture<'_> {
                 .checked_add(line.len() as u64)
                 .ok_or_else(|| error("CAPTURE_LIMIT"))?;
             let (first, last) = next_anchor(&file, &cursor, &line)?;
+            drop(line);
             next.prefix_sha256 = first;
             next.tail_sha256 = last;
             let mut next_checkpoint = checkpoint.clone();
             next_checkpoint.cursor = serde_json::to_string(&next)?;
-            let duplicate = if let Some(frame) = &frame {
+            let duplicate = if let Some((event, _)) = &frame {
                 self.current_event(
                     binding,
                     &EventRef {
                         source: binding.source.clone(),
-                        event_id: frame.event.event_id.clone(),
+                        event_id: event.event_id.clone(),
                     },
                 )?
                 .is_some()
@@ -331,17 +331,10 @@ impl Capture<'_> {
                 expected_revision: saved.as_ref().map(|v| v.revision),
                 checkpoint: next_checkpoint.clone(),
             };
-            let result = if let Some(frame) = frame {
-                self.ingest(
-                    binding,
-                    &frame.event,
-                    &raw.unwrap_or_default(),
-                    &ingress,
-                    Some(&advance),
-                    config,
-                )
-                .await
-                .map(|_| ())
+            let result = if let Some((event, payload)) = frame {
+                self.ingest_validated(binding, event, payload, &ingress, Some(&advance), config)
+                    .await
+                    .map(|_| ())
             } else {
                 self.advance_checkpoint(binding, &advance, config)
                     .await
@@ -416,6 +409,31 @@ mod tests {
     }
 
     #[test]
+    fn frame_verification_checks_every_block_and_the_short_tail() {
+        let fixture = Fixture::new();
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(fixture.0.join("source"))
+            .unwrap();
+        let line = vec![b'a'; 128 * 1024 + 1];
+        file.write_all_at(&line, 7).unwrap();
+        verify_frame(&file, 7, &line).unwrap();
+        for i in [0, 64 * 1024, line.len() - 1] {
+            let offset = 7 + i as u64;
+            file.write_all_at(b"b", offset).unwrap();
+            assert_eq!(
+                verify_frame(&file, 7, &line).unwrap_err().code,
+                "CAPTURE_SOURCE_CHANGED"
+            );
+            file.write_all_at(b"a", offset).unwrap();
+        }
+        file.set_len(7 + line.len() as u64 - 1).unwrap();
+        assert!(verify_frame(&file, 7, &line).is_err());
+    }
+
+    #[test]
     fn checkpoint_anchors_use_the_accepted_frame_after_a_concurrent_rewrite() {
         let fixture = Fixture::new();
         let mut file = OpenOptions::new()
@@ -467,25 +485,43 @@ mod tests {
         }
     }
 
+    fn frame(id: &str) -> Vec<u8> {
+        let mut bytes = serde_json::to_vec(&serde_json::json!({
+            "schema_version": 1,
+            "event": {
+                "event_id": id, "source_version": "1", "runtime_instance": "runtime",
+                "branch": "main", "parent": null, "fork_cutoff": null,
+                "event_time_ms": 10, "observed_time_ms": 20, "visibility": "user",
+                "kind": {"kind": "message", "message_id": id, "phase": {"phase": "final"}},
+                "text": id
+            },
+            "raw_hex": "00ff"
+        }))
+        .unwrap();
+        bytes.push(b'\n');
+        bytes
+    }
+
+    #[test]
+    fn validated_payload_borrows_the_original_bytes_without_retaining_text_in_metadata() {
+        let mut draft = serde_json::from_slice::<CaptureFrame>(&frame("old"))
+            .unwrap()
+            .event;
+        draft.text = "a".repeat(MAX_TEXT);
+        let raw = [0, 255];
+        let (metadata, payload) = validate(&draft, &raw, 1).unwrap();
+        assert_eq!(metadata.text.capacity(), 0);
+        assert!(std::ptr::eq(payload.text, draft.text.as_str()));
+        assert!(std::ptr::eq(payload.raw, raw.as_slice()));
+        assert_eq!(payload.raw_sha256, hash(&raw));
+        assert_eq!(payload.text_sha256, hash(draft.text.as_bytes()));
+        draft.text.clear();
+        assert_eq!(metadata, draft);
+    }
+
     #[tokio::test]
     async fn reconcile_never_adopts_replacement_anchors_at_resume_or_frame_boundaries() {
         use crate::config::{Paths, resolve};
-        fn frame(id: &str) -> Vec<u8> {
-            let mut bytes = serde_json::to_vec(&serde_json::json!({
-                "schema_version": 1,
-                "event": {
-                    "event_id": id, "source_version": "1", "runtime_instance": "runtime",
-                    "branch": "main", "parent": null, "fork_cutoff": null,
-                    "event_time_ms": 10, "observed_time_ms": 20, "visibility": "user",
-                    "kind": {"kind": "message", "message_id": id, "phase": {"phase": "final"}},
-                    "text": id
-                },
-                "raw_hex": "00ff"
-            }))
-            .unwrap();
-            bytes.push(b'\n');
-            bytes
-        }
         for (stage, limit) in [
             ("resume-validated", 64),
             ("frame-validated", 64),
