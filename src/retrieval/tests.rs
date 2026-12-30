@@ -478,7 +478,7 @@ async fn native_row_count_includes_deletions_and_checks_incomplete_manifests() {
     let current = wrapper.get().await.unwrap();
     let expected = current.count_rows(None).await.unwrap();
     assert_eq!(expected, 4);
-    assert_eq!(manifest_row_count(&current).unwrap(), Some(expected));
+    assert_eq!(current.manifest_row_count().unwrap(), Some(expected));
     assert_eq!(native_row_count(table).await.unwrap(), expected);
 
     // Change only the private snapshot's metadata, keeping the real data and deletion files.
