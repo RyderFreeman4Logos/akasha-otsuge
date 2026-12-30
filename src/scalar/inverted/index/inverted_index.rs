@@ -510,7 +510,7 @@ impl InvertedIndex {
                                 token_set_format,
                                 plan.partition_terms(id)?,
                                 plan.single_posting(),
-                                single_partition,
+                                plan.reuse_docs_reader(single_partition, priority),
                             )
                             .await?
                         } else if let Some((terms, witnesses)) =

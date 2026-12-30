@@ -2131,6 +2131,51 @@ async fn detached_exact_search_bounds_document_readers_to_one_request() {
 }
 
 #[tokio::test]
+async fn detached_exact_search_caps_long_text_readers_in_metadata_order() {
+    let cache = Arc::new(LanceCache::no_cache());
+    let store = Arc::new(LanceIndexStore::new(
+        Arc::new(ObjectStore::memory()),
+        "long-text".into(),
+        cache.clone(),
+    ));
+    // The lowest ID is last, regardless of concurrent partition load order.
+    let ids: Vec<u64> = (0..17).rev().collect();
+    for &id in &ids {
+        write_pair_partition(&store, id, &[("alpha", "beta", 100 + id)]).await;
+    }
+    let index = load_test_index(store.clone(), ids).await;
+    for (count, kind) in [(16, DocType::Text), (17, DocType::Json)] {
+        let tokens = Arc::new(Tokens::new(vec!["alpha".into(); count], kind));
+        let plan = index.detach_exact_search(tokens, 1 << 20).unwrap();
+        assert!(!plan.reuse_docs_reader(false, 0));
+    }
+    let tokens = Arc::new(Tokens::new(vec!["alpha".into(); 17], DocType::Text));
+    let plan = index.detach_exact_search(tokens, 1 << 20).unwrap();
+    let search = InvertedIndex::load_for_search(store.clone(), None, &cache, Some(&plan), None)
+        .await
+        .unwrap();
+    assert_eq!(search.partitions.len(), 17);
+    let mut readers = Vec::new();
+    for part in &search.partitions {
+        let PartitionDocumentStore::Modern(docs) = &part.docs else {
+            panic!()
+        };
+        assert_eq!(docs.query_reader.is_some(), part.id() != 0);
+        if let Some(reader) = &docs.query_reader {
+            readers.push(Arc::downgrade(reader));
+        }
+        let first = DocId::new(0);
+        assert_eq!(docs.lengths().await.unwrap().exact(first), 2);
+        let projection = docs.address_projection().await.unwrap();
+        assert_eq!(projection.address(first), Some(100 + part.id()));
+        assert!(docs.with_store(store.clone(), None).query_reader.is_none());
+    }
+    assert_eq!(readers.len(), 16);
+    drop(search);
+    assert!(readers.iter().all(|reader| reader.upgrade().is_none()));
+}
+
+#[tokio::test]
 async fn detached_exact_search_reopens_only_the_captured_immutable_segment() {
     let objects = Arc::new(ObjectStore::memory());
     let cache = Arc::new(LanceCache::no_cache());

@@ -1145,7 +1145,7 @@ impl DocVisibility {
 /// Modern query-side document state for one partition.
 pub(super) struct PartitionDocuments {
     store: Arc<dyn IndexStore>,
-    // Only a one-partition detached search keeps its footer reader during scoring.
+    // Detached scoring retains a bounded set of footer readers for this request.
     pub(super) query_reader: Option<Arc<dyn IndexReader>>,
     path: String,
     partition_id: u64,

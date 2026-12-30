@@ -315,6 +315,12 @@ impl DetachedExactSearch {
         self.tokens.len() == 1 && self.tokens.get_token(0).len() <= 256
     }
 
+    pub(super) fn reuse_docs_reader(&self, single_partition: bool, ordinal: usize) -> bool {
+        // Bound retained readers to one default scoring chunk even if
+        // LANCE_FTS_SEARCH_CHUNK is larger. Ordinals follow metadata order.
+        single_partition || (ordinal < 16 && long_text(&self.tokens))
+    }
+
     fn binding(&self) -> &DetachedIndexBinding {
         match &self.ids {
             PlanIds::Inline(ids) => &ids.binding,
