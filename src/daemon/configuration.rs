@@ -21,7 +21,8 @@ fn key(id: &str) -> RecordKey {
 }
 
 pub(super) fn load(storage: &Storage, id: &str) -> Result<Option<Value>> {
-    let Some(revision) = storage.current(&key(id))? else {
+    let snapshot = storage.revision_snapshot()?;
+    let Some(revision) = snapshot.current(&key(id))? else {
         return Ok(None);
     };
     let pointer: Pointer = serde_json::from_str(&revision.content)?;
@@ -39,7 +40,7 @@ pub(super) fn load(storage: &Storage, id: &str) -> Result<Option<Value>> {
         {
             return Err(Error("CONFIG_CORRUPT"));
         }
-        let chunk = storage
+        let chunk = snapshot
             .revision(&part.key, part.commit_seq)?
             .ok_or(Error("CONFIG_CORRUPT"))?;
         if chunk.previous.is_some() || content.len() + chunk.content.len() > pointer.bytes {

@@ -595,7 +595,9 @@ impl Service {
                     self.finish_job(job, revision, "failed", Some("WORKFLOW_TIMEOUT"))
                         .await
                 } else {
-                    self.finish_job(job, revision, "succeeded", None).await
+                    // Joining this worker already wakes the scheduler.
+                    self.finish_and_notify_observers(job, revision, "succeeded", None)
+                        .await
                 }
             }
             Err(error) => {
@@ -1075,6 +1077,8 @@ mod tests {
 
     #[tokio::test]
     async fn legacy_published_sync_shares_the_active_reader_and_rebuild_can_retire_it() {
+        use futures::FutureExt;
+
         let (_fixture, service, _) = fixture("legacy-retirement", "").await;
         let config = service.config.pin();
         let owner = service
@@ -1121,13 +1125,20 @@ mod tests {
             .submit_retrieval("legacy-sync".into(), RetrievalRequest::Sync)
             .await
             .unwrap();
+        let wake = || service.scheduler_wake.notified().now_or_never();
+        assert!(wake().is_some());
         assert!(service.claim("legacy-sync", 0).await.unwrap());
+        let changed = service.job_changed.notified();
+        tokio::pin!(changed);
+        changed.as_mut().enable();
         service
             .clone()
             .execute_job("legacy-sync".into())
             .await
             .unwrap();
         assert_eq!(service.job("legacy-sync").unwrap().1.state, "succeeded");
+        assert!(changed.as_mut().now_or_never().is_some());
+        assert!(wake().is_none());
         assert!(
             crate::retrieval::pending_rebuild(&service.storage)
                 .unwrap()

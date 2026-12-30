@@ -1248,6 +1248,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn empty_incident_scan_does_not_wait_for_job_admission() {
+        use futures::FutureExt;
+
+        let (_dir, service, _) = fixture("idle-incidents", "").await;
+        let guard = service.admission.lock().await;
+        service.advance_incidents().now_or_never().unwrap().unwrap();
+        drop(guard);
+        service.storage.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn archived_config_reads_pointer_and_chunks_in_one_snapshot() {
+        use crate::storage::crash_tests::TRANSACTION_BEGINS;
+
+        let (_dir, service, _) = fixture("archived-config", "").await;
+        let archived = json!({"generation": 2, "data": "x".repeat(16384)});
+        configuration::save(&service.storage, &archived)
+            .await
+            .unwrap();
+        configuration::save(&service.storage, &json!({"generation": 3}))
+            .await
+            .unwrap();
+        let key = format!("daemon/config-generation/{:020}", 2);
+        TRANSACTION_BEGINS.sync_scope(Default::default(), || {
+            assert_eq!(
+                configuration::load(&service.storage, &key).unwrap(),
+                Some(archived)
+            );
+            assert_eq!(TRANSACTION_BEGINS.with(std::cell::Cell::get), 1);
+        });
+        service.storage.close().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn shutdown_collects_reload_after_its_client_timeout() {
         let (fixture, service, _) = fixture("reload-owner", "").await;
         std::fs::write(
