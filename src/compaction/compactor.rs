@@ -150,27 +150,26 @@ impl Compactor {
 		mut levels: RwLockWriteGuard<'_, LevelManifest>,
 		input: &CompactionInput,
 	) -> Result<()> {
-		// Hide tables that are being merged
-		levels.hide_tables(&input.tables_to_merge);
+		// Resolve every input before hiding any. A partial merge would still delete all inputs.
+		let mut tables = levels.get_all_tables();
+		let to_merge = input
+			.tables_to_merge
+			.iter()
+			.map(|&id| tables.remove(&id).filter(|t| t.id == id).ok_or(Error::TableNotFound(id)))
+			.collect::<Result<Vec<_>>>()?;
+		drop(tables);
 
-		// Create guard to ensure tables are unhidden on error
+		levels.hide_tables(&input.tables_to_merge);
 		let mut guard = HiddenTablesGuard::new(
 			Arc::clone(&self.options.level_manifest),
 			&input.tables_to_merge,
 		);
-
-		let tables = levels.get_all_tables();
-		let to_merge: Vec<_> =
-			input.tables_to_merge.iter().filter_map(|&id| tables.get(&id).cloned()).collect();
-
-		// Keep tables alive while iterators borrow from them
-		let iterators: Vec<BoxedLSMIterator<'_>> = to_merge
-			.iter()
-			.filter_map(|table| table.iter(None).ok())
-			.map(|iter| Box::new(iter) as BoxedLSMIterator<'_>)
-			.collect();
-
 		drop(levels);
+
+		let iterators = to_merge
+			.iter()
+			.map(|table| Box::new(table.compaction_iter()) as BoxedLSMIterator<'_>)
+			.collect();
 
 		// Write merged data, rolling over to a new output file at
 		// target_file_size boundaries. Returns the (id, path) of every

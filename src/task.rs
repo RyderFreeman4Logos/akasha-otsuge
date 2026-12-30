@@ -91,15 +91,14 @@ impl fmt::Debug for TaskManager {
 	}
 }
 
-// Level merges can take minutes. Neither the WAL flusher on a single-thread
-// runtime nor a caller closing the tree from Tokio's blocking pool can wait
-// for a worker in that pool. Each tree awaits one native merge at a time.
+// Keep the single-thread WAL runtime free during SST writes. Close can itself
+// run in a saturated Tokio blocking pool, so it must not depend on that pool.
 #[cfg(not(target_arch = "wasm32"))]
-async fn merge_level(
-	core: Arc<dyn CompactionOperations>,
-	strategy: Arc<dyn CompactionStrategy>,
-) -> Option<crate::Result<bool>> {
-	// Also finish the merge if the runtime drops this future during shutdown.
+async fn compaction_worker<T: Send + 'static>(
+	name: &'static str,
+	work: impl FnOnce() -> crate::Result<T> + Send + 'static,
+) -> Option<crate::Result<T>> {
+	// Join even if the runtime drops the future during shutdown.
 	struct Worker(Option<std::thread::JoinHandle<()>>);
 	impl Drop for Worker {
 		fn drop(&mut self) {
@@ -110,12 +109,12 @@ async fn merge_level(
 	}
 
 	let (done, result) = tokio::sync::oneshot::channel();
-	let worker = std::thread::Builder::new().name("surrealkv-merge".into()).spawn(move || {
-		let _ = done.send(core.compact(strategy));
+	let worker = std::thread::Builder::new().name(name.into()).spawn(move || {
+		let _ = done.send(work());
 	});
 	let _worker = match worker {
 		Ok(handle) => Worker(Some(handle)),
-		// No work began. Use the same retry and shutdown logic as other I/O failures.
+		// No work began. Apply the operation's usual I/O error policy.
 		Err(error) => return Some(Err(error.into())),
 	};
 	result.await.ok()
@@ -157,7 +156,26 @@ impl TaskManager {
 						let mut flush_count = 0;
 						let mut retry_wait = COMPACTION_RETRY_MIN;
 						loop {
-							match core.compact_memtable() {
+							#[cfg(not(target_arch = "wasm32"))]
+							let Some(result) = compaction_worker("surrealkv-flush", {
+								let core = Arc::clone(&core);
+								move || core.compact_memtable()
+							})
+							.await
+							else {
+								error_handler.set_error(
+									Error::ManifestWriteUncertain(
+										"memtable flush worker failed".into(),
+									),
+									BackgroundErrorReason::MemtablaFlush,
+								);
+								write_stall.signal_shutdown();
+								signal.end();
+								break 'task;
+							};
+							#[cfg(target_arch = "wasm32")]
+							let result = core.compact_memtable();
+							match result {
 								Ok(()) => {
 									flush_count += 1;
 									retry_wait = FLUSH_RETRY_MIN;
@@ -268,8 +286,12 @@ impl TaskManager {
 						let mut retry_wait = COMPACTION_RETRY_MIN;
 						loop {
 							#[cfg(not(target_arch = "wasm32"))]
-							let Some(result) =
-								merge_level(Arc::clone(&core), Arc::clone(&strategy)).await
+							let Some(result) = compaction_worker("surrealkv-merge", {
+								let core = Arc::clone(&core);
+								let strategy = Arc::clone(&strategy);
+								move || core.compact(strategy)
+							})
+							.await
 							else {
 								// A panic can interrupt manifest publication. Do not retry an
 								// unknown outcome, even if another wakeup is pending.
@@ -391,14 +413,7 @@ impl TaskManager {
 		self.memtable.notify.notify_one();
 		self.level.notify.notify_one();
 
-		// Wait for any in-progress compactions to complete (no timeout - wait
-		// indefinitely)
-		while self.memtable.is_running() || self.level.is_running() {
-			// Yield to other tasks and wait a short time before checking again
-			tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
-		}
-
-		// Now it's safe to wait for all tasks to complete
+		// A cancelled task can miss signal.end(). Joining it also waits for its native worker.
 		let task_handles = self.task_handles.lock().unwrap().take().unwrap();
 		for handle in task_handles {
 			if let Err(e) = handle.await {
@@ -502,6 +517,7 @@ mod tests {
 		/// The merges the strategy would still pick: a call of `compact` that succeeds runs one
 		/// of them, and reports that it merged tables while there was one when it picked
 		level_backlog: AtomicUsize,
+		on_flush: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
 		on_level: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
 		wake_during_compaction: std::sync::Mutex<Option<Arc<super::TaskSignal>>>,
 		error_handler: Arc<BackgroundErrorHandler>,
@@ -532,6 +548,7 @@ mod tests {
 				level_failures: AtomicUsize::new(0),
 				level_failure_is_fatal: AtomicBool::new(false),
 				level_backlog: AtomicUsize::new(0),
+				on_flush: Default::default(),
 				on_level: Default::default(),
 				wake_during_compaction: Default::default(),
 				error_handler: Arc::new(BackgroundErrorHandler::new()),
@@ -565,6 +582,10 @@ mod tests {
 			}
 
 			self.memtable_attempts.fetch_add(1, Ordering::SeqCst);
+			let hook = self.on_flush.lock().unwrap().take();
+			if let Some(hook) = hook {
+				hook();
+			}
 
 			if let Some(error) = self.next_memtable_error() {
 				return Err(error);
@@ -1144,6 +1165,30 @@ mod tests {
 	}
 
 	#[test]
+	fn stop_joins_a_flush_after_its_runtime_is_dropped() {
+		let runtime =
+			|| tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+		let owner = runtime();
+		let (release, gate) = std::sync::mpsc::channel();
+		let manager = owner.block_on(async {
+			let core = Arc::new(MockCoreInner::with_delays(0, 0));
+			let (entered, started) = tokio::sync::oneshot::channel();
+			*core.on_flush.lock().unwrap() = Some(Box::new(move || {
+				entered.send(()).unwrap();
+				gate.recv_timeout(Duration::from_secs(10)).unwrap();
+			}));
+			let manager = TaskManager::new(core, Arc::new(Options::default()), test_write_stall());
+			manager.wake_up_memtable();
+			time::timeout(Duration::from_secs(10), started).await.unwrap().unwrap();
+			manager
+		});
+		release.send(()).unwrap();
+		// The owner no longer polls the task that would end the flush pass.
+		drop(owner);
+		runtime().block_on(stop_within_a_bound(manager));
+	}
+
+	#[test]
 	fn shutdown_does_not_wait_for_tokios_busy_blocking_pool() {
 		let runtime = tokio::runtime::Builder::new_current_thread()
 			.enable_time()
@@ -1193,7 +1238,7 @@ mod tests {
 		manager.wake_up_level();
 		time::timeout(Duration::from_secs(10), started).await.unwrap().unwrap();
 
-		// The only runtime thread must still run the flush, which also wakes the
+		// The only runtime thread must still schedule the flush, which also wakes the
 		// level task again while the first merge is parked.
 		manager.wake_up_memtable();
 		wait_for(|| core.memtable_compactions.load(Ordering::SeqCst) == 1).await;
@@ -1212,7 +1257,13 @@ mod tests {
 	}
 
 	#[test(tokio::test(flavor = "current_thread"))]
-	async fn level_worker_panic_stops_writes_and_allows_shutdown() {
+	async fn worker_panic_stops_writes_and_allows_shutdown() {
+		for flush in [false, true] {
+			check_worker_panic(flush).await;
+		}
+	}
+
+	async fn check_worker_panic(flush: bool) {
 		let core = Arc::new(MockCoreInner::with_delays(0, 0));
 		let stall = test_write_stall();
 		let manager = TaskManager::new(
@@ -1220,21 +1271,36 @@ mod tests {
 			Arc::new(Options::default()),
 			Arc::clone(&stall),
 		);
-		let signal = Arc::clone(&manager.level);
-		*core.on_level.lock().unwrap() = Some(Box::new(move || {
-			signal.wake();
-			panic!("injected level worker panic");
+		let (signal, hook, attempts, reason) = if flush {
+			(
+				&manager.memtable,
+				&core.on_flush,
+				&core.memtable_attempts,
+				BackgroundErrorReason::MemtablaFlush,
+			)
+		} else {
+			(
+				&manager.level,
+				&core.on_level,
+				&core.level_attempts,
+				BackgroundErrorReason::Compaction,
+			)
+		};
+		let pending = Arc::clone(signal);
+		*hook.lock().unwrap() = Some(Box::new(move || {
+			pending.wake();
+			panic!("injected worker panic");
 		}));
-		manager.wake_up_level();
+		signal.wake();
 		wait_for(|| core.error_handler.is_db_stopped()).await;
 		let failure = core.error_handler.get_error().unwrap();
-		assert_eq!(failure.reason, BackgroundErrorReason::Compaction);
+		assert_eq!(failure.reason, reason);
 		assert_eq!(failure.severity, ErrorSeverity::FatalError);
 		assert!(matches!(failure.error, Error::ManifestWriteUncertain(_)));
 		assert!(stall.check().await.is_err());
-		assert!(!manager.level.is_running());
+		assert!(!signal.is_running());
 		stop_within_a_bound(manager).await;
-		assert_eq!(core.level_attempts.load(Ordering::SeqCst), 1);
+		assert_eq!(attempts.load(Ordering::SeqCst), 1);
 	}
 
 	#[test(tokio::test(flavor = "multi_thread"))]
@@ -1249,6 +1315,7 @@ mod tests {
 
 		task_manager.wake_up_memtable();
 		wait_for(|| core.memtable_compactions.load(Ordering::SeqCst) == 1).await;
+		wait_for(|| core.error_handler.get_error().is_none()).await;
 
 		assert_eq!(core.memtable_attempts.load(Ordering::SeqCst), 3);
 		// The failure was recorded once, and the success ended it.

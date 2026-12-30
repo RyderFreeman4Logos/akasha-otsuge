@@ -432,6 +432,76 @@ fn proof_bp2_absent_key_lookups_do_not_read_data() {
 	);
 }
 
+#[test]
+fn compaction_rejects_an_incomplete_selection_before_hiding_inputs() {
+	use crate::compaction::{CompactionChoice, CompactionInput, CompactionStrategy};
+
+	struct MissingTable;
+	impl CompactionStrategy for MissingTable {
+		fn pick_levels(&self, _: &LevelManifest) -> crate::Result<CompactionChoice> {
+			Ok(CompactionChoice::Merge(CompactionInput {
+				tables_to_merge: vec![1, 99],
+				source_level: 0,
+				target_level: 1,
+			}))
+		}
+	}
+
+	let (_dir, manifest, mut compactor) = build_l0_store(1, 64, 256 * 1024);
+	compactor.strategy = Arc::new(MissingTable);
+	assert!(matches!(compactor.compact(), Err(crate::Error::TableNotFound(99))));
+	let guard = manifest.read().unwrap();
+	assert!(guard.hidden_set.is_empty());
+	assert!(guard.find_table_by_id(1).is_some());
+}
+
+#[test]
+fn compaction_checks_cold_data_before_publishing() {
+	use crate::sstable::error::SSTableError;
+
+	let (_dir, manifest, compactor) = build_l0_store(6, 64, 256 * 1024);
+	let opts = &compactor.options.lopts;
+	let path = opts.sstable_file_path(1);
+	let mut data = std::fs::read(&path).unwrap();
+	data[10] ^= 1;
+	std::fs::write(&path, data).unwrap();
+
+	assert!(matches!(
+		compactor.compact(),
+		Err(crate::Error::SSTable(SSTableError::ChecksumVerificationFailed {
+			block_offset: 0
+		}))
+	));
+	let guard = manifest.read().unwrap();
+	assert!(guard.hidden_set.is_empty());
+	assert_eq!(guard.levels.get_levels()[0].tables.len(), 6);
+	assert_eq!(std::fs::read_dir(opts.sstable_dir()).unwrap().count(), 6);
+}
+
+#[test]
+fn compaction_reuses_hot_data_without_filling_the_cache() {
+	let (_dir, manifest, compactor) = build_l0_store(6, 64, 256 * 1024);
+	let inputs = manifest.read().unwrap().levels.get_levels()[0].tables.clone();
+	let cache = &inputs[0].opts.block_cache;
+	let first = |table: &Table| {
+		let mut iter = table.iter(None).unwrap();
+		iter.seek_first().unwrap();
+		assert!(iter.valid());
+	};
+	first(&inputs[0]);
+	let warm = cache.get_stats();
+	assert!(compactor.compact().unwrap());
+	let merged = cache.get_stats();
+	assert_eq!(merged.data_hits, warm.data_hits + 1);
+	assert!(merged.data_misses > warm.data_misses);
+
+	// A foreground reader holding the old table still fills on its first miss.
+	first(&inputs[1]);
+	assert_eq!(cache.get_stats().data_misses, merged.data_misses + 1);
+	first(&inputs[1]);
+	assert_eq!(cache.get_stats().data_hits, merged.data_hits + 1);
+}
+
 /// P3: an L0→L1 compaction splits its output at `target_file_size`
 /// boundaries — each output SST stays near the target no matter how large
 /// the merged input is, so output sizes, future compaction inputs, and

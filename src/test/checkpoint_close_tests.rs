@@ -278,6 +278,36 @@ fn is_closed_refusal(error: &Error) -> bool {
 // close() waits for the checkpoint
 // ---------------------------------------------------------------------------
 
+#[test(tokio::test(flavor = "current_thread"))]
+async fn a_background_flush_allows_immediate_commits_and_is_joined_on_close() {
+	let root = TempDir::new("flush_progress").unwrap();
+	let opts = options(root.path(), true);
+	let tree = Arc::new(Tree::new(Arc::clone(&opts)).unwrap());
+	let mut expected = put(&tree, 0..10).await;
+	let gate = hold_checkpoints(&tree, Park::InFlush);
+	tree.core.inner.rotate_memtable().unwrap();
+	tree.core.task_manager.lock().unwrap().as_ref().unwrap().wake_up_memtable();
+	until("the background flush to reach publication", || gate.reached() == 1).await;
+
+	let mut txn = tree.begin().unwrap();
+	txn.set_durability(Durability::Immediate);
+	txn.set(key_of(14), val_of(14)).unwrap();
+	within("a commit during the flush", txn.commit()).await.unwrap();
+	drop(txn);
+	expected.insert(key_of(14), val_of(14));
+	assert_eq!(tree.core.inner.immutable_count(), 1);
+	assert_contents(&tree, &expected, "before publishing the flush");
+
+	let close = spawn_close(&tree);
+	until("background task shutdown", || tree.core.task_manager.lock().unwrap().is_none()).await;
+	assert!(!close.is_finished());
+	gate.open();
+	within("closing after the flush", close).await.unwrap().unwrap();
+	let reopened = reopen(tree, &opts);
+	assert_contents(&reopened, &expected, "after reopen");
+	reopened.close().await.unwrap();
+}
+
 /// `close()` begins while a checkpoint is held at `at`. It does not return until the checkpoint
 /// is over, the checkpoint completes with a copy that opens and matches the tree, and the tree
 /// reopens with everything that was acknowledged.

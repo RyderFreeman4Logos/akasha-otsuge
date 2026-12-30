@@ -1131,22 +1131,24 @@ impl Table {
 		}
 	}
 
-	/// Reads a data block, using cache if available.
-	pub(crate) fn read_block(&self, location: &BlockHandle) -> Result<Arc<Block>> {
-		// Check cache first
-		if let Some(block) =
-			self.opts.block_cache.get_data_block(self.cache_id, location.offset() as u64)
-		{
-			return Ok(block);
-		}
+	fn cached_data_block(&self, location: &BlockHandle) -> Option<Arc<Block>> {
+		self.opts.block_cache.get_data_block(self.cache_id, location.offset() as u64)
+	}
 
-		// Cache miss: read from disk
-		let b = self.source.read_block(
+	fn load_data_block(&self, location: &BlockHandle) -> Result<Block> {
+		self.source.read_block(
 			BlockKind::Data,
 			location,
 			Arc::clone(&self.opts.internal_comparator),
-		)?;
-		let b = Arc::new(b);
+		)
+	}
+
+	/// Reads a data block, using cache if available.
+	pub(crate) fn read_block(&self, location: &BlockHandle) -> Result<Arc<Block>> {
+		if let Some(block) = self.cached_data_block(location) {
+			return Ok(block);
+		}
+		let b = Arc::new(self.load_data_block(location)?);
 
 		// Insert into cache
 		self.opts.block_cache.insert_data_block(
@@ -1401,7 +1403,11 @@ impl Table {
 	/// Creates an iterator over the table with optional range bounds.
 	pub(crate) fn iter(&self, range: Option<InternalKeyRange>) -> Result<TableIterator<'_>> {
 		let range = range.unwrap_or((Bound::Unbounded, Bound::Unbounded));
-		TableIterator::new(self, range)
+		Ok(TableIterator::new(self, range, DataRead::Cached))
+	}
+
+	pub(crate) fn compaction_iter(&self) -> TableIterator<'_> {
+		TableIterator::new(self, (Bound::Unbounded, Bound::Unbounded), DataRead::Compaction)
 	}
 
 	/// Creates an iterator over the table with a custom comparator.
@@ -1411,7 +1417,7 @@ impl Table {
 		comparator: Arc<dyn Comparator>,
 	) -> Result<TableIterator<'_>> {
 		let range = range.unwrap_or((Bound::Unbounded, Bound::Unbounded));
-		TableIterator::new_with_comparator(self, range, comparator)
+		Ok(TableIterator::new(self, range, DataRead::History(comparator)))
 	}
 
 	#[cfg(test)]
@@ -1539,6 +1545,12 @@ impl Table {
 // Table ITERATOR
 // =============================================================================
 
+enum DataRead {
+	Cached,
+	Compaction,
+	History(Arc<dyn Comparator>),
+}
+
 /// An iterator for efficient SSTable traversal.
 ///
 /// ## Architecture
@@ -1599,45 +1611,21 @@ pub(crate) struct TableIterator<'a> {
 	/// Whether the iterator has been exhausted
 	exhausted: bool,
 
-	/// Optional custom comparator for iteration.
-	/// When set, blocks are read with this comparator instead of the default.
-	/// Used for specialized iteration patterns like history queries.
-	custom_comparator: Option<Arc<dyn Comparator>>,
+	data_read: DataRead,
 }
 
 impl<'a> TableIterator<'a> {
-	pub(crate) fn new(table: &'a Table, range: InternalKeyRange) -> Result<Self> {
+	fn new(table: &'a Table, range: InternalKeyRange, data_read: DataRead) -> Self {
 		let IndexType::Partitioned(ref partitioned_index) = table.index_block;
 
-		Ok(Self {
+		Self {
 			table,
 			first_level: IndexIterator::new(partitioned_index),
 			second_level: None,
 			range,
 			exhausted: false,
-			custom_comparator: None,
-		})
-	}
-
-	/// Creates a new TableIterator with a custom comparator.
-	///
-	/// The custom comparator will be used for block iteration, enabling
-	/// specialized iteration patterns like timestamp-based history queries.
-	pub(crate) fn new_with_comparator(
-		table: &'a Table,
-		range: InternalKeyRange,
-		comparator: Arc<dyn Comparator>,
-	) -> Result<Self> {
-		let IndexType::Partitioned(ref partitioned_index) = table.index_block;
-
-		Ok(Self {
-			table,
-			first_level: IndexIterator::new(partitioned_index),
-			second_level: None,
-			range,
-			exhausted: false,
-			custom_comparator: Some(comparator),
-		})
+			data_read,
+		}
 	}
 
 	fn is_valid(&self) -> bool {
@@ -1664,13 +1652,17 @@ impl<'a> TableIterator<'a> {
 
 		let handle = self.first_level.block_handle()?;
 
-		// Load data block - use custom comparator if set, otherwise use cached version
-		let iter = if let Some(ref comparator) = self.custom_comparator {
-			let block = self.table.read_block_with_comparator(&handle, Arc::clone(comparator))?;
-			block.iter()?
-		} else {
-			let block = self.table.read_block(&handle)?;
-			block.iter()?
+		let iter = match &self.data_read {
+			DataRead::Cached => self.table.read_block(&handle)?.iter()?,
+			DataRead::History(comparator) => {
+				self.table.read_block_with_comparator(&handle, Arc::clone(comparator))?.iter()?
+			}
+			// A merge retires its inputs. Keep existing hits but leave cold blocks out of the
+			// cache.
+			DataRead::Compaction => match self.table.cached_data_block(&handle) {
+				Some(block) => block.iter()?,
+				None => self.table.load_data_block(&handle)?.into_block_iter()?,
+			},
 		};
 		self.second_level = Some(iter);
 		Ok(())

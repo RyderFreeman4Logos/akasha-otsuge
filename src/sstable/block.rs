@@ -213,7 +213,11 @@ impl Block {
 
 	/// Creates an iterator over this block.
 	pub(crate) fn iter(&self) -> Result<BlockIterator> {
-		BlockIterator::new(Arc::clone(&self.comparator), self.block.clone())
+		self.clone().into_block_iter()
+	}
+
+	pub(crate) fn into_block_iter(self) -> Result<BlockIterator> {
+		BlockIterator::new(self.comparator, self.block)
 	}
 
 	pub(crate) fn size(&self) -> usize {
