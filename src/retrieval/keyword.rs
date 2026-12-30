@@ -10,7 +10,7 @@ use lance::{
 };
 use lance_index::{
     metrics::NoOpMetricsCollector,
-    prefilter::{FilterLoader, PreFilter},
+    prefilter::PreFilter,
     scalar::{
         SargableQuery, SearchResult,
         inverted::{
@@ -105,12 +105,33 @@ fn add_corpus(global: &mut MemBM25Scorer, total_tokens: u64, num_docs: usize) ->
     Ok(())
 }
 
-struct ScopeRows(RowAddrMask);
+struct ScopeRows(Arc<RowAddrMask>);
+
+impl ScopeRows {
+    fn new(allowed: RowAddrTreeMap, visible: Arc<RowAddrMask>) -> Self {
+        Self(Arc::new(
+            RowAddrMask::from_allowed(allowed) & Arc::unwrap_or_clone(visible),
+        ))
+    }
+}
 
 #[async_trait::async_trait]
-impl FilterLoader for ScopeRows {
-    async fn load(self: Box<Self>) -> lance::Result<RowAddrMask> {
-        Ok(self.0)
+impl PreFilter for ScopeRows {
+    async fn wait_for_ready(&self) -> lance::Result<()> {
+        Ok(())
+    }
+
+    fn is_empty(&self) -> bool {
+        // An empty allow list rejects every row. The scope filter always applies.
+        false
+    }
+
+    fn mask(&self) -> Arc<RowAddrMask> {
+        self.0.clone()
+    }
+
+    fn filter_row_ids<'a>(&self, rows: Box<dyn Iterator<Item = &'a u64> + 'a>) -> Vec<u64> {
+        self.0.selected_indices(rows)
     }
 }
 
@@ -520,16 +541,16 @@ pub(super) async fn segmented_page(
                 .ok_or_else(|| error("INDEX_CORRUPT"))?;
         }
     }
-    let mut filter = DatasetPreFilter::new(
-        dataset.clone(),
-        &body,
-        Some(Box::new(ScopeRows(RowAddrMask::from_allowed(allowed)))),
-    );
-    if let Some(deleted) = deleted {
-        filter.set_deleted_fragments(deleted)
-    }
-    let filter = Arc::new(filter);
-    filter.wait_for_ready().await.map_err(index_error)?;
+    // Let Lance resolve deletions first so it never clones the full scope bitmap.
+    let visible = {
+        let mut filter = DatasetPreFilter::new(dataset.clone(), &body, None);
+        if let Some(deleted) = deleted {
+            filter.set_deleted_fragments(deleted);
+        }
+        filter.wait_for_ready().await.map_err(index_error)?;
+        filter.mask()
+    };
+    let filter = Arc::new(ScopeRows::new(allowed, visible));
     let mut best = Vec::new();
     let version = dataset.version().version;
     let missing = missing_body.len();
@@ -700,6 +721,29 @@ pub(super) async fn segmented_page(
             .await;
     }
     Ok(Some(Page { rows, tail: None }))
+}
+
+#[test]
+fn scope_filter_preserves_visibility_and_denies_an_empty_scope() {
+    let rows = |ids: &[u64]| ids.iter().copied().collect::<RowAddrTreeMap>();
+    let addresses = [1, 2, 3, 2, 1 << 32];
+    let selected = |filter: &ScopeRows| {
+        assert!(!filter.is_empty());
+        assert!(Arc::ptr_eq(&filter.mask(), &filter.mask()));
+        filter.filter_row_ids(Box::new(addresses.iter()))
+    };
+    let allowed = rows(&[1, 2, 1 << 32]);
+    let mut blocked = rows(&[1]);
+    blocked.insert_fragment(1);
+    for visible in [
+        RowAddrMask::from_block(blocked),
+        RowAddrMask::from_allowed(rows(&[2, 3])),
+    ] {
+        let filter = ScopeRows::new(allowed.clone(), Arc::new(visible));
+        assert_eq!(selected(&filter), [1, 3]);
+    }
+    let empty = ScopeRows::new(rows(&[]), Arc::default());
+    assert!(selected(&empty).is_empty());
 }
 
 #[test]
