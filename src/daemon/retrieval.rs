@@ -465,7 +465,7 @@ impl Service {
             }
             self.storage
                 .check_index_space(&config.resolved().config().paths.data_dir)?;
-            let mut progress = index
+            let (mut progress, empty) = index
                 .sync_window(
                     &self.storage,
                     target,
@@ -486,6 +486,7 @@ impl Service {
                         .sync_batch(
                             &self.storage,
                             target,
+                            empty,
                             config,
                             &self.providers,
                             &mut vector_mode,

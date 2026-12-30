@@ -1229,16 +1229,17 @@ impl Index {
             authorize,
         )
         .await
+        .map(|(progress, _)| progress)
     }
 
-    pub(crate) async fn sync_window(
+    pub(crate) async fn sync_window<'a>(
         &self,
-        storage: &Storage,
+        storage: &'a Storage,
         target: u64,
         config_generation: u64,
         mode: &mut SyncMode<'_>,
         authorize: &(impl Fn() -> Result<()> + Sync),
-    ) -> Result<Status> {
+    ) -> Result<(Status, Option<EmptyMemoryWindow<'a>>)> {
         let mut progress = storage
             .serialized_read(|| {
                 authorize()?;
@@ -1254,7 +1255,7 @@ impl Index {
             return Err(error("INDEX_GENERATION_MISMATCH"));
         }
         if before >= target {
-            return Ok(progress);
+            return Ok((progress, None));
         }
         let (end, mut completions) = mode.window(before, target);
         let mut changed = false;
@@ -1346,6 +1347,10 @@ impl Index {
         progress.indexed_rows = native_row_count(&self.table).await?;
         #[cfg(test)]
         crate::storage::crash_tests::checkpoint("index-before-progress");
+        // Even superseded references count here. A window without native writes
+        // can still have Memory outcomes the vector ledger must compute.
+        let empty = progress.lexical_watermark == end
+            && matches!(&completions, CompletionLedger::Range { records: 0, .. });
         publish_progress(
             storage,
             if self.pending {
@@ -1365,7 +1370,13 @@ impl Index {
         mode.published(&pending, progress.lexical_watermark);
         #[cfg(test)]
         crate::storage::crash_tests::checkpoint("index-after-progress");
-        Ok(progress)
+        let window = empty.then_some(EmptyMemoryWindow {
+            storage,
+            target,
+            before,
+            end,
+        });
+        Ok((progress, window))
     }
 
     pub async fn keyword(
@@ -1485,6 +1496,24 @@ struct Completion {
     key_hash: String,
     revision: u64,
     outcome: &'static str,
+}
+
+/// Consumed by the paired vector sync in this iteration. The committed outbox
+/// prefix is immutable, and the borrow binds the proof to its open store.
+pub(crate) struct EmptyMemoryWindow<'a> {
+    storage: &'a Storage,
+    target: u64,
+    before: u64,
+    end: u64,
+}
+
+impl EmptyMemoryWindow<'_> {
+    fn matches(&self, storage: &Storage, target: u64, before: u64, end: u64) -> bool {
+        std::ptr::eq(self.storage, storage)
+            && self.target == target
+            && self.before == before
+            && self.end == end
+    }
 }
 
 enum CompletionLedger {
