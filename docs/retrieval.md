@@ -142,12 +142,18 @@ For a segmented keyword ranking with distinct candidates, the search cache
 can keep the first page of Memory IDs and revisions alongside the row addresses.
 The page contains up to `top_k` rows without fusion or reranking and up to
 `max_candidates` otherwise. If it exceeds 1/32 of the search cache, the
-ranking retains only row addresses. A repeat search can reuse the IDs and
-revisions only on the same Lance snapshot and only when the cached page
-covers the request. Each candidate still goes through current authority
-checks. To fill a short page, search rechecks permission and reads the rest
-from the same snapshot. A cache hit or an unvisited tail can delay detection
-of file damage until a later read.
+ranking retains only row addresses. On the same snapshot, a repeat search
+can use the cached page if it covers the request.
+
+After a sync, search ranks candidates for the current snapshot before it
+can reuse a page. The version must advance on the same store, and every
+winning physical address must match in order. Search also checks the data
+directory, projected fields and winning fragments, including file paths,
+column mappings and deletion files. Stable row IDs and overlays rule out
+this reuse. Each candidate still goes through current authority checks.
+To fill a short page, search rechecks permission and reads the rest from
+the snapshot used for that request. A cache hit or an unvisited tail can
+delay detection of file damage until a later read.
 
 Vector rankings can reuse the same two physical columns within that budget
 when the entire ranking fits. The Lance snapshot, scope filter, limit and

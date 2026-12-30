@@ -3772,7 +3772,7 @@ impl Index {
 }
 
 #[tokio::test]
-async fn segmented_keyword_defers_only_unique_rows_on_the_same_snapshot() {
+async fn segmented_keyword_defers_only_verified_unique_rows() {
     let fixture = Fixture::new();
     let config = fixture.config();
     let store = Storage::open(&config).await.unwrap();
@@ -3807,19 +3807,19 @@ async fn segmented_keyword_defers_only_unique_rows_on_the_same_snapshot() {
     let wrapper = index.table.dataset().unwrap();
     let saved = wrapper.get().await.unwrap();
     #[cfg(target_os = "linux")]
-    let data_reads = {
+    let old_files = {
         let data = fixture
             .0
             .join("data/search")
             .join(format!("{}.lance/data", index.table.name()));
         saved.session().file_metadata_cache().clear().await;
-        reader_counts(
-            saved
-                .iter_fragments()
-                .map(|f| data.join(&f.files[0].path))
-                .collect(),
-        )
+        saved
+            .iter_fragments()
+            .map(|f| data.join(&f.files[0].path))
+            .collect::<Vec<_>>()
     };
+    #[cfg(target_os = "linux")]
+    let data_reads = reader_counts(old_files.clone());
     // The smaller ranking already has both pages cached.
     let narrow = index.keyword_page("pine", &own, 2, 1).await.unwrap();
     assert_eq!(narrow.rows, expected[..1]);
@@ -3837,6 +3837,24 @@ async fn segmented_keyword_defers_only_unique_rows_on_the_same_snapshot() {
     let replaced = index.keyword_page("pine", &own, 3, 1).await.unwrap();
     assert_eq!(replaced.rows, expected);
     assert!(replaced.tail.is_none());
+
+    // Re-score after an unrelated append, but do not project unchanged winners again.
+    append_lexical_texts(&index, 5..6, &own, std::iter::once("oak".into())).await;
+    #[cfg(target_os = "linux")]
+    let appended_reads = reader_counts(old_files);
+    let appended = index.keyword_page("pine", &own, 3, 1).await.unwrap();
+    assert_eq!(appended.rows, expected[..1]);
+    #[cfg(target_os = "linux")]
+    assert_eq!(appended_reads(), (0, 0, 3));
+    assert_eq!(
+        appended.tail.unwrap().project().await.unwrap(),
+        expected[1..]
+    );
+    // The winning addresses stay fixed, but a winning fragment has a new deletion file.
+    index.table.delete("revision = 4").await.unwrap();
+    let masked = index.keyword_page("pine", &own, 3, 1).await.unwrap();
+    assert_eq!(masked.rows, expected);
+    assert!(masked.tail.is_none());
     index.table.delete("revision = 3").await.unwrap();
     assert_eq!(warm.tail.unwrap().project().await.unwrap(), expected[1..]);
     let changed = index.keyword_page("pine", &own, 3, 1).await.unwrap();
