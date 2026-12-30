@@ -1717,13 +1717,41 @@ impl Dataset {
         }
     }
 
+    /// Return the live row count without I/O when the manifest is complete.
+    /// Writers predating writer_version may have recorded incorrect physical lengths.
+    /// Missing file metadata requires the ordinary fragment checks.
+    pub fn manifest_row_count(&self) -> Result<Option<usize>> {
+        if self.manifest.writer_version.is_none() {
+            return Ok(None);
+        }
+        let mut total = 0usize;
+        let mut complete = true;
+        for fragment in self.iter_fragments() {
+            let deleted = match &fragment.deletion_file {
+                None => Some(0),
+                Some(file) => file.num_deleted_rows,
+            };
+            let (Some(physical), Some(deleted)) = (fragment.physical_rows, deleted) else {
+                complete = false;
+                continue;
+            };
+            complete &= !fragment.files.is_empty();
+            total = physical
+                .checked_sub(deleted)
+                .and_then(|rows| total.checked_add(rows))
+                .ok_or_else(|| {
+                    Error::corrupt_file(self.base.clone(), "Invalid live row count in manifest")
+                })?;
+        }
+        Ok(complete.then_some(total))
+    }
+
     pub(crate) async fn count_all_rows(&self) -> Result<usize> {
-        let cnts = stream::iter(self.get_fragments())
-            .map(|f| async move { f.count_rows(None).await })
-            .buffer_unordered(16)
-            .try_collect::<Vec<_>>()
-            .await?;
-        Ok(cnts.iter().sum())
+        if let Some(count) = self.manifest_row_count()? {
+            return Ok(count);
+        }
+        self.count_rows_in_resolved_fragments(self.get_fragments())
+            .await
     }
 
     /// Take rows by indices.
@@ -2855,12 +2883,15 @@ impl Dataset {
         &self,
         fragments: Vec<FileFragment>,
     ) -> Result<usize> {
-        let counts = stream::iter(fragments)
+        stream::iter(fragments)
             .map(|fragment| async move { fragment.count_rows(None).await })
             .buffer_unordered(16)
-            .try_collect::<Vec<_>>()
-            .await?;
-        Ok(counts.iter().sum())
+            .try_fold(0usize, |total, count| {
+                futures::future::ready(total.checked_add(count).ok_or_else(|| {
+                    Error::corrupt_file(self.base.clone(), "Live row count overflow")
+                }))
+            })
+            .await
     }
 
     /// Resolves fragments for the given ids without scanning the manifest.

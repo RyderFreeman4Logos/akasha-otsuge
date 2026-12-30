@@ -1639,7 +1639,15 @@ impl FileFragment {
                 let (total_rows, deletion_count) =
                     futures::future::try_join(total_rows, deletion_count).await?;
 
-                Ok(total_rows - deletion_count)
+                total_rows.checked_sub(deletion_count).ok_or_else(|| {
+                    Error::corrupt_file(
+                        self.dataset.base.clone(),
+                        format!(
+                            "Deleted rows exceed physical rows in fragment {}",
+                            self.id()
+                        ),
+                    )
+                })
             }
         }
     }

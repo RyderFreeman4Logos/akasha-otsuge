@@ -3293,7 +3293,7 @@ async fn test_fast_count_rows(
         .await
         .unwrap();
 
-    let dataset = Dataset::open(&test_uri).await.unwrap();
+    let mut dataset = Dataset::open(&test_uri).await.unwrap();
     dataset.validate().await.unwrap();
     assert_eq!(10, dataset.fragments().len());
     assert_eq!(400, dataset.count_rows(None).await.unwrap());
@@ -3304,6 +3304,53 @@ async fn test_fast_count_rows(
             .await
             .unwrap()
     );
+
+    assert_eq!(dataset.manifest_row_count().unwrap(), Some(400));
+    dataset.delete("i < 10").await.unwrap();
+    assert_eq!(dataset.manifest_row_count().unwrap(), Some(390));
+    assert_eq!(dataset.count_rows(None).await.unwrap(), 390);
+
+    // Keep the files unchanged to exercise legacy and partial metadata fallbacks.
+    let mut old = dataset.clone();
+    let manifest = Arc::make_mut(&mut old.manifest);
+    manifest.writer_version = None;
+    Arc::make_mut(&mut manifest.fragments)[0].physical_rows = Some(12);
+    assert_eq!(old.manifest_row_count().unwrap(), None);
+    assert_eq!(old.count_rows(None).await.unwrap(), 390);
+
+    let mut missing = dataset.clone();
+    let fragments = Arc::make_mut(&mut Arc::make_mut(&mut missing.manifest).fragments);
+    fragments[0]
+        .deletion_file
+        .as_mut()
+        .unwrap()
+        .num_deleted_rows = None;
+    fragments[1].physical_rows = None;
+    assert_eq!(missing.manifest_row_count().unwrap(), None);
+    assert_eq!(missing.count_rows(None).await.unwrap(), 390);
+    let fragments = Arc::make_mut(&mut Arc::make_mut(&mut missing.manifest).fragments);
+    fragments[0].physical_rows = Some(9);
+    assert!(missing.count_rows(None).await.is_err());
+    let fragments = Arc::make_mut(&mut Arc::make_mut(&mut missing.manifest).fragments);
+    fragments[0].physical_rows = Some(40);
+    fragments[2].physical_rows = Some(usize::MAX - 320);
+    assert_eq!(missing.manifest_row_count().unwrap(), None);
+    assert!(missing.count_rows(None).await.is_err());
+
+    let mut invalid = dataset.clone();
+    Arc::make_mut(&mut Arc::make_mut(&mut invalid.manifest).fragments)[0]
+        .files
+        .clear();
+    assert_eq!(invalid.manifest_row_count().unwrap(), None);
+    assert!(invalid.count_rows(None).await.is_err());
+
+    let fragments = Arc::make_mut(&mut Arc::make_mut(&mut dataset.manifest).fragments);
+    fragments[0].physical_rows = Some(9);
+    assert!(dataset.count_rows(None).await.is_err());
+    let fragments = Arc::make_mut(&mut Arc::make_mut(&mut dataset.manifest).fragments);
+    fragments[0].physical_rows = Some(40);
+    fragments[1].physical_rows = Some(usize::MAX);
+    assert!(dataset.count_rows(None).await.is_err());
 }
 
 #[rstest]
