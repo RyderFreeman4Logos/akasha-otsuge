@@ -113,7 +113,15 @@ active at the final check; historical selections resolve at the requested point.
 Current-state preparation and receipt replay can reuse a verified Memory
 head from the same open store when the full key and commit sequence match.
 A different revision still requires a snapshot read. Reuse may delay detection
-of damage until a physical read. Authorization and source checks still run.
+of damage until a physical read.
+
+For a current selection, the store keeps up to 320 verified source ranges
+and their scopes. The event ID, revision, text digest and both UTF-8 byte
+offsets must all match. Current receipt replay can reuse the same checks.
+Each use checks the live grant against the original scope. Historical reads,
+explicit source validation during preparation and requests for source text
+still read the source. Reopening the store starts with an empty cache.
+As with Memory heads, a cache hit can delay detection of disk damage.
 
 `prepare_recall` writes the exact output once as immutable Evidence, and a compact
 `RecallRecord` as State, in one durable commit. Receipt ID equals request ID.

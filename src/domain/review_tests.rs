@@ -570,6 +570,156 @@ async fn recall_selection_shares_one_snapshot_without_changing_revision_checks()
 }
 
 #[tokio::test]
+async fn recall_reuses_only_exact_current_spans_and_rechecks_source_permission() {
+    async fn reads<T>(expected: usize, operation: impl Future<Output = T>) -> T {
+        SPAN_READS
+            .scope(std::cell::Cell::new(0), async {
+                let result = operation.await;
+                assert_eq!(SPAN_READS.with(std::cell::Cell::get), expected);
+                result
+            })
+            .await
+    }
+
+    let root = std::env::temp_dir().join(format!("akasha-recall-span-{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    let _fixture = Fixture(root.clone());
+    let store = Storage::open(&config(&root)).await.unwrap();
+    let domain = Domain::new(&store);
+    let reader = context();
+    seed(&store).await;
+    let mut write = MemoryWrite {
+        request_id: "project-fact".into(),
+        memory_id: "fact".into(),
+        expected_revision: None,
+        draft: domain.memory("memory").unwrap().unwrap().record.draft,
+    };
+    // The fact is narrower than its source. Only the latter will lose permission.
+    write.draft.scope.project = Some("project".into());
+    let span = write.draft.source_spans[0].clone();
+    let ingress = Ingress::tool("compiler", "controlled-fixture", scope()).unwrap();
+    let automatic = Policy {
+        mode: ReviewMode::Automatic,
+        ..policy()
+    };
+    domain.propose(&write, &ingress, &automatic).await.unwrap();
+    let fact = domain.active("fact").unwrap().unwrap();
+    let mut draft = RecallDraft {
+        request_id: "current".into(),
+        output: "fixture".into(),
+        scope: write.draft.scope.clone(),
+        read_seq: fact.revision.commit_seq,
+        retrieval_mode: RetrievalMode::CurrentState,
+        selected: vec![fact.revision],
+        sources: vec![],
+        status: RecallStatus::Found,
+        coverage: Coverage {
+            complete: true,
+            gaps: vec![],
+        },
+        truncation: None,
+        config_generation: 1,
+        index_generation: None,
+    };
+    let prepare = async |count, draft: &RecallDraft| {
+        reads(count, domain.prepare_recall(&reader, draft)).await
+    };
+    prepare(1, &draft).await.unwrap();
+    draft.request_id = "warm".into();
+    prepare(0, &draft).await.unwrap();
+    reads(0, domain.read_recall_receipt(&reader, "current", true))
+        .await
+        .unwrap();
+    let mut history = draft.clone();
+    history.request_id = "history".into();
+    history.retrieval_mode = RetrievalMode::HistoricalState;
+    prepare(1, &history).await.unwrap();
+    reads(1, domain.recall_receipt(&reader, "history"))
+        .await
+        .unwrap();
+    let mut explicit = draft.clone();
+    explicit.request_id = "explicit".into();
+    explicit.sources.push(span.clone());
+    assert_eq!(
+        prepare(1, &explicit).await.unwrap_err().code,
+        "SCOPE_DENIED"
+    );
+    let source = reads(1, async { domain.span(&span) }).await.unwrap();
+    assert_eq!(source.payload.text, write.draft.claim);
+
+    // Persist internally consistent memory metadata with a broken evidence link.
+    // Normal proposal admission would reject the link before recall could inspect it.
+    for name in ["start", "end", "digest", "revision", "event"] {
+        let mut bad = span.clone();
+        match name {
+            "start" => bad.start = span.end,
+            "end" => bad.end += 1,
+            "digest" => bad.content_sha256 = hash(b"other"),
+            "revision" => bad.revision = draft.read_seq,
+            "event" => bad.event_id = "absent".into(),
+            _ => unreachable!(),
+        }
+        write.request_id = format!("write-{name}");
+        write.memory_id = name.into();
+        write.draft.source_spans[0] = bad;
+        let mut record = fact.record.clone();
+        record.draft = write.draft.clone();
+        record.semantic_sha256 = semantic_hash(name, &record.draft, &record.provenance).unwrap();
+        domain.persist(&write, record).await.unwrap();
+        let mut invalid = draft.clone();
+        invalid.request_id = format!("read-{name}");
+        invalid.selected[0] = domain.active(name).unwrap().unwrap().revision;
+        invalid.read_seq = invalid.selected[0].commit_seq;
+        assert_eq!(
+            prepare(1, &invalid).await.unwrap_err().code,
+            "INVALID_EVIDENCE",
+            "{name}"
+        );
+    }
+    store.close().await.unwrap();
+    drop(store);
+    let store = Storage::open(&config(&root)).await.unwrap();
+    let domain = Domain::new(&store);
+    // A cold replay can verify an archived span but cannot populate the cache.
+    for _ in 0..2 {
+        reads(1, domain.recall_receipt(&reader, "current"))
+            .await
+            .unwrap();
+    }
+    history.request_id = "past".into();
+    history.retrieval_mode = RetrievalMode::RevisionHistory;
+    reads(1, domain.prepare_recall(&reader, &history))
+        .await
+        .unwrap();
+    draft.request_id = "reopened".into();
+    reads(1, domain.prepare_recall(&reader, &draft))
+        .await
+        .unwrap();
+    reads(0, domain.recall_receipt(&reader, "current"))
+        .await
+        .unwrap();
+    let grant = store.receipt("grant").unwrap().unwrap().commit_seq;
+    domain
+        .set_read_grant("shrink", "operator", Some(&draft.scope), Some(grant), 1)
+        .await
+        .unwrap();
+    assert!(matches!(
+        domain.get(&reader, "fact", None).await.unwrap().data,
+        MemoryState::Active(_)
+    ));
+    draft.request_id = "denied".into();
+    let denied = reads(0, domain.prepare_recall(&reader, &draft))
+        .await
+        .unwrap_err();
+    assert_eq!(denied.code, "READ_DENIED");
+    let denied = reads(0, domain.recall_receipt(&reader, "current"))
+        .await
+        .unwrap_err();
+    assert_eq!(denied.code, "READ_DENIED");
+    store.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn recall_loads_one_live_grant_per_serialized_operation() {
     use futures::FutureExt;
     use history::GRANT_READS;

@@ -10,6 +10,7 @@ pub(crate) struct ReadState {
     empty: EmptyStateRanges,
     members: StateMembers,
     rules: RuleFreePages,
+    pub(crate) verified_spans: crate::domain::VerifiedSpans,
     heads: BTreeMap<RecordKey, Revision>,
     invalidations: u64,
     #[cfg(test)]
