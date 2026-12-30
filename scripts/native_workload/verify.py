@@ -16,7 +16,20 @@ from .operations_by_role import body
 from .schedule import clients, offers, summarize
 
 
+class UnreconciledOriginals(ValueError):
+    def __init__(self, report):
+        super().__init__("unreconciled original admission")
+        self.report = report
+
+
 def original_oracles(run, admission, result):
+    originals, conflicts, unreconciled = _collect_originals(run, admission, result)
+    if unreconciled:
+        raise ValueError("unreconciled original admission")
+    return originals, conflicts
+
+
+def _collect_originals(run, admission, result):
     plan = admission["plan"]
     duration = admission["config"]["execution"]["seconds"]
     run_id = plan["run_id"]
@@ -28,6 +41,8 @@ def original_oracles(run, admission, result):
     originals = {}
     offered = set()
     accepted = {}
+    failed = set()
+    unreconciled = 0
     conflicts = 0
     for row in records(run / "requests.jsonl"):
         event = row["event"]
@@ -46,12 +61,17 @@ def original_oracles(run, admission, result):
                 if key in offered:
                     raise ValueError("duplicate offered identity")
                 offered.add(key)
-            elif row["kind"] == "original_write" and row["outcome"]["status"] == "success":
-                if key in accepted or row["outcome"]["duplicate_reused_exact_receipt"] != (
+            elif row["kind"] == "original_write":
+                outcome = row["outcome"]
+                if key in accepted or key in failed:
+                    raise ValueError("inconsistent original receipt")
+                if outcome["status"] == "error":
+                    failed.add(key)
+                    continue
+                if outcome["status"] != "success" or outcome["duplicate_reused_exact_receipt"] != (
                     row["ordinal"] % 10 == 9
                 ):
                     raise ValueError("inconsistent original receipt")
-                outcome = row["outcome"]
                 if (
                     outcome["receipt"]["id"] != key
                     or outcome["receipt"]["state"] != "succeeded"
@@ -67,13 +87,13 @@ def original_oracles(run, admission, result):
         if row["kind"] != "original_write":
             continue
         key = row["identity"]
-        if key not in accepted or key in originals:
+        if key in originals or (key not in accepted and key not in failed):
             raise ValueError("unreconciled original admission")
         oracle = row["oracle"]
         client, kind, n = expected[key]
         raw = body(key).encode()
         if (
-            oracle != accepted[key]
+            (key in accepted and oracle != accepted[key])
             or len(raw) != 4096
             or oracle["raw_sha256"] != hashlib.sha256(raw).hexdigest()
             or oracle["text_sha256"] != oracle["raw_sha256"]
@@ -96,10 +116,15 @@ def original_oracles(run, admission, result):
             }
         ):
             raise ValueError("original expectation differs from offered source")
-        originals[key] = oracle
-    if not originals or originals.keys() != accepted.keys():
+        if key in failed:
+            # Consume exactly one preparation per failed outcome. It proves no success.
+            failed.remove(key)
+            unreconciled += 1
+        else:
+            originals[key] = oracle
+    if failed or not originals or originals.keys() != accepted.keys():
         raise ValueError("missing original preparations")
-    return originals, conflicts
+    return originals, conflicts, unreconciled
 
 
 def verify(run: Path, reader: Path):
@@ -123,7 +148,7 @@ def verify(run: Path, reader: Path):
     data = Path(configured).resolve(strict=True)
     if not data.is_dir() or not any(data.iterdir()):
         raise ValueError("closed native store expected")
-    originals, conflicts = original_oracles(run, admission, result)
+    originals, conflicts, unreconciled = _collect_originals(run, admission, result)
     exe = reader.resolve(strict=True)
     snapshot = None
     # Both pipes can exceed the kernel buffer on the full run. Bound scratch to
@@ -151,7 +176,7 @@ def verify(run: Path, reader: Path):
                 raise ValueError("native acknowledgment disagrees with original")
         if replies.read(1):
             raise ValueError("unexpected extra acknowledgment")
-    return dict(
+    report = dict(
         interval_thresholds_pass=result["assessment"]["interval_thresholds_pass"],
         interval_gaps=result["assessment"]["gaps"],
         full_native_acceptance=False,
@@ -162,6 +187,10 @@ def verify(run: Path, reader: Path):
         reader_sha256=digest(exe),
         run_result_sha256=digest(run / "result.json"),
     )
+    if unreconciled:
+        report.update(status="UNRECONCILED_ORIGINAL_ADMISSION", unreconciled_originals=unreconciled)
+        raise UnreconciledOriginals(report)
+    return report
 
 
 if __name__ == "__main__":
@@ -169,4 +198,9 @@ if __name__ == "__main__":
     parser.add_argument("run", type=Path)
     parser.add_argument("reader", type=Path)
     args = parser.parse_args()
-    print(json.dumps(verify(args.run, args.reader)))
+    try:
+        report = verify(args.run, args.reader)
+    except UnreconciledOriginals as error:
+        print(json.dumps(error.report))
+        raise SystemExit(1)
+    print(json.dumps(report))

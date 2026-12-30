@@ -85,8 +85,9 @@ pub struct RecallReceipt {
     pub recorded_at_ms: u64,
 }
 
-const ENGINE: &str = "surrealkv-1.0.0@164e86c4fce1b6264a79bcf95c62262bb1367e45";
-const PRIOR_ENGINES: [&str; 4] = [
+const ENGINE: &str = "surrealkv-1.0.0@6c9ce307739b9d6eb2e11e0f67448277d4909863";
+const PRIOR_ENGINES: [&str; 5] = [
+    "surrealkv-1.0.0@164e86c4fce1b6264a79bcf95c62262bb1367e45",
     "surrealkv-1.0.0@a543ffc8e966158b91dc1b616eb0706b5926850a",
     "surrealkv-1.0.0@1f8ed2f7d89a9edd57876aaf98d5d7de15e938e2",
     "surrealkv-1.0.0@44b0e6c7e864866ce97714283abf1d4fdabb6c01",
@@ -239,8 +240,15 @@ impl Domain<'_> {
             let memory = if draft.retrieval_mode == RetrievalMode::RevisionHistory {
                 memory
             } else {
-                point
-                    .get(&adoption_key(&reference.key.id))?
+                let key = adoption_key(&reference.key.id);
+                let state = if draft.retrieval_mode == RetrievalMode::CurrentState
+                    && let Some(state) = heads.cached_revision(&key, reference.commit_seq)
+                {
+                    Some(state)
+                } else {
+                    point.get(&key)?
+                };
+                state
                     .map(|state| self.resolve_adoption(state, &reference.key.id, Some(memory)))
                     .transpose()?
                     .filter(|v| v.record.lifecycle == Lifecycle::Active && v.revision == *reference)

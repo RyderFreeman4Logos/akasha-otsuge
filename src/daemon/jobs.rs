@@ -876,7 +876,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_serial_capture_completion_wakes_observers_and_relies_on_the_join() {
+    async fn capture_completion_wakes_observers_and_relies_on_the_join() {
         use futures::FutureExt;
         for cap in [1, 2] {
             let (root, service, binding) = fixture(
@@ -897,11 +897,15 @@ mod tests {
             tokio::pin!(changed);
             changed.as_mut().enable();
             let mut running = JoinSet::new();
+            if cap == 2 {
+                running.spawn(std::future::pending());
+            }
             running.spawn(service.clone().execute_job("capture".into()));
             running.join_next().await.unwrap().unwrap().unwrap();
+            assert_eq!(running.len(), cap - 1);
             assert_eq!(service.job("capture").unwrap().1.state, "succeeded");
             assert!(changed.as_mut().now_or_never().is_some());
-            assert_eq!(wake().is_some(), cap > 1);
+            assert!(wake().is_none());
             service.storage.close().await.unwrap();
         }
     }
@@ -3751,20 +3755,10 @@ impl Service {
                             .await;
                     }
                     if !more {
-                        // Joining the sole worker already wakes the scheduler for a full scan.
-                        let slots = self
-                            .config
-                            .pin()
-                            .resolved()
-                            .config()
-                            .runtime
-                            .max_concurrent_jobs;
-                        if slots == 1 {
-                            return self
-                                .finish_and_notify_observers(job, revision, "succeeded", None)
-                                .await;
-                        }
-                        return self.finish_job(job, revision, "succeeded", None).await;
+                        // Joining this worker wakes the scheduler even if another slot is busy.
+                        return self
+                            .finish_and_notify_observers(job, revision, "succeeded", None)
+                            .await;
                     }
                     if !reached
                         && !matches!(
