@@ -166,7 +166,8 @@ and 32 MiB respectively. Model, retrieval and ordinary consult jobs charge their
 stored JSON size until execution starts. Editor consults and other jobs that can
 return to the queue each reserve one full 128 KiB storage record through
 completion. The reservation covers checkpoint growth while the job runs.
-Admission recomputes these charges from active jobs on disk. The separate
+Admission totals the charges for all active jobs. It reuses a job's charge
+when its commit sequence and content digest still match. The separate
 `runtime.max_queued_jobs` setting counts waiting jobs when accepting new work.
 A full queue returns `RESOURCE_BUSY` with `retry_when=capacity_available`.
 The CLI exits with status 4. Retry the request with its original idempotency key

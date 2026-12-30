@@ -138,7 +138,11 @@ The verifier reopens the same store, matches journal identities to the
 offered schedule, and checks every accepted capture against its publication
 receipt. A completed interval that missed a performance target can still verify
 its acknowledged originals. The output retains that interval verdict and its
-gaps. An ambiguous prepared write or inconsistent journal requires reconciliation.
+gaps. When a prepared original has an error outcome, the verifier still checks
+the acknowledged originals. If those checks pass, it reports their count and
+the number of unresolved preparations (`unreconciled_originals`), then exits
+with status 1. The failed writes still require reconciliation. Inconsistent
+journals or failed readbacks prevent a verification report.
 A short run validates this path at its recorded scale. Corpus
 coverage, historical revisions, ANN recall, overload and recovery have
 separate acceptance criteria in [the storage specification](../spec/08.md).

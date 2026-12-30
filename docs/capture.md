@@ -64,10 +64,13 @@ transaction before preparing changes. A retry at the same boundary reuses the
 original receipt even if the configuration generation has changed.
 
 Checkpoint reads can reuse a verified revision in the bounded storage head
-cache. Writers invalidate the key before publication. Reads bypass the cache
-while a writer holds the lock or a WAL intent awaits reconciliation. Each read
-still validates the checkpoint against the binding. A cache hit can delay
-detection of physical damage to the stored revision until the next uncached read.
+cache. Writers invalidate changed keys before publication. While a writer
+holds the lease or a WAL intent awaits reconciliation, a poll reads the head
+from a native snapshot. It can reuse a cached revision only if the key and
+commit sequence match. Otherwise it reads the revision from the same snapshot.
+These polls never populate the cache. Each read still validates the checkpoint
+against its binding. A cache hit can delay detection of physical damage until
+the next uncached read.
 
 Message events contain a logical message ID and either `delta { index }` or
 `final`. A delta index accepts only one normalized text. The first final is

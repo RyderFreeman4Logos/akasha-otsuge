@@ -617,12 +617,14 @@ class AdmissionEvidence(unittest.IsolatedAsyncioTestCase):
         import hashlib
         import json
         import os
+        import subprocess
+        import sys
         from scripts.native_workload.operations_by_role import body
         from scripts.native_workload.schedule import clients, offers
-        from scripts.native_workload.verify import verify
+        from scripts.native_workload.verify import original_oracles, verify
 
-        for ambiguous in (False, True):
-            with self.subTest(ambiguous=ambiguous), tempfile.TemporaryDirectory() as tmp:
+        for case in ("complete", "ambiguous", "duplicate", "wrong_oracle", "missing"):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
                 data = root / "data"
                 data.mkdir()
@@ -645,6 +647,7 @@ class AdmissionEvidence(unittest.IsolatedAsyncioTestCase):
                 names = ["requests.jsonl", "preparations.jsonl", "metrics.jsonl"]
                 req, prep, metrics = [Journal(root / name) for name in names]
                 selected = clients()
+                dispatched = (0,) if case == "complete" else (0, 1)
                 await req.append(
                     dict(
                         event="interval",
@@ -661,7 +664,7 @@ class AdmissionEvidence(unittest.IsolatedAsyncioTestCase):
                             identity=key, client=client["client"], kind=client["kind"], ordinal=n
                         )
                         await req.append(dict(event="offered", due_s=due, **fields))
-                        if client["client"] != 0 and not (ambiguous and client["client"] == 1):
+                        if client["client"] not in dispatched:
                             await req.append(
                                 dict(event="not_dispatched", identity=key, reason="missed_slot")
                             )
@@ -688,7 +691,13 @@ class AdmissionEvidence(unittest.IsolatedAsyncioTestCase):
                                 branch_or_version=None,
                             ),
                         )
-                        await prep.append(dict(identity=key, kind="original_write", oracle=oracle))
+                        if number == 1 and case == "wrong_oracle":
+                            oracle["event_id"] = "wrong"
+                        preparation = dict(identity=key, kind="original_write", oracle=oracle)
+                        if number != 1 or case != "missing":
+                            await prep.append(preparation)
+                        if number == 1 and case == "duplicate":
+                            await prep.append(preparation)
                         outcome = (
                             dict(
                                 status="success",
@@ -698,7 +707,12 @@ class AdmissionEvidence(unittest.IsolatedAsyncioTestCase):
                                 unique_original_bytes=4096,
                             )
                             if number == 0
-                            else dict(status="error", effect_may_have_started=True)
+                            else dict(
+                                status="error",
+                                code="RESOURCE_BUSY",
+                                detail=dict(admission="slot_timeout"),
+                                effect_may_have_started=True,
+                            )
                         )
                         await req.append(
                             dict(
@@ -725,19 +739,51 @@ class AdmissionEvidence(unittest.IsolatedAsyncioTestCase):
                         )
                     )
                 )
+                if case in ("duplicate", "wrong_oracle", "missing"):
+                    with self.assertRaises(ValueError):
+                        verify(root, root / "unused")
+                    continue
                 reader = root / "reader"
                 reader.write_text(
-                    "#!/usr/bin/env python3\nimport json,sys\nfor n,line in enumerate(sys.stdin,1):\n r=json.loads(line); print(json.dumps(dict(verified=n,read_seq=7,event_revision=6,raw_sha256=r['raw_sha256'],text_sha256=r['text_sha256'])))\n"
+                    "#!/usr/bin/env python3\nimport json,sys\n"
+                    "for n,line in enumerate(sys.stdin,1):\n"
+                    "    r=json.loads(line)\n"
+                    "    assert r['source']['thread'] == 'client-0'\n"
+                    "    print(json.dumps(dict(verified=n,read_seq=7,event_revision=6,"
+                    "raw_sha256=r['raw_sha256'],text_sha256=r['text_sha256'])))\n"
                 )
                 reader.chmod(0o700)
-                if ambiguous:
+                if case == "ambiguous":
                     with self.assertRaisesRegex(ValueError, "unreconciled original"):
+                        original_oracles(
+                            root,
+                            json.loads((root / "admission.json").read_bytes()),
+                            json.loads((root / "result.json").read_bytes()),
+                        )
+                    with self.assertRaisesRegex(ValueError, "unreconciled original") as caught:
+                        verify(root, reader)
+                    verified = caught.exception.report
+                    self.assertEqual(verified["status"], "UNRECONCILED_ORIGINAL_ADMISSION")
+                    self.assertEqual(verified["unreconciled_originals"], 1)
+                    self.assertFalse(verified["full_native_acceptance"])
+                    cli = await asyncio.to_thread(
+                        subprocess.run,
+                        [sys.executable, "-m", "scripts.native_workload.verify", root, reader],
+                        cwd=Path(__file__).resolve().parents[1],
+                        capture_output=True,
+                    )
+                    self.assertEqual(cli.returncode, 1)
+                    self.assertEqual(json.loads(cli.stdout), verified)
+                    reader.write_text(reader.read_text().replace("verified=n", "verified=n+1"))
+                    with self.assertRaisesRegex(ValueError, "acknowledgment disagrees"):
                         verify(root, reader)
                 else:
                     verified = verify(root, reader)
-                    self.assertEqual(verified["verified_originals"], 1)
-                    self.assertFalse(verified["interval_thresholds_pass"])
-                    self.assertEqual(verified["interval_gaps"], ["RSS p99"])
+                self.assertEqual(verified["verified_originals"], 1)
+                self.assertEqual(verified["verified_bytes"], 4096)
+                self.assertEqual(verified["read_seq"], 7)
+                self.assertFalse(verified["interval_thresholds_pass"])
+                self.assertEqual(verified["interval_gaps"], ["RSS p99"])
 
     def test_performance_failure_reaches_journal_integrity_check(self):
         import json

@@ -112,8 +112,10 @@ active at the final check; historical selections resolve at the requested point.
 
 Current-state preparation and receipt replay can reuse a verified Memory
 head from the same open store when the full key and commit sequence match.
-A different revision still requires a snapshot read. Reuse may delay detection
-of damage until a physical read.
+Current-state preparation can also reuse the adoption head at the selected
+revision. A pending proposal may change the Memory head alone. Historical
+adoption and cache misses still use the requested snapshot. Reuse may delay
+detection of damage until a physical read.
 
 For a current selection, the store keeps up to 320 verified source ranges
 and their scopes. The event ID, revision, text digest and both UTF-8 byte

@@ -457,7 +457,9 @@ async fn recall_selection_shares_one_snapshot_without_changing_revision_checks()
     let hits = store.head_hits().await;
     draft.request_id = "warm".into();
     assert_eq!(begins(&draft).await, empty);
-    assert_eq!(store.head_hits().await, hits + 1);
+    // Selection reuses both the exact memory and its adoption head.
+    assert_eq!(store.head_hits().await, hits + 2);
+    let hits = store.head_hits().await;
 
     let error_code = async |draft: &RecallDraft| {
         domain
@@ -496,7 +498,7 @@ async fn recall_selection_shares_one_snapshot_without_changing_revision_checks()
     // Revision history may include an unadopted proposal and the later approval.
     draft.retrieval_mode = RetrievalMode::RevisionHistory;
     assert_eq!(begins(&draft).await, empty);
-    assert_eq!(store.head_hits().await, hits + 1);
+    assert_eq!(store.head_hits().await, hits);
 
     let replay = async |request: &str, check_selected| {
         TRANSACTION_BEGINS
@@ -512,7 +514,7 @@ async fn recall_selection_shares_one_snapshot_without_changing_revision_checks()
     let baseline = replay("empty", false).await;
     assert_eq!(replay("historical", false).await, baseline);
     // Only the approval matches, not the earlier proposal with the same key.
-    assert_eq!(store.head_hits().await, hits + 2);
+    assert_eq!(store.head_hits().await, hits + 1);
     let checked = replay("current", true).await;
     // Only the live adoption read point is additional.
     assert_eq!(checked, baseline + 1);
@@ -548,7 +550,7 @@ async fn recall_selection_shares_one_snapshot_without_changing_revision_checks()
         .find(|item| item.proposal_revision == pending.commit_seq)
         .unwrap();
     let evidence = CandidateEvidence {
-        review_id: review.id,
+        review_id: review.id.clone(),
         revision: domain.memory("memory").unwrap().unwrap().revision,
     };
     draft.selected.remove(0);
@@ -558,7 +560,8 @@ async fn recall_selection_shares_one_snapshot_without_changing_revision_checks()
     draft.request_id = "older".into();
     assert_eq!(begins(&draft).await, empty);
     assert_eq!(replay("current", false).await, baseline);
-    assert_eq!(store.head_hits().await, hits);
+    // The pending proposal changed the memory head alone.
+    assert_eq!(store.head_hits().await, hits + 1);
     draft.request_id = "mixed".into();
     domain
         .prepare_consult_recall(&reader, &draft, &[evidence])
@@ -566,6 +569,29 @@ async fn recall_selection_shares_one_snapshot_without_changing_revision_checks()
         .unwrap();
     assert_eq!(replay("mixed", false).await, baseline);
     assert_eq!(replay("mixed", true).await, checked);
+
+    let replacement = ReviewDecision {
+        id: review.id,
+        expected_revision: review.revision,
+        ..decision
+    };
+    let preview = domain
+        .preview_decision(&reader, "replace", &replacement, &policy())
+        .await
+        .unwrap();
+    domain
+        .apply_decision(
+            &reader,
+            "replace",
+            &replacement,
+            &preview.preview_sha256,
+            "fixture-operator",
+            &policy(),
+        )
+        .await
+        .unwrap();
+    draft.request_id = "superseded".into();
+    assert_eq!(error_code(&draft).await, "STALE_RECALL");
     store.close().await.unwrap();
 }
 

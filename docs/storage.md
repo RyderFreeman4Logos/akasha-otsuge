@@ -2,19 +2,22 @@
 
 The authority store uses Apache-2.0 SurrealKV 1.0.0 with the [upstream fix for
 writers waiting on L0 compaction](https://github.com/surrealdb/surrealkv/pull/519).
-Each tree runs one level merge at a time on a separate thread so the storage
-runtime can flush writes. Shutdown waits for an active merge. When the source
-and target levels each contain strictly disjoint point ranges, the default
-picker discounts candidates that would rewrite more than the target file size
-times the level multiplier. The merge still includes every overlapping table.
+On native hosts each tree can run one memtable flush and one level merge
+on separate threads while the storage runtime services the write-ahead log.
+Shutdown waits for both workers. Merges validate the selected tables before
+hiding them and reuse cached data blocks without caching cold blocks.
+When the source and target levels each contain strictly disjoint point ranges,
+the default picker discounts candidates that would rewrite more than the target
+file size times the level multiplier. The merge still includes every overlapping
+table.
 Immediate commits sync the write-ahead log. They sync the value log first
 when it has outstanding writes, including writes from earlier groups.
-[Engine changes](https://github.com/RyderFreeman4Logos/akasha-otsuge/compare/4338a790c8edc56ef5ea1e46157427af4815be3c...164e86c4fce1b6264a79bcf95c62262bb1367e45)
+[Engine changes](https://github.com/RyderFreeman4Logos/akasha-otsuge/compare/164e86c4fce1b6264a79bcf95c62262bb1367e45...6c9ce307739b9d6eb2e11e0f67448277d4909863)
 
 The native files and format-2 marker are unchanged. New recall receipts record
 the exact writer revision pinned in Cargo.lock. This build also replays receipts
-from `4338a79`, `44b0e6c`, `1f8ed2f` and `a543ffc`. Those builds reject receipts
-written by this revision.
+from `164e86c`, `4338a79`, `44b0e6c`, `1f8ed2f` and `a543ffc`. Those builds reject
+receipts written by this revision.
 Keep a pre-upgrade checkpoint for a complete application rollback.
 
 LanceDB stores the derived indexes.
