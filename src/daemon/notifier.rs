@@ -141,22 +141,24 @@ impl Service {
     async fn project_notifications(&self, scan: &mut u64) -> Result<()> {
         const PAGE: u64 = 32;
         let cursor_key = state_key("notification/cursor".into());
-        let cursor = self.storage.current(&cursor_key)?;
+        let snapshot = self.storage.revision_snapshot()?;
+        let cursor = snapshot.current(&cursor_key)?;
         let durable = cursor
             .as_ref()
             .map(|r| serde_json::from_str::<u64>(&r.content))
             .transpose()?
             .unwrap_or(0)
-            .max(self.storage.import_identity()?.map_or(0, |i| i.commit_seq));
+            .max(snapshot.import_identity()?.map_or(0, |i| i.commit_seq));
         let start = durable.max(*scan);
-        let end = self.storage.sequence()?.min(start.saturating_add(PAGE));
+        let end = snapshot.sequence()?.min(start.saturating_add(PAGE));
         let mut external = start;
-        let mut saw_notification_source = false;
+        let mut page = Some(snapshot);
         for seq in start + 1..=end {
-            let entry = self
-                .storage
-                .outbox(seq)?
-                .ok_or(Error("NOTIFICATION_CORRUPT"))?;
+            let entry = match &page {
+                Some(snapshot) => snapshot.outbox(seq)?,
+                None => self.storage.outbox(seq)?,
+            }
+            .ok_or(Error("NOTIFICATION_CORRUPT"))?;
             for reference in entry.revisions {
                 if !reference.key.id.starts_with("notification/") {
                     external = seq;
@@ -171,7 +173,9 @@ impl Service {
                 } else {
                     continue;
                 };
-                saw_notification_source = true;
+                // Release the read snapshot before projecting the first source.
+                // Later rows must still be read in order after any writes.
+                page = None;
                 let id = hash(reference.key.id.as_bytes());
                 let existing = match self.notification(&id) {
                     Ok(value) => Some(value),
@@ -268,6 +272,8 @@ impl Service {
                     .await?;
             }
         }
+        let saw_notification_source = page.is_none();
+        drop(page);
         // A short tail of unrelated revisions is cheap to replay after restart.
         // Checkpoint notification sources immediately and never advance just for our own writes.
         if external > start && (saw_notification_source || external - durable >= PAGE) {

@@ -1366,6 +1366,8 @@ mod tests {
 
     #[tokio::test]
     async fn unrelated_notification_tail_replays_after_reopen_with_bounded_cursor_writes() {
+        use crate::storage::crash_tests::TRANSACTION_BEGINS;
+
         let (directory, mut service, _) = fixture("notification-tail", "").await;
         let cursor = RecordKey {
             kind: RecordKind::State,
@@ -1401,10 +1403,19 @@ mod tests {
                 .await
                 .unwrap();
             last_source = committed.commit_seq;
-            service
-                .advance_notifications(&mut scan, &mut None, true)
-                .await
-                .unwrap();
+            TRANSACTION_BEGINS
+                .scope(Default::default(), async {
+                    service
+                        .advance_notifications(&mut scan, &mut None, true)
+                        .await
+                        .unwrap();
+                    if i == 12 {
+                        // Replay all 13 unrelated commits in one snapshot, then scan inbox keys.
+                        assert_eq!(last_source, first + 13);
+                        assert_eq!(TRANSACTION_BEGINS.with(std::cell::Cell::get), 2);
+                    }
+                })
+                .await;
             assert!(scan >= last_source);
         }
         let writes = (first + 1..=service.storage.sequence().unwrap())

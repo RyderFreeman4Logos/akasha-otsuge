@@ -125,17 +125,22 @@ impl Input {
     }
 }
 
-impl Storage {
+impl super::RevisionSnapshot {
     pub(crate) fn import_identity(&self) -> Result<Option<ImportIdentity>> {
-        let tx = self.tree.begin()?;
-        let Some(bytes) = tx.get(IMPORT)? else {
+        let Some(bytes) = self.0.get(IMPORT)? else {
             return Ok(None);
         };
         let identity: ImportIdentity = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
-        if identity.commit_seq > super::sequence(tx.get(super::SEQUENCE)?)? || !identity.valid() {
+        if identity.commit_seq > self.sequence()? || !identity.valid() {
             return Err(invalid());
         }
         Ok(Some(identity))
+    }
+}
+
+impl Storage {
+    pub(crate) fn import_identity(&self) -> Result<Option<ImportIdentity>> {
+        self.revision_snapshot()?.import_identity()
     }
 
     pub(crate) fn locally_written(&self, revision: u64) -> Result<bool> {

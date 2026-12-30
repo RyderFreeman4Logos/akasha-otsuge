@@ -336,6 +336,10 @@ impl RevisionSnapshot {
     pub(crate) fn sequence(&self) -> Result<u64> {
         sequence(self.0.get(SEQUENCE)?)
     }
+
+    pub(crate) fn outbox(&self, seq: u64) -> Result<Option<OutboxEntry>> {
+        Storage::outbox_in(&self.0, seq)
+    }
 }
 
 impl Storage {
