@@ -10,14 +10,19 @@ When the source and target levels each contain strictly disjoint point ranges,
 the default picker discounts candidates that would rewrite more than the target
 file size times the level multiplier. The merge still includes every overlapping
 table.
+
+Each level keeps an in-memory list of tables with range deletions. Reads
+check those tables even when their point keys fall outside the requested
+range. Reopening rebuilds the list from the existing table metadata.
+
 Immediate commits sync the write-ahead log. They sync the value log first
 when it has outstanding writes, including writes from earlier groups.
-[Engine changes](https://github.com/RyderFreeman4Logos/akasha-otsuge/compare/164e86c4fce1b6264a79bcf95c62262bb1367e45...6c9ce307739b9d6eb2e11e0f67448277d4909863)
+[Engine changes](https://github.com/RyderFreeman4Logos/akasha-otsuge/compare/6c9ce307739b9d6eb2e11e0f67448277d4909863...76b0cde949584ab6961ca20d1398d71715226a4a)
 
 The native files and format-2 marker are unchanged. New recall receipts record
 the exact writer revision pinned in Cargo.lock. This build also replays receipts
-from `164e86c`, `4338a79`, `44b0e6c`, `1f8ed2f` and `a543ffc`. Those builds reject
-receipts written by this revision.
+from `6c9ce30`, `164e86c`, `4338a79`, `44b0e6c`, `1f8ed2f` and `a543ffc`.
+Those builds reject receipts written by this revision.
 Keep a pre-upgrade checkpoint for a complete application rollback.
 
 LanceDB stores the derived indexes.
