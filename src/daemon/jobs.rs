@@ -1759,6 +1759,24 @@ mod tests {
             .unwrap()
             .content
             .len();
+        use crate::storage::crash_tests::TRANSACTION_BEGINS;
+        TRANSACTION_BEGINS.sync_scope(Default::default(), || {
+            let (_, active) = crate::retrieval::Index::status_report(
+                &service.storage,
+                service.config.pin().resolved(),
+            )
+            .unwrap();
+            assert!(active.is_none());
+            // Published state, its sequence, pending rebuild and active vector.
+            assert_eq!(TRANSACTION_BEGINS.with(|n| n.replace(0)), 4);
+            assert_eq!(
+                service.queue_observation(None).unwrap(),
+                json!({
+                    "storage_seq":queued, "queued":1, "running":0, "queued_json_bytes":bytes
+                })
+            );
+            assert_eq!(TRANSACTION_BEGINS.with(std::cell::Cell::get), 1);
+        });
         assert!(service.claim(id, 0).await.unwrap());
         let running = service.storage.sequence().unwrap();
         service.cancel_job(id.into()).await.unwrap();
@@ -1772,12 +1790,15 @@ mod tests {
             (cancelled, 0, 0, 0),
         ] {
             assert_eq!(
-                service.queue_observation(at).unwrap(),
+                service.queue_observation(Some(at)).unwrap(),
                 json!({"storage_seq":at, "queued":queued, "running":running, "queued_json_bytes":size})
             );
         }
         assert_eq!(
-            service.queue_observation(cancelled + 1).unwrap_err().0,
+            service
+                .queue_observation(Some(cancelled + 1))
+                .unwrap_err()
+                .0,
             "INVALID_READ_POINT"
         );
         service.storage.close().await.unwrap();
@@ -1816,7 +1837,10 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(
-                service.queue_observation(receipt.commit_seq).unwrap_err().0,
+                service
+                    .queue_observation(Some(receipt.commit_seq))
+                    .unwrap_err()
+                    .0,
                 "JOB_CORRUPT"
             );
         }
@@ -2972,14 +2996,18 @@ impl Service {
         }
         Ok(value)
     }
-    pub(super) fn queue_observation(&self, at: u64) -> Result<Value> {
+    pub(super) fn queue_observation(&self, at: Option<u64>) -> Result<Value> {
         #[derive(Deserialize)]
         struct State<'a> {
             id: String,
             state: &'a str,
         }
 
-        let point = self.storage.read_point(at)?;
+        let point = match at {
+            Some(seq) => self.storage.read_point(seq)?,
+            None => self.storage.latest_read_point()?,
+        };
+        let at = at.unwrap_or(point.validated_at_seq);
         let (_, ids) = Self::decode_active(point.get(&active_key())?)?;
         let mut queued = 0;
         let mut queued_bytes = 0;

@@ -44,7 +44,8 @@ tokio = { version = "1.54.1", features = ["macros", "rt", "test-util"] }
 # Apply native row masks before reading wide IVF FLAT vectors.
 # Skip metadata walks for fully retained local data files.
 # Clone only affected fragments during deletion, filtering and compaction.
-lance = { git = "https://github.com/RyderFreeman4Logos/akasha-otsuge.git", rev = "955909ebbfa11d8c633947247eab21027a92a755" }
+# Count complete manifests without cloning file metadata for index statistics.
+lance = { git = "https://github.com/RyderFreeman4Logos/akasha-otsuge.git", rev = "c21d2e096f52041a684bf026175ab46e4a2c44d8" }
 # Lance 13.0.0 with verified dictionary pages and bounded exact-term BM25 plans.
 lance-index = { git = "https://github.com/RyderFreeman4Logos/akasha-otsuge.git", rev = "0fe269899a349538fac4f1afb4a4b314470647b0" }
 

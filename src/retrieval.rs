@@ -45,38 +45,15 @@ fn index_error<E>(_: E) -> StorageError {
     error("INDEX_IO")
 }
 
-// Lance's full count clones every fragment and schedules a future per fragment.
-// Only trust physical counts from writers that recorded their version.
-fn manifest_row_count(dataset: &lance::Dataset) -> Result<Option<usize>> {
-    if dataset.manifest().writer_version.is_none() {
-        return Ok(None);
-    }
-    let mut total = 0usize;
-    let mut complete = true;
-    for fragment in dataset.iter_fragments() {
-        let deleted = match &fragment.deletion_file {
-            None => Some(0),
-            Some(file) => file.num_deleted_rows,
-        };
-        let (Some(physical), Some(deleted)) = (fragment.physical_rows, deleted) else {
-            complete = false;
-            continue;
-        };
-        complete &= !fragment.files.is_empty();
-        total = physical
-            .checked_sub(deleted)
-            .and_then(|rows| total.checked_add(rows))
-            .ok_or_else(|| error("INDEX_CORRUPT"))?;
-    }
-    Ok(complete.then_some(total))
-}
-
 async fn native_row_count(table: &Table) -> Result<usize> {
     let Some(wrapper) = table.dataset() else {
         return table.count_rows(None).await.map_err(index_error);
     };
     let dataset = wrapper.get().await.map_err(index_error)?;
-    match manifest_row_count(&dataset)? {
+    match dataset
+        .manifest_row_count()
+        .map_err(|_| error("INDEX_CORRUPT"))?
+    {
         Some(rows) => Ok(rows),
         None => dataset.count_rows(None).await.map_err(index_error),
     }
@@ -1217,7 +1194,7 @@ impl Index {
     pub(crate) fn status_report(
         storage: &Storage,
         config: &ResolvedConfig,
-    ) -> Result<serde_json::Value> {
+    ) -> Result<(serde_json::Value, Option<vector::ActiveVector>)> {
         let published = Self::status(storage, config)?;
         let mut value = serde_json::to_value(&published)?;
         if let Some(mut pending) = pending_rebuild(storage)? {
@@ -1232,7 +1209,8 @@ impl Index {
             }
             .into();
         }
-        Ok(value)
+        let active = vector::active_vector_for(storage, &published.generation)?;
+        Ok((value, active))
     }
 
     /// Publish one contiguous window after applying its native changes.

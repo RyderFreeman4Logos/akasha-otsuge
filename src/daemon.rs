@@ -380,11 +380,10 @@ impl Service {
                 let snapshot = self.config.pin();
                 let mut value = self
                     .read_index_status(|| {
-                        let mut value = crate::retrieval::Index::status_report(
+                        let (mut value, active) = crate::retrieval::Index::status_report(
                             &self.storage,
                             snapshot.resolved(),
                         )?;
-                        let active = crate::retrieval::active_vector(&self.storage)?;
                         if include_queue && let Some(active) = &active {
                             value["active_vector_watermark"] = if value["vector"]["generation"]
                                 .as_str()
@@ -417,7 +416,7 @@ impl Service {
                 }
                 value["building"] = json!(epoch % 2 == 1);
                 if include_queue {
-                    value["queue"] = self.queue_observation(self.storage.sequence()?)?;
+                    value["queue"] = self.queue_observation(None)?;
                 }
                 value["searched_content"] = json!("active_memories");
                 Ok(value)
