@@ -181,7 +181,7 @@ def package(destination):
         raise SystemExit(f"Package already exists in {destination}")
     documents = ["LICENSE", "NOTICE", "Cargo.lock", "docs/licenses/mempal-MIT.txt",
                  "examples/config.toml", "examples/notifier-file.py", "scripts/linux-upgrade.py",
-                 "src/config/defaults.toml"]
+                 "spikes/data/scratch_space.py", "src/config/defaults.toml"]
     documents.extend(f"docs/{p}" for p in output("git", "ls-tree", "--name-only", f"{commit}:docs").splitlines()
                      if p.endswith(".md"))
     documents.extend(p for p in output("git", "ls-tree", "-r", "--name-only", commit, "docs/adapters").splitlines()

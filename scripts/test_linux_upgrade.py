@@ -1,10 +1,13 @@
+import errno
 import importlib.util
 import json
 import os
+import shutil
 import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import check_daemon_command as daemon
@@ -98,6 +101,128 @@ class UpgradeFixtureTests(unittest.TestCase):
         self.assertTrue((self.root / "data").exists())
 
 
+class SnapshotTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.backup = self.root / "backup"
+        self.store = self.root / "live"
+        (self.store / "authority/kv").mkdir(parents=True)
+        (self.store / "authority/kv/LOCK").touch()
+        (self.store / "data").write_text("original")
+        self.args = SimpleNamespace(app=self.root / "app", candidate=self.root / "candidate",
+                                    config=self.root / "config", profile=None)
+        self.args.app.write_text("old")
+        self.args.candidate.write_text("new")
+        self.args.config.write_text("settings")
+        paths = dict(data_dir=str(self.store), socket_path=str(self.root / "socket"))
+        live = dict(selected_profile=None, config=dict(paths=paths), pid=os.getpid())
+        self.enterContext(patch.object(subprocess, "run"))
+        self.enterContext(patch.object(upgrade, "cli", return_value=live))
+        self.enterContext(patch.object(Path, "samefile", return_value=True))
+        self.enterContext(patch.object(upgrade, "daemon_config", return_value=self.args.config))
+        self.stop = self.enterContext(patch.object(upgrade, "stop"))
+        self.enterContext(patch.object(upgrade, "copy_store", shutil.copytree))
+
+    def contents(self):
+        return {p.relative_to(self.root): p.read_bytes() if p.is_file() else None
+                for p in self.root.rglob("*")}
+
+    def assert_snapshot(self):
+        saved = json.loads((self.backup / "snapshot.json").read_text())
+        self.assertEqual(saved, dict(app=str(self.args.app), config=str(self.args.config),
+                                     store=str(self.store), socket=str(self.root / "socket"),
+                                     config_present=True, profile=None))
+        self.assertEqual((self.backup / "binary").read_text(), "old")
+        self.assertEqual((self.backup / "config").read_text(), "settings")
+        self.assertEqual((self.backup / "store/data").read_text(), "original")
+        self.assertTrue((self.backup / "store/authority/kv/LOCK").is_file())
+
+    def assert_retry_after(self, failure):
+        before = self.contents()
+        with failure, self.assertRaises(OSError) as caught:
+            upgrade.upgrade(self.args, self.backup)
+        self.assertEqual(caught.exception.errno, errno.ENOSPC)
+        self.assertEqual(self.contents(), before)
+        upgrade.upgrade(self.args, self.backup)
+        self.assert_snapshot()
+        self.assertEqual(self.args.app.read_text(), "new")
+
+    def test_partial_store_copy_is_removed_before_retry(self):
+        def partial(source, target):
+            self.assertEqual(source, self.store)
+            target.mkdir()
+            (target / "data").write_text("partial")
+            raise OSError(errno.ENOSPC, "no space")
+
+        self.assert_retry_after(patch.object(upgrade, "copy_store", partial))
+
+    def test_failed_manifest_write_removes_staged_store_before_retry(self):
+        write = Path.write_text
+
+        def interrupted(path, text, *args, **kwargs):
+            if path.name == "snapshot.json":
+                write(path, "{")
+                raise OSError(errno.ENOSPC, "no space")
+            return write(path, text, *args, **kwargs)
+
+        self.assert_retry_after(patch.object(Path, "write_text", interrupted))
+
+    def test_install_failure_keeps_complete_snapshot(self):
+        with patch.object(upgrade, "install", side_effect=OSError("interrupted")), \
+                self.assertRaisesRegex(OSError, "interrupted"):
+            upgrade.upgrade(self.args, self.backup)
+        self.assert_snapshot()
+        self.assertEqual(self.args.app.read_text(), "old")
+        self.assertEqual((self.store / "data").read_text(), "original")
+
+    def test_existing_backup_is_rejected_before_stop(self):
+        for kind in ("file", "empty", "populated"):
+            with self.subTest(kind=kind):
+                target = self.root / kind
+                if kind == "file":
+                    target.write_text("keep")
+                else:
+                    target.mkdir()
+                    if kind == "populated":
+                        (target / "data").write_text("keep")
+                before = self.contents()
+                with self.assertRaises((FileExistsError, SystemExit)):
+                    upgrade.upgrade(self.args, target)
+                self.stop.assert_not_called()
+                self.assertEqual(self.contents(), before)
+
+    def test_late_backup_directory_is_not_replaced(self):
+        def concurrent(source, target):
+            shutil.copytree(source, target)
+            self.backup.mkdir()
+            self.inode = self.backup.stat().st_ino
+
+        with patch.object(upgrade, "copy_store", concurrent), self.assertRaises(FileExistsError):
+            upgrade.upgrade(self.args, self.backup)
+        self.assertEqual(self.backup.stat().st_ino, self.inode)
+        self.assertEqual(list(self.backup.iterdir()), [])
+        self.assertEqual(self.args.app.read_text(), "old")
+        self.assertFalse(list(self.root.glob(".rollback-*")))
+
+    def test_no_closeout_space_refuses_before_stop(self):
+        with patch.object(upgrade, "available_bytes", return_value=8 << 20), self.assertRaises(SystemExit):
+            upgrade.upgrade(self.args, self.backup)
+        self.stop.assert_not_called()
+        self.assertFalse(self.backup.exists())
+
+    def test_termination_before_publication_preserves_the_original(self):
+        def interrupted(source, target):
+            shutil.copytree(source, target)
+            upgrade.request_stop(15, None)
+
+        before = self.contents()
+        with patch.object(upgrade, "copy_store", interrupted), patch.object(upgrade, "terminating", False), \
+                self.assertRaises(SystemExit) as stopped:
+            upgrade.upgrade(self.args, self.backup)
+        self.assertEqual(stopped.exception.code, 143)
+        self.assertEqual(self.contents(), before)
+
+
 class RollbackTests(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -114,6 +239,43 @@ class RollbackTests(unittest.TestCase):
             app=str(self.root / "binary"), store=str(self.store), config=str(self.root / "config"),
             config_present=False, socket=str(self.root / "absent-socket"),
         )))
+
+    def test_low_space_before_restore_does_not_exchange_the_live_store(self):
+        with patch.object(upgrade, "available_bytes", return_value=(8 << 20) + 1), \
+                self.assertRaisesRegex(SystemExit, "Not enough space"):
+            upgrade.restore(self.backup)
+        self.assertEqual((self.store / "data").read_text(), "candidate")
+        self.assertFalse((self.backup / "failed-store").exists())
+        self.assertFalse((self.backup / "restore-identity.json").exists())
+
+    def test_restore_rechecks_install_space_after_copy_before_recording_identity(self):
+        def copy(source, target):
+            shutil.copytree(source, target)
+            space.return_value = (8 << 20) + 1
+
+        with patch.object(upgrade, "available_bytes", return_value=64 << 20) as space, \
+                patch.object(upgrade, "copy_store", copy), self.assertRaisesRegex(SystemExit, "Not enough space"):
+            upgrade.restore(self.backup)
+        self.assertEqual((self.store / "data").read_text(), "candidate")
+        self.assertEqual(sorted(p.name for p in self.backup.iterdir()), ["binary", "snapshot.json", "store"])
+
+    def test_copy_requires_reflinks_when_a_full_copy_would_not_fit(self):
+        for available, mode in [((8 << 20) + 1, "always"), (64 << 20, "auto")]:
+            with self.subTest(mode=mode), patch.object(upgrade, "available_bytes", return_value=available), \
+                    patch.object(subprocess, "Popen") as start:
+                start.return_value.__enter__.return_value.wait.return_value = 0
+                upgrade.copy_store(self.store, self.root / "partial")
+                self.assertIn(f"--reflink={mode}", start.call_args.args[0])
+
+    def test_copy_child_is_stopped_when_headroom_disappears(self):
+        with patch.object(upgrade, "available_bytes", side_effect=[64 << 20, 0]), \
+                patch.object(subprocess, "Popen") as start:
+            child = start.return_value.__enter__.return_value
+            child.wait.side_effect = subprocess.TimeoutExpired("cp", 1)
+            with self.assertRaisesRegex(SystemExit, "Not enough space"):
+                upgrade.copy_store(self.store, self.root / "partial")
+            child.kill.assert_called_once()
+            start.return_value.__exit__.assert_called_once()
 
     def test_active_writer_on_another_socket_preserves_both_stores(self):
         with upgrade.exclusive(self.store / "authority/kv/LOCK"), self.assertRaises(SystemExit):
