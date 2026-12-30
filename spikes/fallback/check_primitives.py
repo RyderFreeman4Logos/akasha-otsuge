@@ -4,13 +4,12 @@ import json
 import os
 import pathlib
 import selectors
-import subprocess
 import sys
-import tempfile
 import time
 
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / 'helix'))
-from run_case import digest, process_identity, publish
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2]))
+from spikes.helix.check_generation_workload import diagnostic_database, direct_child
+from spikes.helix.run_case import digest, process_identity, publish
 
 
 def main():
@@ -19,11 +18,11 @@ def main():
     output.mkdir(mode=0o700)
     (output / 'OWNER').write_text('akasha-otsuge MVP-003 fallback primitive receipts\n')
     started, records = time.monotonic(), []
-    with tempfile.TemporaryDirectory(prefix='akasha-fallback-primitives-') as temporary:
-        root = pathlib.Path(temporary)
+    units = []
+    with diagnostic_database(output, units, prefix='akasha-fallback-primitives-') as root:
         publish(output / 'admission.json', dict(binary_sha256=digest(binary),
             harness_sha256=digest(pathlib.Path(__file__)), controller=process_identity(os.getpid()),
-            temporary_root=temporary, client_environment={'LANCE_CPU_THREADS':'2', 'AKASHA_SPIKE_PROFILE':'low'},
+            temporary_root=str(root), client_environment={'LANCE_CPU_THREADS':'2', 'AKASHA_SPIKE_PROFILE':'low'},
             scope='small primitives; no scale acceptance'))
 
         def invoke(case, operation, *, kill=None, failure=None):
@@ -33,10 +32,9 @@ def main():
             name = f'{len(records):03d}-{case}-{operation}'
             command = [str(binary), str(database), operation, *([kill] if kill else [])]
             with (output / (name + '.stdout')).open('x') as stdout, (output / (name + '.stderr')).open('xb') as stderr:
-                child = subprocess.Popen(command, stdout=stdout, stderr=subprocess.PIPE,
-                    env={**os.environ, 'LANCE_CPU_THREADS':'2', 'AKASHA_SPIKE_PROFILE':'low'})
-                identity = process_identity(child.pid)
-                try:
+                env = dict(os.environ, LANCE_CPU_THREADS='2', AKASHA_SPIKE_PROFILE='low')
+                with direct_child(units, command, stdout=stdout, env=env) as child:
+                    identity = process_identity(child.pid)
                     if kill:
                         captured = b''
                         with selectors.DefaultSelector() as selector:
@@ -62,10 +60,6 @@ def main():
                         assert child.returncode == (1 if failure else 0), (name, captured[-3000:])
                         if failure:
                             assert failure.encode() in captured, (name, captured[-3000:])
-                finally:
-                    if child.poll() is None:
-                        child.kill()
-                    child.communicate(timeout=10)
             assert process_identity(child.pid) is None
             if kill:
                 reply = (output / (name + '.stdout')).read_text()

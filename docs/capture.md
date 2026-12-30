@@ -59,6 +59,15 @@ A stale checkpoint or logical-message conflict cannot publish the new event or
 advance its cursor. Retrying reuses staged chunks. Durable request IDs include
 the checkpoint's stream key so independent live/backfill streams can advance
 over the same events. An accepted replay does not allocate another event.
+Publication and explicit checkpoint advances check their receipt in the write
+transaction before preparing changes. A retry at the same boundary reuses the
+original receipt even if the configuration generation has changed.
+
+Checkpoint reads can reuse a verified revision in the bounded storage head
+cache. Writers invalidate the key before publication. Reads bypass the cache
+while a writer holds the lock or a WAL intent awaits reconciliation. Each read
+still validates the checkpoint against the binding. A cache hit can delay
+detection of physical damage to the stored revision until the next uncached read.
 
 Message events contain a logical message ID and either `delta { index }` or
 `final`. A delta index accepts only one normalized text. The first final is

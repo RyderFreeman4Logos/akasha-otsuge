@@ -447,7 +447,7 @@ impl Storage {
         &self,
         prepare: impl FnOnce(&mut ReadState) -> Result<CommitRequest>,
     ) -> Result<CommitReceipt> {
-        self.commit_admitted(|heads| prepare(heads).map(CommitPlan::Write), false)
+        self.commit_admitted(|heads| prepare(heads).map(CommitPlan::Write), false, None)
             .await
     }
 
@@ -455,7 +455,17 @@ impl Storage {
         &self,
         prepare: impl FnOnce() -> Result<CommitPlan>,
     ) -> Result<CommitReceipt> {
-        self.commit_admitted(|_| prepare(), false).await
+        self.commit_admitted(|_| prepare(), false, None).await
+    }
+
+    // Capture IDs bind the replay boundary even when a retry uses a new config generation.
+    pub(crate) async fn commit_capture(
+        &self,
+        request_id: &str,
+        prepare: impl FnOnce() -> Result<CommitPlan>,
+    ) -> Result<CommitReceipt> {
+        self.commit_admitted(|_| prepare(), false, Some(request_id))
+            .await
     }
 
     /// Persist admitted job transitions and notification delivery receipts under disk pressure.
@@ -463,7 +473,7 @@ impl Storage {
         &self,
         request: CommitRequest,
     ) -> Result<CommitReceipt> {
-        self.commit_admitted(|_| Ok(CommitPlan::Write(request)), true)
+        self.commit_admitted(|_| Ok(CommitPlan::Write(request)), true, None)
             .await
     }
 
@@ -471,17 +481,43 @@ impl Storage {
         &self,
         prepare: impl FnOnce(&mut ReadState) -> Result<CommitPlan>,
         use_reserved_space: bool,
+        replay_id: Option<&str>,
     ) -> Result<CommitReceipt> {
         let mut writer = self.writer.clone().lock_owned().await;
         self.tree.ready_for_commit()?;
+        let mut early_tx = None;
+        let vacant_key = if let Some(id) = replay_id {
+            check_id(id)?;
+            let key = format!("receipt/{id}");
+            let mut tx = self.tree.begin()?;
+            if let Some(bytes) = tx.get_for_update(key.as_bytes())? {
+                return Ok(serde_json::from_slice(&bytes)?);
+            }
+            early_tx = Some(tx);
+            Some(key)
+        } else {
+            None
+        };
         let request = match prepare(&mut writer)? {
             CommitPlan::Write(request) => request,
             CommitPlan::Reuse(receipt) => return Ok(receipt),
         };
         request.validate()?;
-        let mut tx = self.tree.begin()?;
+        if replay_id.is_some_and(|id| id != request.request_id) {
+            return Err(StorageError::new("INVALID_STORAGE_REQUEST"));
+        }
+        let mut tx = match early_tx {
+            Some(tx) => tx,
+            None => self.tree.begin()?,
+        };
         let mut pending = None;
-        let receipt = self.stage(&mut tx, request, &mut pending, use_reserved_space, None)?;
+        let receipt = self.stage(
+            &mut tx,
+            request,
+            &mut pending,
+            use_reserved_space,
+            vacant_key.as_deref(),
+        )?;
         if let Some((last, _)) = pending {
             for revision in &receipt.revisions {
                 writer.invalidate(&revision.key);
@@ -518,7 +554,8 @@ impl Storage {
                 continue;
             }
             check_id(&change.key.id)?;
-            let head = tx.get_for_update(change.key.head().as_bytes())?;
+            let head_key = change.key.head();
+            let head = tx.get_for_update(head_key.as_bytes())?;
             if let Some(old) = Self::current_in(&tx, &change.key, head)? {
                 if old.content != change.content {
                     return Err(StorageError::new("IMMUTABLE_EVIDENCE"));
@@ -544,7 +581,7 @@ impl Storage {
             };
             request.validate()?;
             let before = pending;
-            let receipt = self.stage(&mut tx, request, &mut pending, false, Some(&change.key))?;
+            let receipt = self.stage(&mut tx, request, &mut pending, false, Some(&head_key))?;
             if pending == before {
                 // An immutable head cannot disappear while its receipt survives.
                 return Err(StorageError::new("INVALID_EVIDENCE_RECEIPT"));
@@ -566,7 +603,8 @@ impl Storage {
         mut request: CommitRequest,
         pending: &mut Option<(u64, usize)>,
         use_reserved_space: bool,
-        vacant_evidence: Option<&RecordKey>,
+        // Exact receipt or evidence head already read for update in this transaction.
+        vacant_key: Option<&str>,
     ) -> Result<CommitReceipt> {
         request.changes.sort_by(|a, b| a.key.cmp(&b.key));
         let (request_hash, bytes) = {
@@ -574,7 +612,9 @@ impl Storage {
             (hash(&encoded), encoded.len())
         };
         let receipt_key = format!("receipt/{}", request.request_id);
-        if let Some(bytes) = tx.get_for_update(receipt_key.as_bytes())? {
+        if vacant_key != Some(receipt_key.as_str())
+            && let Some(bytes) = tx.get_for_update(receipt_key.as_bytes())?
+        {
             let receipt: CommitReceipt = serde_json::from_slice(&bytes)?;
             return if receipt.request_sha256 == request_hash {
                 Ok(receipt)
@@ -599,14 +639,14 @@ impl Storage {
         #[cfg(test)]
         crash_tests::checkpoint("before-stage");
         for change in &request.changes {
-            // commit_evidence already read this missing head for update in the same transaction.
+            let head_key = change.key.head();
             let previous = if request.changes.len() == 1
                 && change.key.kind == RecordKind::Evidence
-                && vacant_evidence == Some(&change.key)
+                && vacant_key == Some(head_key.as_str())
             {
                 0
             } else {
-                number(tx.get_for_update(change.key.head().as_bytes())?)?
+                number(tx.get_for_update(head_key.as_bytes())?)?
             };
             if (previous != 0).then_some(previous) != change.expected_revision {
                 return Err(StorageError::new("REVISION_CONFLICT"));
@@ -620,11 +660,7 @@ impl Storage {
             )?;
             #[cfg(test)]
             crash_tests::checkpoint("partial-stage");
-            tx.set_at(
-                change.key.head().as_bytes(),
-                seq.to_be_bytes().as_slice(),
-                seq + 1,
-            )?;
+            tx.set_at(head_key.as_bytes(), seq.to_be_bytes().as_slice(), seq + 1)?;
             revisions.push(RevisionRef {
                 key: change.key.clone(),
                 commit_seq: seq,

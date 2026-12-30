@@ -301,6 +301,11 @@ pub fn semantic_hash(
     ))?))
 }
 
+#[cfg(test)]
+tokio::task_local! {
+    static SPAN_READS: std::cell::Cell<usize>;
+}
+
 fn source_key(event: &str) -> RecordKey {
     RecordKey {
         kind: RecordKind::Evidence,
@@ -483,6 +488,8 @@ impl<'a> Domain<'a> {
         span: &SourceSpan,
         read: impl FnOnce(&RecordKey, u64) -> Result<Option<Revision>>,
     ) -> Result<SourceRecord> {
+        #[cfg(test)]
+        let _ = SPAN_READS.try_with(|n| n.set(n.get() + 1));
         let source = Self::source_with(&span.event_id, span.revision, read)?;
         if span.content_sha256 != source.content_sha256
             || span.start >= span.end

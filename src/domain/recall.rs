@@ -158,6 +158,29 @@ impl RecallDraft {
     }
 }
 
+// Evidence is immutable. Retain only the exact validated range and its scope
+// for this open store. Grants and validity always come from the current read.
+#[derive(Default)]
+pub(crate) struct VerifiedSpans(std::collections::VecDeque<(SourceSpan, Scope)>);
+
+impl VerifiedSpans {
+    fn scope(&self, span: &SourceSpan) -> Option<&Scope> {
+        self.0
+            .iter()
+            .rev()
+            .find(|(s, _)| s == span)
+            .map(|(_, scope)| scope)
+    }
+
+    fn remember(&mut self, span: &SourceSpan, scope: &Scope) {
+        // Validated IDs are at most 256 bytes each and the digest is 64 bytes.
+        if self.0.len() == 320 {
+            self.0.pop_front();
+        }
+        self.0.push_back((span.clone(), scope.clone()));
+    }
+}
+
 impl Domain<'_> {
     fn recall_selection(
         &self,
@@ -230,8 +253,17 @@ impl Domain<'_> {
                 .iter()
                 .chain(memory.record.approval.iter().map(|a| &a.source))
             {
-                let source = Self::span_with(span, revision)?;
-                permission.check(Some(&source.payload.scope))?;
+                let reusable = draft.retrieval_mode == RetrievalMode::CurrentState
+                    && span.revision <= validated;
+                if reusable && let Some(scope) = heads.verified_spans.scope(span) {
+                    permission.check(Some(scope))?;
+                } else {
+                    let source = Self::span_with(span, revision)?;
+                    permission.check(Some(&source.payload.scope))?;
+                    if reusable {
+                        heads.verified_spans.remember(span, &source.payload.scope);
+                    }
+                }
                 if !sources.contains(span) {
                     sources.push(span.clone());
                 }
@@ -506,7 +538,15 @@ impl Domain<'_> {
                     permission.check(Some(&proposal.record.draft.scope))?;
                 }
                 for span in &data.record.sources {
-                    permission.check(Some(&Self::span_with(span, revision)?.payload.scope))?;
+                    if data.record.retrieval_mode == RetrievalMode::CurrentState
+                        && span.revision <= data.record.validated_at_seq
+                        && let Some(scope) =
+                            heads.as_deref().and_then(|h| h.verified_spans.scope(span))
+                    {
+                        permission.check(Some(scope))?;
+                    } else {
+                        permission.check(Some(&Self::span_with(span, revision)?.payload.scope))?;
+                    }
                 }
                 let validated_at_seq = snapshot.sequence()?;
                 if check_selected {
@@ -690,4 +730,33 @@ impl Domain<'_> {
             truncated,
         })
     }
+}
+
+#[test]
+fn verified_ranges_evict_the_oldest_exact_span() {
+    let mut entries = VerifiedSpans::default();
+    let scope = Scope {
+        user: "owner".into(),
+        project: None,
+        branch_or_version: None,
+        session: None,
+    };
+    let mut span = SourceSpan {
+        event_id: "event".into(),
+        revision: 1,
+        content_sha256: hash(&[b'x'; 321]),
+        start: 0,
+        end: 1,
+    };
+    for end in 1..=321 {
+        span.end = end;
+        assert!(entries.scope(&span).is_none());
+        entries.remember(&span, &scope);
+    }
+    span.end = 1;
+    assert!(entries.scope(&span).is_none());
+    span.end = 2;
+    assert_eq!(entries.scope(&span), Some(&scope));
+    span.start = 1;
+    assert!(entries.scope(&span).is_none());
 }

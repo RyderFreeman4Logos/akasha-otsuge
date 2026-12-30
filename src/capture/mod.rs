@@ -217,10 +217,7 @@ impl<'a> Capture<'a> {
         );
         record.publication_request_id = request.clone();
         self.storage
-            .commit_or_reuse(|| {
-                if let Some(receipt) = self.storage.receipt(&request)? {
-                    return Ok(CommitPlan::Reuse(receipt));
-                }
+            .commit_capture(&request, || {
                 let existing = self.current_event(binding, &reference)?;
                 let mut changes = Vec::new();
                 if let Some(old) = existing {
@@ -521,12 +518,9 @@ impl<'a> Capture<'a> {
         }
         let receipt = self
             .storage
-            .commit_or_reuse(|| {
-                if let Some(receipt) = self.storage.receipt(&request)? {
-                    return Ok(CommitPlan::Reuse(receipt));
-                }
+            .commit_capture(&request, || {
                 Ok(CommitPlan::Write(CommitRequest {
-                    request_id: request,
+                    request_id: request.clone(),
                     config_generation: config,
                     policy_revision: None,
                     changes: vec![Change {

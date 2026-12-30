@@ -128,7 +128,7 @@ impl Capture<'_> {
 
     pub fn checkpoint(&self, binding: &CaptureBinding) -> Result<Option<CheckpointView>> {
         self.storage
-            .current(&binding.checkpoint_key()?)?
+            .current_for_poll(&binding.checkpoint_key()?)?
             .map(|v| {
                 let checkpoint: Checkpoint = serde_json::from_str(&v.content)?;
                 validate_advance(
