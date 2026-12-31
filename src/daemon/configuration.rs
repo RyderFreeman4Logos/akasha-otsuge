@@ -135,13 +135,45 @@ pub(super) async fn save(storage: &Storage, value: &Value) -> Result<()> {
 }
 
 impl Service {
+    async fn config_input(&self) -> Result<(String, String)> {
+        let path = self.config_path.clone();
+        tokio::task::spawn_blocking(move || {
+            let input = config::read_file(&path)?;
+            let digest = hash(input.as_bytes());
+            Ok((input, digest))
+        })
+        .await
+        .map_err(|_| Error("JOB_ERROR"))?
+    }
+
+    pub(super) async fn observe_config(
+        self: Arc<Self>,
+        previous: Option<String>,
+    ) -> Option<String> {
+        let (_, digest) = self.config_input().await.ok()?;
+        if previous.as_ref() == Some(&digest)
+            && self.last_config.lock().await.as_ref().map(|(hash, _)| hash) != Some(&digest)
+        {
+            let _ = self.reload_matching(Some(digest)).await;
+            return None;
+        }
+        Some(digest)
+    }
+
     pub(super) async fn reload(self: &Arc<Self>) -> Result<Value> {
+        self.reload_matching(None).await
+    }
+
+    async fn reload_matching(self: &Arc<Self>, expected: Option<String>) -> Result<Value> {
         let service = self.clone();
         // Ownership outlives a disconnected CLI or request timeout.
         self.operation(async move {
             let _guard = service.admission.lock().await;
-            let input = config::read_file(&service.config_path)?;
-            let digest = hash(input.as_bytes());
+            let (input, digest) = service.config_input().await?;
+            if expected.is_some_and(|observed| observed != digest) {
+                // The watcher must observe the replacement twice before applying it.
+                return Ok(Value::Null);
+            }
             if let Some((previous, report)) = service.last_config.lock().await.as_ref()
                 && previous == &digest
             {

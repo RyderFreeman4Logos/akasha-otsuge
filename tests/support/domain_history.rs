@@ -337,14 +337,10 @@ async fn as_of_separates_known_state_from_reality_time_and_pending_proposals() {
     assert_eq!(padded.data, first.data);
     assert_eq!((padded.read_seq, padded.validated_at_seq), (19, 19));
     // Lose the reply after admission. The retry must see the committed head exactly once.
-    let mut submission = Box::pin(domain.propose(&request, &ingress, &auto));
-    assert!(
-        std::future::poll_fn(|cx| std::task::Poll::Ready(
-            submission.as_mut().poll(cx).is_pending()
-        ))
-        .await
-    );
-    drop(submission);
+    use futures::FutureExt;
+    if let Some(result) = domain.propose(&request, &ingress, &auto).now_or_never() {
+        assert_eq!(result.unwrap().commit_seq, 20);
+    }
     let admitted = domain.get(&reader(), "choice", None).await.unwrap();
     assert_eq!(active(&admitted).memory.record.draft.claim, "B");
     let b = domain

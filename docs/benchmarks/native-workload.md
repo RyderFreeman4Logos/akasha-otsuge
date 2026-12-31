@@ -141,8 +141,19 @@ its acknowledged originals. The output retains that interval verdict and its
 gaps. When a prepared original has an error outcome, the verifier still checks
 the acknowledged originals. If those checks pass, it reports their count and
 the number of unresolved preparations (`unreconciled_originals`), then exits
-with status 1. The failed writes still require reconciliation. Inconsistent
-journals or failed readbacks prevent a verification report.
+with status 1. The failed writes still require reconciliation.
+
+When a correction pair has an invalid outcome, the verifier can still
+check acknowledged originals when the complete request journal reproduces
+the recorded request summary and the assessment records that failure.
+The failure report lists each invalid pair and round in `invalid_corrections`
+and includes `unreconciled_originals` even when zero. The command exits
+with status 1. Inconsistent journals or failed readbacks prevent a report.
+
+If corrections were offered but no pair competed, the interval still
+fails for insufficient coverage. That gap alone allows a successful
+original readback with the failed interval verdict preserved.
+
 A short run validates this path at its recorded scale. Corpus
 coverage, historical revisions, ANN recall, overload and recovery have
 separate acceptance criteria in [the storage specification](../spec/08.md).

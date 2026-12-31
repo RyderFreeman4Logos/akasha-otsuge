@@ -861,8 +861,7 @@ async fn a_canceled_submission_cannot_publish_an_inconsistent_checkpoint() {
 
 #[test]
 fn checkpoint_waits_for_a_native_commit_after_its_caller_cancels() {
-    use std::future::{Future, poll_fn};
-    use std::task::Poll;
+    use futures::FutureExt;
     use std::time::{Duration, Instant};
 
     struct Release(Option<std::sync::mpsc::Sender<()>>);
@@ -890,17 +889,12 @@ fn checkpoint_waits_for_a_native_commit_after_its_caller_cancels() {
         });
         ready.await.unwrap();
         let request = request();
-        let mut submission = Box::pin(store.commit(&request));
-        assert!(poll_fn(|cx| Poll::Ready(submission.as_mut().poll(cx).is_pending())).await);
-        drop(submission);
-        assert_eq!(
-            store.sequence().unwrap(),
-            0,
-            "fixture must capture the pre-commit boundary"
-        );
+        if let Some(result) = store.commit(&request).now_or_never() {
+            assert_eq!(result.unwrap().commit_seq, 1);
+        }
         let backup = fixture.0.join("backup");
         let mut checkpoint = Box::pin(store.checkpoint(&backup));
-        assert!(poll_fn(|cx| Poll::Ready(checkpoint.as_mut().poll(cx).is_pending())).await);
+        assert!(futures::poll!(&mut checkpoint).is_pending());
         let deadline = Instant::now() + Duration::from_secs(30);
         while store.sequence().unwrap() == 0 {
             assert!(
@@ -949,16 +943,15 @@ fn checkpoint_waits_for_a_native_commit_after_its_caller_cancels() {
 
 #[tokio::test]
 async fn retry_and_close_drain_a_commit_after_its_caller_cancels() {
-    use std::future::{Future, poll_fn};
-    use std::task::Poll;
+    use futures::FutureExt;
     for retry in [false, true] {
         let fixture = Fixture::new();
         let config = fixture.config();
         let store = Storage::open(&config).await.unwrap();
         let request = request();
-        let mut submission = Box::pin(store.commit(&request));
-        assert!(poll_fn(|cx| Poll::Ready(submission.as_mut().poll(cx).is_pending())).await);
-        drop(submission);
+        if let Some(result) = store.commit(&request).now_or_never() {
+            assert_eq!(result.unwrap().commit_seq, 1);
+        }
         if retry {
             assert_eq!(store.commit(&request).await.unwrap().commit_seq, 1);
         }

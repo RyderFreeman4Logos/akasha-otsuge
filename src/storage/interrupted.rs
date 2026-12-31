@@ -74,6 +74,8 @@ impl Intent {
                     .open(root.join(INTENT))?,
             );
         }
+        #[cfg(test)]
+        super::crash_tests::native_open::checkpoint(&root.join(INTENT));
         self.file
             .as_ref()
             .unwrap()
