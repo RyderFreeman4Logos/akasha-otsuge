@@ -305,11 +305,8 @@ impl Service {
     }
 
     pub(super) async fn advance_incidents(self: &Arc<Self>) -> Result<()> {
-        let ids = {
-            let _guard = self.admission.lock().await;
-            self.pending_incidents()?.1
-        };
-        for id in ids {
+        // The list is a single committed row. Recheck each incident under admission.
+        for id in self.pending_incidents()?.1 {
             if !self.storage.locally_created(&key(&id)?)? {
                 return Err(Error("IMPORTED_RUNTIME_AUTHORITY"));
             }
