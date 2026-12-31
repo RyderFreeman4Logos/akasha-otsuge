@@ -231,6 +231,9 @@ def main():
     with installed_fixture() as (root, daemons):
         binary = candidate
         if install:
+            # Keep the same closeout reserve as src/storage/disk.rs on the install volume.
+            if shutil.disk_usage(root).free < candidate.stat().st_size + 8 * 1024 * 1024:
+                raise SystemExit(f'Not enough space to install the candidate on {root}')
             result = command(['cargo', 'install', '--path', '.', '--locked', '--offline',
                               '--root', str(root / 'install')], timeout=600)
             assert result.returncode == 0, result.stderr

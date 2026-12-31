@@ -1203,6 +1203,9 @@ impl Index {
             pending.vector = vector::status(storage, config, &pending.generation)?;
             value["rebuild"] = serde_json::to_value(&pending)?;
             value["rebuild"]["phase"] = if pending.generation == published.generation {
+                if publication(storage, &pending.generation)?.is_none() {
+                    value["rebuild"]["requires_verified_rebuild"] = true.into();
+                }
                 "retiring"
             } else if pending.discarding {
                 "discarding"
