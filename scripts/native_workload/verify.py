@@ -11,7 +11,7 @@ from pathlib import Path
 
 from spikes.helix.run_case import digest
 
-from .journal import records
+from .journal import encode, records
 from .operations_by_role import body
 from .schedule import clients, offers, summarize
 
@@ -19,6 +19,12 @@ from .schedule import clients, offers, summarize
 class UnreconciledOriginals(ValueError):
     def __init__(self, report):
         super().__init__("unreconciled original admission")
+        self.report = report
+
+
+class UnreconciledCorrections(ValueError):
+    def __init__(self, report):
+        super().__init__("unreconciled interval or correction outcomes")
         self.report = report
 
 
@@ -127,6 +133,21 @@ def _collect_originals(run, admission, result):
     return originals, conflicts, unreconciled
 
 
+def _confirmed_race_failure(result, summary):
+    # Only diagnose a recorded failure whose entire request summary replays.
+    assessment = result.get("assessment")
+    return (
+        result.get("status") == "INTERVAL_THRESHOLDS_FAILED"
+        and result.get("full_native_acceptance") is False
+        and isinstance(assessment, dict)
+        and assessment.get("interval_thresholds_pass") is False
+        and assessment.get("full_native_acceptance") is False
+        and isinstance(assessment.get("gaps"), list)
+        and "correction race outcomes" in assessment["gaps"]
+        and encode(result.get("requests")) == encode(summary)
+    )
+
+
 def verify(run: Path, reader: Path):
     admission = json.loads((run / "admission.json").read_bytes())
     result = json.loads((run / "result.json").read_bytes())
@@ -139,7 +160,14 @@ def verify(run: Path, reader: Path):
         records(run / "preparations.jsonl"),
         admission["plan"]["oracles"]["corrections"],
     )
-    if not summary["complete"] or summary["correction_races"]["invalid"]:
+    invalid = summary["correction_races"]["invalid"]
+    requests = result.get("requests")
+    races = requests.get("correction_races", {}) if isinstance(requests, dict) else None
+    if (
+        not summary["complete"]
+        or not isinstance(races, dict)
+        or ((invalid or races.get("invalid")) and not _confirmed_race_failure(result, summary))
+    ):
         raise ValueError("unreconciled interval or correction outcomes")
     cfg = Path(admission["plan"]["daemon_config"])
     if digest(cfg) != admission["plan"]["daemon_config_sha256"]:
@@ -187,9 +215,15 @@ def verify(run: Path, reader: Path):
         reader_sha256=digest(exe),
         run_result_sha256=digest(run / "result.json"),
     )
+    if invalid:
+        report["invalid_corrections"] = invalid
+    # Preserve the existing exception for callers that probe ambiguous writes.
     if unreconciled:
         report.update(status="UNRECONCILED_ORIGINAL_ADMISSION", unreconciled_originals=unreconciled)
         raise UnreconciledOriginals(report)
+    if invalid:
+        report.update(status="UNRECONCILED_CORRECTION_OUTCOMES", unreconciled_originals=0)
+        raise UnreconciledCorrections(report)
     return report
 
 
@@ -200,7 +234,7 @@ if __name__ == "__main__":
     args = parser.parse_args()
     try:
         report = verify(args.run, args.reader)
-    except UnreconciledOriginals as error:
+    except (UnreconciledOriginals, UnreconciledCorrections) as error:
         print(json.dumps(error.report))
         raise SystemExit(1)
     print(json.dumps(report))
