@@ -748,8 +748,9 @@ impl Storage {
         // Only live snapshots need older counter values. Historical reads use timestamped record heads.
         tx.replace(SEQUENCE, seq.to_be_bytes().as_slice())?;
         let tree = self.tree.clone();
-        // Once admitted, the transaction and its serialization lease outlive a cancelled caller.
-        tokio::spawn(async move {
+        // Keep blocking WAL metadata I/O off the caller. Publication and the
+        // writer lease survive caller cancellation on the storage runtime.
+        let publish = async move {
             let _writer = writer;
             tree.arm_commit(seq)?;
             #[cfg(test)]
@@ -771,12 +772,15 @@ impl Storage {
             #[cfg(test)]
             crash_tests::checkpoint("after-commit");
             Ok::<_, StorageError>(())
-        })
-        .await
-        .map_err(|source| StorageError {
-            code: "COMMIT_RESULT_UNKNOWN",
-            source: Some(Box::new(source)),
-        })??;
+        };
+        self.tree
+            .runtime
+            .spawn(publish)
+            .await
+            .map_err(|source| StorageError {
+                code: "COMMIT_RESULT_UNKNOWN",
+                source: Some(Box::new(source)),
+            })??;
         Ok(())
     }
 

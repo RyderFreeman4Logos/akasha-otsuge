@@ -328,6 +328,52 @@ fn killed_transactions_recover_whole_batches_and_retry_exactly_once() {
     }
 }
 
+#[tokio::test]
+async fn pending_wal_write_does_not_block_old_snapshot_reads() {
+    let root = std::env::temp_dir().join(format!("akasha-arm-wal-{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    let _fixture = OwnedFixture(root.clone());
+    let store = Storage::open(&config(&root)).await.unwrap();
+    let first = store.commit(&request("first")).await.unwrap();
+    let marker = root.join("data/authority/.pending-wal");
+    let gate = native_open::Gate::new(&marker);
+    let (entered, paused) = tokio::sync::oneshot::channel();
+    let (observed, progress) = std::sync::mpsc::channel();
+    // An independent timeout releases the gate even if the caller runtime stalls.
+    let probe = tokio::task::spawn_blocking(move || {
+        let timeout = Duration::from_secs(5);
+        gate.reached.recv_timeout(timeout).unwrap();
+        entered.send(()).unwrap();
+        let result = progress.recv_timeout(timeout);
+        drop(gate);
+        result
+    });
+    let next = request("second");
+    let mut submission = Box::pin(store.commit(&next));
+    assert!(futures::poll!(&mut submission).is_pending());
+    paused.await.unwrap();
+    drop(submission);
+    assert!(store.writer.try_lock().is_err());
+    assert_eq!(store.sequence().unwrap(), first.commit_seq);
+    assert_eq!(store.receipt("first").unwrap().unwrap(), first);
+    assert!(futures::poll!(std::pin::pin!(store.close())).is_pending());
+    assert!(futures::poll!(std::pin::pin!(store.commit(&next))).is_pending());
+    let backup = root.join("backup");
+    let mut checkpoint = std::pin::pin!(store.checkpoint(&backup));
+    assert!(futures::poll!(&mut checkpoint).is_pending());
+    assert!(!backup.exists());
+    observed
+        .send(())
+        .expect("snapshot read blocked by WAL intent");
+    probe.await.unwrap().unwrap();
+    assert_eq!(checkpoint.await.unwrap(), first.commit_seq + 1);
+    let receipt = store.receipt("second").unwrap().unwrap();
+    assert_eq!(receipt.commit_seq, first.commit_seq + 1);
+    assert_eq!(store.commit(&next).await.unwrap(), receipt);
+    assert_eq!(marker.metadata().unwrap().len(), 0);
+    store.close().await.unwrap();
+}
+
 #[test]
 fn published_sequence_clears_intent_before_reads_and_receipt_reuse() {
     let root = std::env::temp_dir().join(format!("akasha-published-wal-{}", std::process::id()));

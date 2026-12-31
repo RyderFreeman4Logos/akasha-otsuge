@@ -9,7 +9,6 @@ type CloseResult = std::result::Result<(), surrealkv::Error>;
 
 pub(super) struct PinnedTree {
     tree: Arc<Tree>,
-    #[cfg(test)]
     pub(super) runtime: tokio::runtime::Handle,
     pub(super) root: Root,
     close: mpsc::Sender<oneshot::Sender<CloseResult>>,
@@ -51,9 +50,7 @@ impl PinnedTree {
                             return;
                         }
                     };
-                    let opened = tree.clone();
-                    #[cfg(test)]
-                    let opened = (opened, tokio::runtime::Handle::current());
+                    let opened = (tree.clone(), tokio::runtime::Handle::current());
                     if initialized.send(Ok(opened)).is_ok() {
                         while let Some(reply) = requests.recv().await {
                             let _ = reply.send(tree.close().await);
@@ -67,14 +64,11 @@ impl PinnedTree {
             })?;
         #[cfg(test)]
         super::crash_tests::native_open::checkpoint(&root.path());
-        let tree = ready
+        let (tree, runtime) = ready
             .recv()
             .map_err(|_| StorageError::new("STORAGE_OPEN_FAILED"))??;
-        #[cfg(test)]
-        let (tree, runtime) = tree;
         Ok(Arc::new(Self {
             tree,
-            #[cfg(test)]
             runtime,
             root: root.clone(),
             close,
@@ -97,11 +91,13 @@ impl PinnedTree {
     }
 
     pub(super) fn arm_commit(&self, seq: u64) -> Result<()> {
-        self.pending_wal
-            .lock()
-            .unwrap()
-            .arm(&self.root.path(), seq)?;
-        Ok(())
+        // The writer lease excludes another arm. Readers can use the old
+        // snapshot until the marker is installed and the commit starts.
+        let mut intent = std::mem::take(&mut *self.pending_wal.lock().unwrap());
+        let result = intent.arm(&self.root.path(), seq);
+        // Keep the same private inode even after a short or failed write.
+        *self.pending_wal.lock().unwrap() = intent;
+        result.map_err(Into::into)
     }
 
     pub(super) fn can_cache_poll(&self) -> bool {
