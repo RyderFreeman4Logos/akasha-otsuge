@@ -74,8 +74,17 @@ impl Service {
                 .memory_budget_mib
     }
 
-    pub(super) async fn reconcile_kernel_limits(&self) -> super::Result<()> {
-        let _admission = self.admission.lock().await;
+    // Hold admission from the budget check through the notification claim.
+    pub(super) async fn scheduler_memory_available(&self, drained: bool) -> super::Result<bool> {
+        if self.storage_reopen_required()
+            || self.stopping.load(std::sync::atomic::Ordering::Acquire)
+        {
+            return Ok(false);
+        }
+        let available = self.memory_available().await;
+        if available || !drained {
+            return Ok(available);
+        }
         let limits = self
             .config
             .pin()
@@ -83,17 +92,19 @@ impl Service {
             .config()
             .runtime
             .memory_limits();
-        if self.storage_reopen_required() || self.resources.kernel_ready(limits).await {
-            return Ok(());
+        if self.resources.kernel_ready(limits).await {
+            return Ok(false);
         }
         let mut owners = self.operations.lock().await;
         while let Some(result) = owners.try_join_next() {
             result.map_err(|_| super::Error("JOB_ERROR"))?;
         }
-        if owners.is_empty() {
-            self.resources.apply_kernel(limits, true).await;
+        if !owners.is_empty() {
+            return Ok(false);
         }
-        Ok(())
+        self.resources.apply_kernel(limits, true).await;
+        drop(owners);
+        Ok(self.memory_available().await)
     }
 
     pub(super) async fn resource_status(&self) -> Value {

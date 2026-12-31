@@ -472,25 +472,33 @@ impl Storage {
         &self,
         prepare: impl FnOnce(&mut ReadState) -> Result<CommitRequest>,
     ) -> Result<CommitReceipt> {
-        self.commit_admitted(|heads| prepare(heads).map(CommitPlan::Write), false, None)
-            .await
+        self.commit_admitted(
+            |heads, _| prepare(heads).map(CommitPlan::Write),
+            false,
+            None,
+        )
+        .await
     }
 
     pub(crate) async fn commit_or_reuse(
         &self,
         prepare: impl FnOnce() -> Result<CommitPlan>,
     ) -> Result<CommitReceipt> {
-        self.commit_admitted(|_| prepare(), false, None).await
+        self.commit_admitted(|_, _| prepare(), false, None).await
     }
 
     // Capture IDs bind the replay boundary even when a retry uses a new config generation.
     pub(crate) async fn commit_capture(
         &self,
         request_id: &str,
-        prepare: impl FnOnce() -> Result<CommitPlan>,
+        prepare: impl FnOnce(&ReadPoint) -> Result<CommitPlan>,
     ) -> Result<CommitReceipt> {
-        self.commit_admitted(|_| prepare(), false, Some(request_id))
-            .await
+        self.commit_admitted(
+            |_, point| prepare(point.ok_or_else(|| StorageError::new("INVALID_STORAGE_REQUEST"))?),
+            false,
+            Some(request_id),
+        )
+        .await
     }
 
     /// Persist admitted job transitions and notification delivery receipts under disk pressure.
@@ -498,20 +506,20 @@ impl Storage {
         &self,
         request: CommitRequest,
     ) -> Result<CommitReceipt> {
-        self.commit_admitted(|_| Ok(CommitPlan::Write(request)), true, None)
+        self.commit_admitted(|_, _| Ok(CommitPlan::Write(request)), true, None)
             .await
     }
 
     async fn commit_admitted(
         &self,
-        prepare: impl FnOnce(&mut ReadState) -> Result<CommitPlan>,
+        prepare: impl FnOnce(&mut ReadState, Option<&ReadPoint>) -> Result<CommitPlan>,
         use_reserved_space: bool,
         replay_id: Option<&str>,
     ) -> Result<CommitReceipt> {
         let writer = self.writer.clone().lock_owned().await;
         let mut state = self.read_state.lock().await;
         self.tree.ready_for_commit()?;
-        let mut early_tx = None;
+        let mut point = None;
         let vacant_key = if let Some(id) = replay_id {
             check_id(id)?;
             let key = format!("receipt/{id}");
@@ -519,12 +527,12 @@ impl Storage {
             if let Some(bytes) = tx.get_for_update(key.as_bytes())? {
                 return Ok(serde_json::from_slice(&bytes)?);
             }
-            early_tx = Some(tx);
+            point = Some(ReadPoint::for_update(tx)?);
             Some(key)
         } else {
             None
         };
-        let request = match prepare(&mut state)? {
+        let request = match prepare(&mut state, point.as_ref())? {
             CommitPlan::Write(request) => request,
             CommitPlan::Reuse(receipt) => return Ok(receipt),
         };
@@ -532,11 +540,15 @@ impl Storage {
         if replay_id.is_some_and(|id| id != request.request_id) {
             return Err(StorageError::new("INVALID_STORAGE_REQUEST"));
         }
-        let mut tx = match early_tx {
-            Some(tx) => tx,
+        let mut pending = None;
+        let mut tx = match point {
+            Some(point) => {
+                // The capture snapshot already read the sequence for update.
+                pending = Some((point.validated_at_seq, 0));
+                point.into_transaction()
+            }
             None => self.tree.begin()?,
         };
-        let mut pending = None;
         let receipt = self.stage(
             &mut tx,
             request,

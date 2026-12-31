@@ -21,7 +21,7 @@ impl Capture<'_> {
         Self::event_with(binding, reference, |key| point.get(key))
     }
 
-    fn event_with(
+    pub(super) fn event_with(
         binding: &CaptureBinding,
         reference: &EventRef,
         read: impl FnOnce(&RecordKey) -> Result<Option<crate::storage::Revision>>,

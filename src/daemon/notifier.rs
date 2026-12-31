@@ -298,12 +298,19 @@ impl Service {
         &self,
         scan: &mut u64,
         after: &mut Option<String>,
+        jobs_idle: bool,
         allow_stdio: bool,
-    ) -> Result<Option<Dispatch>> {
+    ) -> Result<(bool, Option<Dispatch>)> {
         let _guard = self.admission.lock().await;
+        if !self
+            .scheduler_memory_available(jobs_idle && allow_stdio)
+            .await?
+        {
+            return Ok((false, None));
+        }
         match self.project_notifications(scan).await {
             // Keep the cursor before the refused projection so the next tick can replay it.
-            Err(Error("RESOURCE_BUSY")) => return Ok(None),
+            Err(Error("RESOURCE_BUSY")) => return Ok((true, None)),
             result => result?,
         }
         let keys = self.notification_keys(after.as_deref())?;
@@ -410,14 +417,14 @@ impl Service {
                 };
                 if dispatch.is_some() {
                     // Hand off this persisted claim before another inbox row can fail.
-                    return Ok(dispatch);
+                    return Ok((true, dispatch));
                 }
             }
         }
         if !more {
             *after = None;
         }
-        Ok(None)
+        Ok((true, None))
     }
 
     pub(super) async fn list_notifications(

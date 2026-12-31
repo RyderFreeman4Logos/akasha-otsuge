@@ -92,8 +92,12 @@ python3 scripts/check_low_disk.py target/debug/akasha-otsuge target/debug/exampl
 Each frame is a four-byte unsigned big-endian byte length followed by UTF-8 JSON.
 The server first sends `protocol_version`, `capabilities`, and
 `max_message_bytes` (2 MiB). The daemon accepts up to 100 client connections.
-Sixteen can exchange frames concurrently. Other clients wait up to one second
-for a slot before the daemon reads a frame. A busy greeting carries
+Sixteen can exchange frames concurrently. Other clients queue for a slot before
+the daemon reads a frame. After one second, a waiting client keeps its place
+until four seconds from acceptance if at least one validated command is still
+executing. Otherwise the wait expires at one second. Waiting for a request,
+sending a reply and waiting for a delivery acknowledgement do not count as
+command execution. A busy greeting carries
 `RESOURCE_BUSY` and an optional `error.admission` field. The values
 `client_limit`, `slot_timeout` and `service_transition` identify a full connection
 pool, an expired slot wait and a service transition such as storage reopen.

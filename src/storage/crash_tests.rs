@@ -1251,14 +1251,14 @@ async fn capture_receipt_probe_only_covers_its_own_request() {
     let first = store.commit(&write).await.unwrap();
     assert_eq!(
         store
-            .commit_capture("published", || panic!("replay prepared a write"))
+            .commit_capture("published", |_| panic!("replay prepared a write"))
             .await
             .unwrap(),
         first
     );
     assert_eq!(
         store
-            .commit_capture("fresh", || Ok(CommitPlan::Write(request("other"))))
+            .commit_capture("fresh", |_| Ok(CommitPlan::Write(request("other"))))
             .await
             .unwrap_err()
             .code,
@@ -1272,7 +1272,7 @@ async fn capture_receipt_probe_only_covers_its_own_request() {
     write.request_id = "fresh".into();
     assert_eq!(
         store
-            .commit_capture("fresh", || Ok(CommitPlan::Write(write)))
+            .commit_capture("fresh", |_| Ok(CommitPlan::Write(write)))
             .await
             .unwrap_err()
             .code,
@@ -1286,13 +1286,28 @@ async fn capture_receipt_probe_only_covers_its_own_request() {
 
 #[tokio::test]
 async fn single_frame_capture_reads_each_current_event_in_one_snapshot() {
-    use crate::capture::{Capture, CaptureFrame, EventKind, Visibility, encode_hex};
+    use crate::capture::{EventKind, MessagePhase};
+    let message = |phase| EventKind::Message {
+        message_id: "message".into(),
+        phase,
+    };
+    for kind in [
+        EventKind::Execution,
+        message(MessagePhase::Delta { index: 0 }),
+        message(MessagePhase::Final),
+    ] {
+        check_frame_transactions(kind).await;
+    }
+}
+
+async fn check_frame_transactions(kind: crate::capture::EventKind) {
+    use crate::capture::{Capture, CaptureFrame, Visibility, encode_hex};
     let root = std::env::temp_dir().join(format!("akasha-event-point-{}", std::process::id()));
     std::fs::create_dir(&root).unwrap();
     let _fixture = OwnedFixture(root.clone());
     let store = Storage::open(&config(&root)).await.unwrap();
     let (binding, mut event, _, _) = capture_input();
-    event.kind = EventKind::Execution;
+    event.kind = kind;
     event.visibility = Visibility::Tool;
     event.text = "x".repeat(4096);
     let mut frame = serde_json::to_vec(&CaptureFrame {
@@ -1312,14 +1327,14 @@ async fn single_frame_capture_reads_each_current_event_in_one_snapshot() {
                 .unwrap();
             assert_eq!((report.processed, report.deduplicated), (1, 0));
             assert_eq!(report.checkpoint.checkpoint.pending, None);
-            // Three event reads, two checkpoint reads and three writes including receipt probes.
-            assert_eq!(TRANSACTION_BEGINS.with(std::cell::Cell::get), 8);
+            // Two event reads, two checkpoint reads and three writes including publication reads.
+            assert_eq!(TRANSACTION_BEGINS.with(std::cell::Cell::get), 7);
             assert_eq!(store.head_hits().await, 1);
             assert_eq!(
                 Capture::new(&store).checkpoint(&binding).unwrap().unwrap(),
                 report.checkpoint
             );
-            assert_eq!(TRANSACTION_BEGINS.with(std::cell::Cell::get), 9);
+            assert_eq!(TRANSACTION_BEGINS.with(std::cell::Cell::get), 8);
         })
         .await;
     store.close().await.unwrap();

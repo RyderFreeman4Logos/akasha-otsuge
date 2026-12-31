@@ -235,8 +235,8 @@ impl<'a> Capture<'a> {
         );
         record.publication_request_id = request.clone();
         self.storage
-            .commit_capture(&request, || {
-                let existing = self.current_event(binding, &reference)?;
+            .commit_capture(&request, |point| {
+                let existing = Self::event_with(binding, &reference, |key| point.get(key))?;
                 let mut changes = Vec::new();
                 if let Some(old) = existing {
                     if old.event.fingerprint != record.fingerprint {
@@ -248,7 +248,7 @@ impl<'a> Capture<'a> {
                         ));
                     }
                 } else {
-                    self.message_changes(binding, &record, &mut changes)?;
+                    Self::message_changes(point, binding, &record, &mut changes)?;
                     changes.push(Change {
                         key: event_key.clone(),
                         expected_revision: None,
@@ -438,7 +438,7 @@ impl<'a> Capture<'a> {
     }
 
     fn message_changes(
-        &self,
+        point: &crate::storage::ReadPoint,
         binding: &CaptureBinding,
         event: &EventRecord,
         changes: &mut Vec<Change>,
@@ -447,7 +447,7 @@ impl<'a> Capture<'a> {
             return Ok(());
         };
         let message_key = binding.message_key(message_id)?;
-        let previous = self.storage.current(&message_key)?;
+        let previous = point.get(&message_key)?;
         let mut state = match &previous {
             Some(v) => serde_json::from_str::<MessageState>(&v.content)?,
             None => MessageState {
@@ -494,7 +494,7 @@ impl<'a> Capture<'a> {
                     "capture-delta",
                     &digest(&(&binding.source, message_id, index))?,
                 );
-                if let Some(old) = self.storage.current(&slot)? {
+                if let Some(old) = point.get(&slot)? {
                     if old.content != event.text_sha256 {
                         return Err(error("CAPTURE_MESSAGE_CONFLICT"));
                     }
@@ -540,7 +540,7 @@ impl<'a> Capture<'a> {
         }
         let receipt = self
             .storage
-            .commit_capture(&request, || {
+            .commit_capture(&request, |_| {
                 Ok(CommitPlan::Write(CommitRequest {
                     request_id: request.clone(),
                     config_generation: config,

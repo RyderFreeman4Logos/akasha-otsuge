@@ -2,6 +2,7 @@ use std::fs::{self, File, OpenOptions};
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use serde_json::json;
@@ -26,6 +27,46 @@ mod review;
 const MAX_IPC_CLIENTS: usize = 100;
 const MAX_ACTIVE_EXCHANGES: usize = 16;
 const IPC_SLOT_WAIT: Duration = Duration::from_secs(1);
+const IPC_ACTIVE_SLOT_WAIT: Duration = Duration::from_secs(4);
+
+struct ActiveCommand<'a>(&'a AtomicUsize);
+
+impl<'a> ActiveCommand<'a> {
+    fn start(count: &'a AtomicUsize) -> Self {
+        count.fetch_add(1, Ordering::Relaxed);
+        Self(count)
+    }
+}
+
+impl Drop for ActiveCommand<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+async fn exchange_slot<'a>(
+    slots: &'a Semaphore,
+    accepted_at: tokio::time::Instant,
+    executing: &AtomicUsize,
+) -> std::result::Result<tokio::sync::SemaphorePermit<'a>, &'static str> {
+    use tokio::time::{Instant, timeout_at};
+    // Extending the same acquisition preserves FIFO order.
+    let mut queued = std::pin::pin!(slots.acquire());
+    let mut deadline = accepted_at + IPC_SLOT_WAIT;
+    let mut result = timeout_at(deadline, &mut queued).await;
+    if Instant::now() >= deadline && executing.load(Ordering::Relaxed) != 0 {
+        deadline = accepted_at + IPC_ACTIVE_SLOT_WAIT;
+        if result.is_err() {
+            result = timeout_at(deadline, queued).await;
+        }
+    }
+    // A ready permit can win a timeout before the runtime services its timers.
+    match result {
+        Ok(Ok(permit)) if Instant::now() < deadline => Ok(permit),
+        Ok(Err(_)) => Err("service_transition"),
+        _ => Err("slot_timeout"),
+    }
+}
 
 pub(crate) fn private_dir(path: &Path) -> Result<()> {
     if !path.is_absolute()
@@ -122,6 +163,7 @@ struct Service {
     config_path: PathBuf,
     profile: Option<String>,
     admission: Mutex<jobs::JobAdmission>,
+    executing: AtomicUsize,
     operations: Mutex<JoinSet<()>>,
     last_config: Mutex<Option<(String, serde_json::Value)>>,
     stop: Notify,
@@ -642,6 +684,7 @@ impl Service {
         {
             Err(Error("REQUEST_EXPIRED"))
         } else {
+            let _command = ActiveCommand::start(&self.executing);
             match request.command {
                 Command::ReviewApply {
                     decision,
@@ -843,6 +886,7 @@ async fn open_service(
         config_path,
         profile,
         admission: Mutex::new(admission),
+        executing: AtomicUsize::new(0),
         operations: Mutex::new(JoinSet::new()),
         last_config: Mutex::new(last_config),
         stop: Notify::new(),
@@ -992,12 +1036,9 @@ where
                     let accepted_at = tokio::time::Instant::now();
                     tasks.spawn(async move {
                         // Waiting clients hold a socket only. Frame reads start after admission.
-                        let _permit = match tokio::time::timeout_at(
-                            accepted_at + IPC_SLOT_WAIT, slots.acquire_owned(),
-                        ).await {
-                            Ok(Ok(permit)) => permit,
-                            Ok(Err(_)) => return reject_busy(stream, "service_transition").await,
-                            Err(_) => return reject_busy(stream, "slot_timeout").await,
+                        let _permit = match exchange_slot(&slots, accepted_at, &service.executing).await {
+                            Ok(permit) => permit,
+                            Err(reason) => return reject_busy(stream, reason).await,
                         };
                         let _ = tokio::time::timeout_at(
                             accepted_at + ipc::TRANSPORT_TIMEOUT, service.connection(&mut stream),

@@ -101,6 +101,7 @@ mod tests {
             config_path: root.join("config.toml"),
             profile: None,
             admission: Mutex::default(),
+            executing: AtomicUsize::new(0),
             operations: Mutex::new(JoinSet::new()),
             last_config: Mutex::new(None),
             stop: Notify::new(),
@@ -209,6 +210,36 @@ mod tests {
             )
             .unwrap();
         assert_eq!(ids, ["waiting", "first"]);
+    }
+
+    #[tokio::test]
+    async fn notification_admission_rechecks_memory_after_waiting() {
+        let (_root, service, _) = fixture("limit-repair", "").await;
+        let admission = service.admission.lock().await;
+        let mut scan = 0;
+        let mut after = None;
+        {
+            let mut pending =
+                std::pin::pin!(service.advance_notifications(&mut scan, &mut after, true, true));
+            assert!(futures::poll!(&mut pending).is_pending());
+            service
+                .resources
+                .set_fixture_sample(Some((512 * 1024 * 1024, 0)));
+            drop(admission);
+            assert!(matches!(pending.await, Ok((false, None))));
+        }
+        assert_eq!(scan, 0);
+        assert_eq!(service.resources.status()["sample_count"], 1);
+        service.resources.set_fixture_sample(Some((1024 * 1024, 0)));
+        assert!(
+            service
+                .advance_notifications(&mut scan, &mut after, true, true)
+                .await
+                .unwrap()
+                .0
+        );
+        assert_eq!(service.resources.status()["sample_count"], 2);
+        service.close(Ok(())).await.unwrap();
     }
 
     #[tokio::test]
@@ -965,15 +996,122 @@ mod tests {
         );
     }
 
-    async fn wait_for_automatic_reload(service: &Service) {
-        // The watcher submitted the reload, which cannot yet acquire admission.
+    async fn wait_for_reload(service: &Service) {
+        // Admission is locked until the test releases it.
         tokio::time::timeout(Duration::from_secs(5), async {
             while service.operations.lock().await.is_empty() {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })
         .await
-        .expect("automatic reload not submitted");
+        .expect("reload not submitted");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn slot_wait_keeps_fifo_and_bounds_from_accept() {
+        use tokio::time::{Instant, advance};
+        let slots = Semaphore::new(0);
+        let count = AtomicUsize::new(0);
+        let start = Instant::now();
+        assert_eq!(
+            exchange_slot(&slots, start, &count).await.unwrap_err(),
+            "slot_timeout"
+        );
+        assert_eq!(start.elapsed(), Duration::from_secs(1));
+
+        let active = ActiveCommand::start(&count);
+        let first = Instant::now();
+        let mut a = std::pin::pin!(exchange_slot(&slots, first, &count));
+        assert!(futures::poll!(&mut a).is_pending());
+        advance(Duration::from_millis(500)).await;
+        let second = Instant::now();
+        let mut b = std::pin::pin!(exchange_slot(&slots, second, &count));
+        assert!(futures::poll!(&mut b).is_pending());
+        advance(Duration::from_secs(2)).await;
+        assert!(futures::poll!(&mut a).is_pending());
+        assert!(futures::poll!(&mut b).is_pending());
+        slots.add_permits(1);
+        assert!(futures::poll!(&mut b).is_pending());
+        let _held = a.await.unwrap();
+        assert_eq!(b.await.unwrap_err(), "slot_timeout");
+        assert_eq!(second.elapsed(), Duration::from_secs(4));
+        drop(active);
+        assert_eq!(count.load(Ordering::Relaxed), 0);
+        slots.close();
+        assert_eq!(
+            exchange_slot(&slots, Instant::now(), &count)
+                .await
+                .unwrap_err(),
+            "service_transition"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn delayed_poll_never_admits_an_expired_waiter() {
+        use tokio::time::{Instant, advance};
+        for (active, lag) in [(0, false), (1, false), (0, true), (1, true)] {
+            let slots = Semaphore::new(0);
+            let count = AtomicUsize::new(active);
+            let mut queued = std::pin::pin!(exchange_slot(&slots, Instant::now(), &count));
+            assert!(futures::poll!(&mut queued).is_pending());
+            let delay = if active != 0 {
+                advance(Duration::from_millis(1100)).await;
+                assert!(futures::poll!(&mut queued).is_pending());
+                Duration::from_secs(3)
+            } else {
+                Duration::from_millis(1100)
+            };
+            if lag {
+                // Move time past the deadline before the timer driver can run.
+                assert!(futures::poll!(std::pin::pin!(advance(delay))).is_pending());
+            } else {
+                advance(delay).await;
+            }
+            slots.add_permits(1);
+            assert_eq!(queued.await.unwrap_err(), "slot_timeout");
+            assert_eq!(slots.available_permits(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn slot_wait_survives_a_slow_command() {
+        let (fixture, service, _) = fixture("slow-command", "").await;
+        let socket = fixture.0.join("run/socket");
+        let (listener, _owner) = listen(&socket).unwrap();
+        let admission = service.admission.lock().await;
+        let worker = service.clone();
+        let serving = tokio::spawn(async move { serve(worker, || listener.accept()).await });
+        let mut held = Vec::new();
+        for _ in 0..MAX_ACTIVE_EXCHANGES {
+            let mut stream = UnixStream::connect(&socket).await.unwrap();
+            let greeting: Value = ipc::read(&mut stream).await.unwrap();
+            assert_eq!(greeting, ipc::hello());
+            held.push(stream);
+        }
+        ipc::write(
+            held.last_mut().unwrap(),
+            &Request {
+                protocol_version: ipc::VERSION,
+                request_id: "slow-reload".into(),
+                deadline_ms: None,
+                command: Command::ConfigReload,
+            },
+        )
+        .await
+        .unwrap();
+        wait_for_reload(&service).await;
+        let mut queued = UnixStream::connect(&socket).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        drop(held);
+        let reply: Value = tokio::time::timeout(Duration::from_secs(2), ipc::read(&mut queued))
+            .await
+            .unwrap()
+            .unwrap();
+        drop(queued);
+        drop(admission);
+        service.stop.notify_one();
+        serving.await.unwrap().unwrap();
+        assert_eq!(reply, ipc::hello());
     }
 
     #[tokio::test]
@@ -983,7 +1121,7 @@ mod tests {
         std::fs::write(&service.config_path, "[runtime]\nmemory_budget_mib=512\n").unwrap();
         let first = service.clone().observe_config(None).await;
         let queued = tokio::spawn(service.clone().observe_config(first));
-        wait_for_automatic_reload(&service).await;
+        wait_for_reload(&service).await;
         std::fs::write(&service.config_path, "[runtime]\nmemory_budget_mib=2048\n").unwrap();
         drop(admission);
         let prior = queued.await.unwrap();
@@ -1004,7 +1142,7 @@ mod tests {
         std::fs::write(&service.config_path, "[runtime]\nmemory_budget_mib=512\n").unwrap();
         let worker = service.clone();
         let serving = tokio::spawn(async move { serve(worker, || listener.accept()).await });
-        wait_for_automatic_reload(&service).await;
+        wait_for_reload(&service).await;
         let status = tokio::time::timeout(
             Duration::from_secs(2),
             ipc::call(
@@ -1562,7 +1700,7 @@ mod tests {
             TRANSACTION_BEGINS
                 .scope(Default::default(), async {
                     service
-                        .advance_notifications(&mut scan, &mut None, true)
+                        .advance_notifications(&mut scan, &mut None, true, true)
                         .await
                         .unwrap();
                     if i == 12 {
@@ -4003,16 +4141,15 @@ impl Service {
         let outcome = async {
         loop {
             if !self.stopping.load(std::sync::atomic::Ordering::Acquire) && !self.storage_reopen_required() {
-                if running.is_empty() && notifications.is_empty() {
-                    self.reconcile_kernel_limits().await?;
-                }
-                let memory_available = self.memory_available().await;
-                if memory_available {
-                if let Some(dispatch) = self.advance_notifications(&mut notification_scan, &mut notification_after, notifications.is_empty()).await? {
+                let (memory_available, dispatch) = self.advance_notifications(
+                    &mut notification_scan, &mut notification_after, running.is_empty(), notifications.is_empty(),
+                ).await?;
+                if let Some(dispatch) = dispatch {
                     let service = self.clone();
                     notifications.spawn(async move { service.deliver_notification(dispatch).await });
                 }
-                self.advance_incidents().await?;
+                if memory_available {
+                    self.advance_incidents().await?;
                 }
                 let mut ids = {
                     let mut admission = self.admission.lock().await;
