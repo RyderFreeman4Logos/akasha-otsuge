@@ -469,8 +469,11 @@ mod tests {
                 .is_none()
         );
         assert!(matches!(earlier_waiter, ScanWait::Waiting(_)));
-        assert!(service.should_scan_jobs(full.len(), false, &earlier_waiter));
+        assert!(service.should_scan_jobs(full.len(), false, &ScanWait::Clear));
+        assert!(!service.should_scan_jobs(full.len(), false, &earlier_waiter));
+        assert!(service.should_scan_jobs(full.len(), true, &earlier_waiter));
         let one = BTreeSet::from(["one".into()]);
+        assert!(service.should_scan_jobs(one.len(), false, &earlier_waiter));
         assert!(
             service
                 .claim_next(&mut ids, 1, &one, &mut earlier_waiter)
@@ -872,6 +875,36 @@ mod tests {
         service.cancel_job("first".into()).await.unwrap();
         assert!(wake().is_some());
         assert!(changed.as_mut().now_or_never().is_some());
+        service.storage.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn full_capture_slots_still_wake_for_search_turns() {
+        use futures::FutureExt;
+        let (root, service, binding) =
+            fixture("full-wakeup", "[runtime]\nmax_concurrent_jobs=2").await;
+        let submit = |id: &str| service.submit(id.into(), binding.clone(), root.0.join(id));
+        let wake = || service.scheduler_wake.notified().now_or_never();
+        for (running, id) in ["first", "second"].into_iter().enumerate() {
+            submit(id).await.unwrap();
+            assert!(wake().is_some());
+            assert!(service.claim(id, running).await.unwrap());
+        }
+        submit("waiting").await.unwrap();
+        assert!(wake().is_none());
+        service
+            .submit_retrieval(
+                "search".into(),
+                crate::retrieval::Request::Search {
+                    query: "needle".into(),
+                    scope: binding.scope.clone(),
+                },
+            )
+            .await
+            .unwrap();
+        assert!(wake().is_some());
+        submit("later").await.unwrap();
+        assert!(wake().is_some());
         service.storage.close().await.unwrap();
     }
 
@@ -3113,8 +3146,10 @@ impl Service {
             if reserved_bytes + job.queue_reservation(content.len()) > byte_limit {
                 return Err(Error("RESOURCE_BUSY"));
             }
-            // A busy serial worker already wakes the scheduler on completion.
-            let wake_scheduler = runtime.max_concurrent_jobs > 1 || ids.len() == queued;
+            // Completion wakes a full pool. A mixed queue may need to freeze a search turn now.
+            let cap = runtime.max_concurrent_jobs.min(MAX_RUNNING);
+            let wake_scheduler = ids.len() - queued < cap
+                || (cap > 1 && (job.binding.is_none() || !kinds.searches.is_empty()));
             ids.push(id);
             service
                 .save_encoded_job(
@@ -3851,17 +3886,19 @@ impl Service {
         if matches!(earlier, ScanWait::Rescan) {
             return sweep;
         }
-        // A busy single slot cannot claim or reserve a turn. Still expire queued jobs on each tick.
-        running == 0
-            || sweep
-            || self
-                .config
-                .pin()
-                .resolved()
-                .config()
-                .runtime
-                .max_concurrent_jobs
-                > 1
+        if sweep || running == 0 {
+            return true;
+        }
+        let cap = self
+            .config
+            .pin()
+            .resolved()
+            .config()
+            .runtime
+            .max_concurrent_jobs
+            .min(MAX_RUNNING);
+        // A full pool can still freeze the first waiting search's turn. Later jobs must wait.
+        running < cap || (cap > 1 && !matches!(earlier, ScanWait::Waiting(_)))
     }
 
     pub(super) async fn jobs(self: Arc<Self>) -> Result<()> {
