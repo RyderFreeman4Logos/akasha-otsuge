@@ -2,6 +2,7 @@ import io
 import json
 import os
 import pathlib
+import shutil
 import signal
 import subprocess
 import sys
@@ -20,6 +21,30 @@ class InstalledFixture(unittest.TestCase):
         self.parent = self.base / 'private'
         self.parent.mkdir(mode=0o700)
         self.enterContext(patch.object(tempfile, 'gettempdir', return_value=str(self.parent)))
+
+    def test_isolated_consumer_needs_only_the_two_fixture_modules(self):
+        for module in (daemon, daemon.scratch):
+            shutil.copy(module.__file__, self.parent)
+        subprocess.run([sys.executable, '-ESB', '-c', 'from check_daemon_command import installed_fixture'],
+                       cwd=self.parent, check=True)
+
+    def test_install_leaves_closeout_space_on_the_fixture_volume(self):
+        candidate = self.base / 'candidate'
+        candidate.write_bytes(b'binary')
+        needed = candidate.stat().st_size + 8 * 1024 * 1024
+        space = self.enterContext(patch.object(shutil, 'disk_usage'))
+        self.enterContext(patch.object(sys, 'argv', ['check', str(candidate), '--install']))
+        install = self.enterContext(patch.object(daemon, 'command', side_effect=RuntimeError('install started')))
+        space.return_value.free = needed - 1
+        with self.assertRaisesRegex(SystemExit, 'Not enough space'):
+            daemon.main()
+        install.assert_not_called()
+        self.assertEqual(space.call_args.args[0].parent, self.parent)
+        space.return_value.free = needed
+        with self.assertRaisesRegex(RuntimeError, 'install started'):
+            daemon.main()
+        self.assertEqual(install.call_args.args[0][:2], ['cargo', 'install'])
+        self.assertEqual(list(self.parent.iterdir()), [])
 
     def test_accessible_cwd_and_cleanup_after_success_or_command_failure(self):
         with daemon.installed_fixture() as (root, _):

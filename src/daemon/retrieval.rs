@@ -975,6 +975,9 @@ mod tests {
         .unwrap();
         drop(owner);
         let reader = service.native_index_slots.acquire().await.unwrap();
+        let (report, _) = Index::status_report(&service.storage, config.resolved()).unwrap();
+        assert_eq!(report["rebuild"]["phase"], "retiring");
+        assert!(report["rebuild"].get("requires_verified_rebuild").is_none());
         assert_eq!(
             service.resume_index_retirement(&pause).await.unwrap_err().0,
             "RESOURCE_BUSY"
@@ -1115,6 +1118,13 @@ mod tests {
             })
             .await
             .unwrap();
+        let report = || {
+            Index::status_report(&service.storage, config.resolved())
+                .unwrap()
+                .0
+        };
+        assert_eq!(report()["rebuild"]["phase"], "retiring");
+        assert_eq!(report()["rebuild"]["requires_verified_rebuild"], true);
         let reader = Arc::new(
             Index::open_generation(owner, pending.clone(), false)
                 .await
@@ -1137,6 +1147,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(service.job("legacy-sync").unwrap().1.state, "succeeded");
+        assert_eq!(report()["rebuild"]["requires_verified_rebuild"], true);
         assert!(changed.as_mut().now_or_never().is_some());
         assert!(wake().is_none());
         assert!(
@@ -1160,6 +1171,7 @@ mod tests {
             service.job("verified-rebuild").unwrap().1.state,
             "succeeded"
         );
+        assert!(report().get("rebuild").is_none());
         assert!(
             crate::retrieval::pending_rebuild(&service.storage)
                 .unwrap()
