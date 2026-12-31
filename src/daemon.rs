@@ -154,10 +154,14 @@ impl Service {
         let (send, receive) = tokio::sync::oneshot::channel();
         {
             let mut owners = self.operations.lock().await;
+            // Once shutdown starts, close_recording must collect earlier failures.
+            if self.stopping.load(std::sync::atomic::Ordering::Acquire) {
+                return Err(Error("RESOURCE_BUSY"));
+            }
             while let Some(result) = owners.try_join_next() {
                 result.map_err(|_| Error("JOB_ERROR"))?;
             }
-            if self.stopping.load(std::sync::atomic::Ordering::Acquire) || owners.len() >= 16 {
+            if owners.len() >= 16 {
                 return Err(Error("RESOURCE_BUSY"));
             }
             owners.spawn(async move {
@@ -949,6 +953,7 @@ where
         let mut tasks = JoinSet::new();
         let mut watcher = tokio::time::interval(Duration::from_millis(500));
         watcher.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut config_checks = JoinSet::new();
         let mut observed = None;
         let mut outcome = loop {
             tokio::select! {
@@ -961,14 +966,15 @@ where
                     reopen = service.reopen_ready.load(std::sync::atomic::Ordering::Acquire);
                     break result.map_err(|_| Error("JOB_ERROR")).and_then(|r|r);
                 },
-                _ = watcher.tick() => {
-                    if let Ok(input) = crate::config::read_file(&service.config_path) {
-                        let digest = crate::storage::hash(input.as_bytes());
-                        if observed.as_ref() == Some(&digest) && service.last_config.lock().await.as_ref().map(|(hash,_)| hash) != Some(&digest) {
-                            let _ = service.reload().await;
-                        }
-                        observed = Some(digest);
-                    }
+                Some(result) = config_checks.join_next(), if !config_checks.is_empty() => {
+                    observed = match result {
+                        Ok(digest) => digest,
+                        Err(_) => break Err(Error("JOB_ERROR")),
+                    };
+                },
+                _ = watcher.tick(), if config_checks.is_empty() => {
+                    // A slow config read or queued reload must not hold up accept().
+                    config_checks.spawn(service.clone().observe_config(observed.take()));
                 },
                 Some(_) = tasks.join_next(), if !tasks.is_empty() => {},
                 accepted = accept() => {
@@ -1019,7 +1025,14 @@ where
             if let Err(error) = outcome {
                 transition_error.lock().unwrap().get_or_insert(error);
             }
-            service.close_recording(transition_error).await?;
+            // Record earlier scheduler and owner failures before waiting for file I/O.
+            // Shutdown blocks new admissions and close_recording drains accepted reloads.
+            let closed = service.close_recording(transition_error).await;
+            let checked = config_checks.join_next().await;
+            closed?;
+            if let Some(result) = checked {
+                result.map_err(|_| Error("JOB_ERROR"))?;
+            }
             if !reopen
                 || !service
                     .reopen_ready

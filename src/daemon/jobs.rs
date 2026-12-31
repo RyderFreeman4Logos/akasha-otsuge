@@ -965,6 +965,69 @@ mod tests {
         );
     }
 
+    async fn wait_for_automatic_reload(service: &Service) {
+        // The watcher submitted the reload, which cannot yet acquire admission.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while service.operations.lock().await.is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("automatic reload not submitted");
+    }
+
+    #[tokio::test]
+    async fn automatic_reload_rechecks_stability_after_waiting_for_admission() {
+        let (_fixture, service, _) = fixture("config-stability", "").await;
+        let admission = service.admission.lock().await;
+        std::fs::write(&service.config_path, "[runtime]\nmemory_budget_mib=512\n").unwrap();
+        let first = service.clone().observe_config(None).await;
+        let queued = tokio::spawn(service.clone().observe_config(first));
+        wait_for_automatic_reload(&service).await;
+        std::fs::write(&service.config_path, "[runtime]\nmemory_budget_mib=2048\n").unwrap();
+        drop(admission);
+        let prior = queued.await.unwrap();
+        assert_eq!(service.config.pin().generation(), 1);
+        let current = service.clone().observe_config(prior).await;
+        assert_eq!(service.config.pin().generation(), 1);
+        service.clone().observe_config(current).await;
+        assert_eq!(service.config.pin().generation(), 2);
+        service.close(Ok(())).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn automatic_reload_waiting_for_admission_keeps_accepting_status() {
+        let (fixture, service, _) = fixture("config-accept", "").await;
+        let socket = fixture.0.join("run/socket");
+        let (listener, _owner) = listen(&socket).unwrap();
+        let admission = service.admission.lock().await;
+        std::fs::write(&service.config_path, "[runtime]\nmemory_budget_mib=512\n").unwrap();
+        let worker = service.clone();
+        let serving = tokio::spawn(async move { serve(worker, || listener.accept()).await });
+        wait_for_automatic_reload(&service).await;
+        let status = tokio::time::timeout(
+            Duration::from_secs(2),
+            ipc::call(
+                &socket,
+                &Request {
+                    protocol_version: ipc::VERSION,
+                    request_id: "watcher-status".into(),
+                    deadline_ms: None,
+                    command: Command::Status,
+                },
+            ),
+        )
+        .await;
+        drop(admission);
+        service.stop.notify_one();
+        serving.await.unwrap().unwrap();
+        assert_eq!(service.config.pin().generation(), 2);
+        assert_eq!(
+            status.expect("reload blocked the listener").unwrap()["data"]["state"],
+            "running"
+        );
+    }
+
     #[tokio::test]
     async fn config_reads_during_admission_and_durable_reload() {
         let (fixture, service, _) = fixture("config-readback", "").await;
@@ -1312,6 +1375,28 @@ mod tests {
             assert_eq!(TRANSACTION_BEGINS.with(std::cell::Cell::get), 1);
         });
         service.storage.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn queued_reload_leaves_owner_failures_for_shutdown() {
+        use futures::FutureExt;
+
+        let (_fixture, service, _) = fixture("reload-error-order", "").await;
+        let mut owners = service.operations.lock().await;
+        let failed = owners.spawn(async { panic!("controlled earlier owner failure") });
+        while !failed.is_finished() {
+            tokio::task::yield_now().await;
+        }
+        let mut reload = std::pin::pin!(service.reload());
+        let mut closing = std::pin::pin!(service.close(Ok(())));
+        // Queue both in order before allowing either to collect the failed owner.
+        assert!(reload.as_mut().now_or_never().is_none());
+        assert!(closing.as_mut().now_or_never().is_none());
+        assert!(service.stopping.load(std::sync::atomic::Ordering::Acquire));
+        drop(owners);
+        let (reload, closed) = tokio::join!(reload, closing);
+        assert_eq!(closed.unwrap_err().0, "JOB_ERROR");
+        assert_eq!(reload.unwrap_err().0, "RESOURCE_BUSY");
     }
 
     #[tokio::test]
