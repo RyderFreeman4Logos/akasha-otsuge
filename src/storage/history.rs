@@ -539,15 +539,7 @@ impl Storage {
     fn begin_read_point(&self, at: Option<u64>) -> Result<ReadPoint> {
         let tx = self.tree.begin()?;
         let validated_at_seq = sequence(tx.get(SEQUENCE)?)?;
-        let at = at.unwrap_or(validated_at_seq);
-        if at > validated_at_seq || at > i64::MAX as u64 {
-            return Err(StorageError::new("INVALID_READ_POINT"));
-        }
-        Ok(ReadPoint {
-            tx,
-            at,
-            validated_at_seq,
-        })
+        ReadPoint::new(tx, validated_at_seq, at)
     }
 }
 
@@ -559,6 +551,27 @@ pub(crate) struct ReadPoint {
 }
 
 impl ReadPoint {
+    pub(super) fn for_update(mut tx: Transaction) -> Result<Self> {
+        let seq = sequence(tx.get_for_update(SEQUENCE)?)?;
+        Self::new(tx, seq, None)
+    }
+
+    fn new(tx: Transaction, validated_at_seq: u64, at: Option<u64>) -> Result<Self> {
+        let at = at.unwrap_or(validated_at_seq);
+        if at > validated_at_seq || at > i64::MAX as u64 {
+            return Err(StorageError::new("INVALID_READ_POINT"));
+        }
+        Ok(ReadPoint {
+            tx,
+            at,
+            validated_at_seq,
+        })
+    }
+
+    pub(super) fn into_transaction(self) -> Transaction {
+        self.tx
+    }
+
     fn check_seq(&self, seq: u64) -> Result<()> {
         if seq == 0 || seq > self.at {
             return Err(StorageError::new("INVALID_READ_POINT"));

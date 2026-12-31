@@ -535,9 +535,10 @@ async fn acknowledging_imported_notification_does_not_rearm_delivery() {
     let mut after = None;
     assert!(
         service
-            .advance_notifications(&mut scan, &mut after, true)
+            .advance_notifications(&mut scan, &mut after, true, true)
             .await
             .unwrap()
+            .1
             .is_none(),
         "old source acquired a fresh dispatch"
     );
@@ -566,9 +567,10 @@ async fn acknowledging_imported_notification_does_not_rearm_delivery() {
         .unwrap();
     assert!(
         service
-            .advance_notifications(&mut scan, &mut after, true)
+            .advance_notifications(&mut scan, &mut after, true, true)
             .await
             .unwrap()
+            .1
             .is_some(),
         "fresh local notification was blocked"
     );

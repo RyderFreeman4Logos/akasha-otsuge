@@ -1,5 +1,5 @@
 use std::collections::VecDeque;
-use std::sync::{Arc, Mutex, TryLockError};
+use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -126,6 +126,7 @@ fn checkpoint(generation: u64, active: &ResolvedConfig, state: &State) -> Value 
 
 /// R holds resources prepared for exactly one generation; pinned jobs retain them.
 pub struct ConfigManager<R> {
+    writer: Mutex<()>,
     state: Mutex<State>,
     snapshots: watch::Sender<Arc<Snapshot<R>>>,
     paths: Paths,
@@ -153,6 +154,7 @@ impl<R: Send + Sync + 'static> ConfigManager<R> {
             resources,
         }));
         Ok(Self {
+            writer: Mutex::new(()),
             state: Mutex::new(State {
                 pending: None,
                 history: VecDeque::new(),
@@ -170,11 +172,14 @@ impl<R: Send + Sync + 'static> ConfigManager<R> {
         self.snapshots.subscribe()
     }
 
-    pub(crate) fn checkpoint(&self) -> Result<Value, ConfigError> {
-        let state = self
-            .state
+    fn committed(&self) -> Result<std::sync::MutexGuard<'_, State>, ConfigError> {
+        self.state
             .lock()
-            .map_err(|_| ConfigError::invalid("reload", "configuration manager unavailable"))?;
+            .map_err(|_| ConfigError::invalid("reload", "configuration manager unavailable"))
+    }
+
+    pub(crate) fn checkpoint(&self) -> Result<Value, ConfigError> {
+        let state = self.committed()?;
         let active = self.pin();
         Ok(checkpoint(active.generation, &active.resolved, &state))
     }
@@ -276,17 +281,18 @@ impl<R: Send + Sync + 'static> ConfigManager<R> {
         prepare: impl FnOnce(&ResolvedConfig) -> Result<R, ()>,
         persist: impl FnOnce(&Value) -> Result<(), ()>,
     ) -> Result<ReloadReport, ConfigError> {
-        let mut state = self
-            .state
+        // Serialize writers, but keep the last committed state readable during persistence.
+        let _writer = self
+            .writer
             .lock()
             .map_err(|_| ConfigError::invalid("reload", "configuration manager unavailable"))?;
         let active = self.pin();
-        let mut candidate_state = state.clone();
+        let mut candidate_state = self.committed()?.clone();
         let mut replacement = None;
         let mut report = ReloadReport {
             status: ReloadStatus::Rejected,
             active_generation: active.generation,
-            pending_generation: state.pending.as_ref().map(|(g, _)| *g),
+            pending_generation: candidate_state.pending.as_ref().map(|(g, _)| *g),
             candidate_digest: None,
             reasons: Vec::new(),
         };
@@ -345,6 +351,7 @@ impl<R: Send + Sync + 'static> ConfigManager<R> {
                 "durable configuration commit failed; old configuration retained",
             )
         })?;
+        let mut state = self.committed()?;
         *state = candidate_state;
         if let Some(replacement) = replacement {
             self.snapshots.send_replace(replacement);
@@ -376,32 +383,13 @@ impl<R: Send + Sync + 'static> ConfigManager<R> {
     }
 
     pub fn status(&self) -> Result<Value, ConfigError> {
-        let state = self
-            .state
-            .lock()
-            .map_err(|_| ConfigError::invalid("reload", "configuration manager unavailable"))?;
-        Ok(self.status_with(&state))
-    }
-
-    /// IPC reads must not block a runtime worker while a configuration commit is persisting.
-    pub(crate) fn try_status(&self) -> Result<Option<Value>, ConfigError> {
-        match self.state.try_lock() {
-            Ok(state) => Ok(Some(self.status_with(&state))),
-            Err(TryLockError::WouldBlock) => Ok(None),
-            Err(TryLockError::Poisoned(_)) => Err(ConfigError::invalid(
-                "reload",
-                "configuration manager unavailable",
-            )),
-        }
-    }
-
-    fn status_with(&self, state: &State) -> Value {
+        let state = self.committed()?;
         let active = self.pin();
-        json!({
+        Ok(json!({
             "active_generation": active.generation,
             "effective": active.resolved.diagnostic(),
             "pending": state.pending.as_ref().map(|(g, c)| json!({ "generation": g, "desired": c.diagnostic() })),
             "revision_log": state.history,
-        })
+        }))
     }
 }
