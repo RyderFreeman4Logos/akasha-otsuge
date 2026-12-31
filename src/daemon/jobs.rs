@@ -1207,32 +1207,43 @@ mod tests {
             );
         }
 
-        let (entered, committing) = tokio::sync::oneshot::channel();
-        let (release, hold) = std::sync::mpsc::channel();
-        let worker = service.clone();
-        let reload = tokio::task::spawn_blocking(move || {
-            worker.config.reload_committing(
-                "[runtime]\nmemory_budget_mib=512",
-                None,
-                |_| Ok(()),
-                |_| {
-                    entered.send(()).unwrap();
-                    hold.recv_timeout(Duration::from_secs(5)).unwrap();
-                    Err(())
-                },
-            )
-        });
-        committing.await.unwrap();
-        let busy = call(Command::ConfigStatus).await;
-        assert_eq!(busy["error"]["code"], "RESOURCE_BUSY");
-        assert_eq!(busy["error"]["retry_when"], "capacity_available");
-        assert_eq!(
-            call(Command::ConfigShow).await["data"],
-            original["effective"]
-        );
-        release.send(()).unwrap();
-        assert_eq!(reload.await.unwrap().unwrap_err().field, "commit");
-        assert_eq!(call(Command::ConfigStatus).await["data"], original);
+        for (input, succeeds) in [
+            ("[timeouts]\nrunner='2100s'", false),
+            ("[paths]\ndata_dir='/test/restart'", true),
+        ] {
+            let (entered, committing) = tokio::sync::oneshot::channel();
+            let (release, hold) = std::sync::mpsc::channel();
+            let worker = service.clone();
+            let reload = tokio::task::spawn_blocking(move || {
+                worker.config.reload_committing(
+                    input,
+                    None,
+                    |_| Ok(()),
+                    |_| {
+                        entered.send(()).unwrap();
+                        hold.recv_timeout(Duration::from_secs(5)).unwrap();
+                        succeeds.then_some(()).ok_or(())
+                    },
+                )
+            });
+            committing.await.unwrap();
+            let during = call(Command::ConfigStatus).await;
+            let effective = call(Command::ConfigShow).await;
+            release.send(()).unwrap();
+            let result = reload.await.unwrap();
+            assert_eq!(during["data"], original, "{during}");
+            assert_eq!(effective["data"], original["effective"]);
+            let after = call(Command::ConfigStatus).await;
+            if succeeds {
+                let report = result.unwrap();
+                assert_eq!(after["data"]["active_generation"], 1);
+                assert_eq!(after["data"]["pending"]["generation"], 2);
+                assert_eq!(after["data"]["revision_log"], json!([report]));
+            } else {
+                assert_eq!(result.unwrap_err().field, "commit");
+                assert_eq!(after["data"], original);
+            }
+        }
     }
 
     #[tokio::test]

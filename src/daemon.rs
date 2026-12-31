@@ -377,7 +377,12 @@ impl Service {
                 self.stop.notify_one();
                 Ok(json!({"state":"draining"}))
             }
-            Command::ConfigStatus => self.config.try_status()?.ok_or(Error("RESOURCE_BUSY")),
+            Command::ConfigStatus => {
+                let service = self.clone();
+                Ok(tokio::task::spawn_blocking(move || service.config.status())
+                    .await
+                    .map_err(|_| Error("JOB_ERROR"))??)
+            }
             Command::ConfigShow => Ok(self.config.pin().resolved().diagnostic()),
             Command::Claude { event } => self.claude(event).await,
             Command::ConfigValidate => self.validate(),

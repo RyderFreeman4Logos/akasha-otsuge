@@ -139,7 +139,9 @@ Failure preserves the old snapshot. Clone watch payloads before awaiting; never
 hold a watch borrow across reload.
 
 `status()` supplies active/pending generations, redacted effective/desired config,
-parsed timeouts, field sources and the last 64 revision results. Reload returns
+parsed timeouts, field sources and the last 64 revision results. During reload,
+status reads the previous committed configuration and history until the new
+checkpoint has been saved and published. Reload returns
 `applied`, `rejected` or `restart_required`, including field/reason and candidate
 digest. A mixed path/model change remains entirely pending. Rejection does not
 discard a previous valid pending candidate. JSON error locations omit untrusted
