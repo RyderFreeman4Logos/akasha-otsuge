@@ -1118,7 +1118,6 @@ fn vector_sync_does_not_send_superseded_text_buffered_behind_another_scope() {
         endpoint.address
     ));
     daemon.start();
-    let edit = patch(&daemon, "edited", seq, corrected);
     endpoint.pause();
     daemon.cli(&["index", "sync", "--idempotency-key", "before-correction"]);
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -1133,6 +1132,7 @@ fn vector_sync_does_not_send_superseded_text_buffered_behind_another_scope() {
     };
     let epoch = active_epoch();
     assert_eq!(epoch % 2, 1);
+    let edit = patch(&daemon, "edited", seq, corrected);
     let applied = submit(&daemon, "replace-text", &edit);
     assert!(applied["data"]["commit_seq"].is_u64(), "{applied}");
     let committed = applied["data"]["commit_seq"].as_u64().unwrap();

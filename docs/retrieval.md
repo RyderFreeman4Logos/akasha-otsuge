@@ -262,6 +262,9 @@ and global statistics. An eviction or an insufficient plan budget restores
 native dictionary lookup.
 For long exact text queries, a posting group with a single requested term
 can supply that term alone. Groups shared by multiple terms retain read-ahead.
+When an exact text plan has more than 16 tokens, the native reader fetches
+offsets for the requested posting ranges. This avoids loading a full page of
+offsets for scattered terms and can increase the number of small reads.
 
 For a single term, the index cache can hold a complete list of row addresses,
 term frequencies and scoring lengths for an immutable segment. Each row uses
