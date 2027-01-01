@@ -2218,6 +2218,45 @@ fn scoped_vector_config(fixture: &Fixture) -> ResolvedConfig {
 }
 
 #[tokio::test]
+async fn index_status_reads_both_watermarks_in_one_snapshot() -> Result<()> {
+    use crate::storage::crash_tests::TRANSACTION_BEGINS;
+
+    let fixture = Fixture::new();
+    let plain = fixture.config();
+    let embedded = scoped_vector_config(&fixture);
+    let store = Storage::open(&plain).await?;
+    let read = |config: &ResolvedConfig| {
+        TRANSACTION_BEGINS.sync_scope(Default::default(), || {
+            let result = Index::status(&store, config);
+            assert_eq!(TRANSACTION_BEGINS.with(std::cell::Cell::get), 1);
+            result
+        })
+    };
+    TRANSACTION_BEGINS.sync_scope(Default::default(), || {
+        assert!(
+            vector::status(&store, &plain, GENERATION)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(TRANSACTION_BEGINS.with(std::cell::Cell::get), 0);
+    });
+    let mut lexical = read(&plain)?;
+    let mut vector = read(&embedded)?.vector.unwrap();
+    let key = RecordKey {
+        kind: RecordKind::State,
+        id: format!("search/vector/{}", vector.generation),
+    };
+    vector.watermark = u64::MAX;
+    publish_progress(&store, key, 1, &vector, vec![], &|| Ok(())).await?;
+    assert!(matches!(read(&embedded), Err(e) if e.code == "INDEX_CORRUPT"));
+    assert!(read(&plain)?.vector.is_none());
+    lexical.lexical_watermark = u64::MAX;
+    publish_progress(&store, state_key(), 1, &lexical, vec![], &|| Ok(())).await?;
+    assert!(matches!(read(&plain), Err(e) if e.code == "INDEX_CORRUPT"));
+    store.close().await
+}
+
+#[tokio::test]
 async fn vector_reuses_only_the_paired_empty_outbox_and_rereads_after_cancellation() -> Result<()> {
     use crate::config::deadline::{Deadline, Layer};
     use crate::storage::crash_tests::TRANSACTION_BEGINS;
@@ -2345,8 +2384,15 @@ async fn vector_reuses_only_the_paired_empty_outbox_and_rereads_after_cancellati
 
 #[tokio::test]
 async fn excluded_vector_revisions_preserve_only_unchanged_rankings() {
+    for bulk in [false, true] {
+        check_excluded_vector_revisions(bulk).await;
+    }
+}
+
+async fn check_excluded_vector_revisions(bulk: bool) {
     use crate::config::deadline::{Deadline, Layer};
     use arrow_array::{FixedSizeListArray, types::Float32Type};
+    use std::sync::atomic::Ordering;
 
     let fixture = Fixture::new();
     let config = scoped_vector_config(&fixture);
@@ -2363,7 +2409,7 @@ async fn excluded_vector_revisions_preserve_only_unchanged_rankings() {
     };
     let scope_key = hash(&serde_json::to_vec(&beta).unwrap());
     let schema = table.schema().await.unwrap();
-    let rows = |ids: &[&str]| {
+    let rows = |ids: &[&str], revision: u64| {
         let data = RecordBatch::try_new(
             schema.clone(),
             vec![
@@ -2371,7 +2417,7 @@ async fn excluded_vector_revisions_preserve_only_unchanged_rankings() {
                     ids.iter().map(|id| hash(id.as_bytes())),
                 )),
                 Arc::new(StringArray::from(ids.to_vec())),
-                Arc::new(UInt64Array::from(vec![1u64; ids.len()])),
+                Arc::new(UInt64Array::from(vec![revision; ids.len()])),
                 Arc::new(StringArray::from(vec![scope_key.as_str(); ids.len()])),
                 Arc::new(
                     FixedSizeListArray::from_iter_primitive::<Float32Type, _, _>(
@@ -2388,6 +2434,14 @@ async fn excluded_vector_revisions_preserve_only_unchanged_rankings() {
     let client = crate::provider::Client::new().unwrap();
     let clock = Deadline::start(Layer::Workflow, std::time::Duration::from_secs(30), None).unwrap();
     let advance = async |target| {
+        let mut mode = if bulk {
+            SyncMode::Bulk {
+                native_ceiling: None,
+                check: &|| Ok(()),
+            }
+        } else {
+            SyncMode::Incremental(&|| Ok(()))
+        };
         let status = index
             .sync_batch(
                 &store,
@@ -2395,7 +2449,7 @@ async fn excluded_vector_revisions_preserve_only_unchanged_rankings() {
                 None,
                 &snapshot,
                 &client,
-                &mut SyncMode::Incremental(&|| Ok(())),
+                &mut mode,
                 &clock,
                 std::future::pending,
                 &|| Ok(()),
@@ -2405,7 +2459,7 @@ async fn excluded_vector_revisions_preserve_only_unchanged_rankings() {
         assert_eq!(status.watermark, target);
         assert!(status.last_call.is_none());
         owner
-            .maintain_tables(Some(&index), false, &|| Ok(()))
+            .maintain_tables(Some(&index), bulk, &|| Ok(()))
             .await
             .unwrap();
         owner
@@ -2414,7 +2468,11 @@ async fn excluded_vector_revisions_preserve_only_unchanged_rankings() {
             .unwrap();
         status.indexed_rows
     };
-    table.add(rows(&["keep", "stale"])).execute().await.unwrap();
+    table
+        .add(rows(&["keep", "stale"], 1))
+        .execute()
+        .await
+        .unwrap();
     let previous = memory(&store, "excluded", "old", None).await;
     assert_eq!(advance(previous).await, 2);
     let search = async || {
@@ -2424,46 +2482,68 @@ async fn excluded_vector_revisions_preserve_only_unchanged_rankings() {
             .unwrap()
     };
     let current = async || table.dataset().unwrap().get().await.unwrap();
+    let scans = || index.ordinary_scans.load(Ordering::Relaxed);
     let before = current().await;
     let hits = search().await;
     assert_eq!(hits.len(), 2);
+    assert_eq!(scans(), 1);
 
     // A correction and a first revision outside beta still need durable completions.
     let updated = memory(&store, "excluded", "corrected", Some(previous)).await;
     let first = memory(&store, "fresh", "new", None).await;
     assert_eq!(advance(first).await, 2);
-    for seq in [updated, first] {
-        let key = completion_change(&index.generation, seq, vec![])
-            .unwrap()
-            .key;
+    if bulk {
+        let start = previous + 1;
+        let key = RecordKey {
+            kind: RecordKind::State,
+            id: format!("search/completion-range/{}/{start:020}", index.generation),
+        };
         let record = store.current(&key).unwrap().unwrap();
         let value: serde_json::Value = serde_json::from_str(&record.content).unwrap();
-        assert_eq!(value["records"][0]["outcome"], "scope_excluded");
+        assert_eq!(value["first"], start);
+        assert_eq!(value["last"], first);
+        for seq in [updated, first] {
+            assert_eq!(
+                value["outcomes_by_outbox_memory_order"][(seq - start) as usize],
+                serde_json::json!(["scope_excluded"])
+            );
+        }
+    } else {
+        for seq in [updated, first] {
+            let key = completion_change(&index.generation, seq, vec![])
+                .unwrap()
+                .key;
+            let record = store.current(&key).unwrap().unwrap();
+            let value: serde_json::Value = serde_json::from_str(&record.content).unwrap();
+            assert_eq!(value["records"][0]["outcome"], "scope_excluded");
+        }
     }
     assert!(Arc::ptr_eq(&before, &current().await));
     assert_eq!(search().await, hits);
-    assert_eq!(
-        index.projections.load(std::sync::atomic::Ordering::Relaxed),
-        0
-    );
+    assert_eq!(scans(), 1);
+    assert_eq!(index.projections.load(Ordering::Relaxed), 0);
 
     // A stale native write can be in either the indexed prefix or an unindexed tail.
-    table.add(rows(&["tail"])).execute().await.unwrap();
+    memory(&store, "stale", "out of scope", None).await;
+    let tail = memory(&store, "tail", "also excluded", None).await;
+    // Model an interrupted native write ahead of the published watermark.
+    table.add(rows(&["tail"], tail)).execute().await.unwrap();
     let stats = table.index_stats("key_idx").await.unwrap().unwrap();
     assert_eq!(stats.num_unindexed_rows, 1);
     let pending = current().await;
-    memory(&store, "stale", "out of scope", None).await;
-    let tail = memory(&store, "tail", "also excluded", None).await;
+    assert_eq!(search().await.len(), 3);
+    let before_delete = scans();
     assert_eq!(advance(tail).await, 1);
     assert!(!Arc::ptr_eq(&pending, &current().await));
     assert_eq!(search().await, [("keep".into(), 1)]);
+    assert_eq!(scans(), before_delete + 1);
 
     // A synthetic native ID larger than the entire page allowance forces a physical read.
     let oversized = "x".repeat(1 << 16);
-    table.add(rows(&[&oversized])).execute().await.unwrap();
+    table.add(rows(&[&oversized], 1)).execute().await.unwrap();
     let expected = search().await;
     assert!(expected.iter().any(|(id, _)| id == &oversized));
-    let projections = || index.projections.load(std::sync::atomic::Ordering::Relaxed);
+    let projections = || index.projections.load(Ordering::Relaxed);
     let stopped = index
         .search(&[1.0, 0.0], &beta, 8, || {
             if projections() > 0 {

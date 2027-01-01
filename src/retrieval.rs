@@ -31,7 +31,7 @@ use serde::{Deserialize, Serialize};
 use crate::config::ResolvedConfig;
 use crate::domain::{Domain, Scope};
 use crate::storage::{
-    Change, CommitRequest, RecordKey, RecordKind, Result, Storage, StorageError, hash,
+    Change, CommitRequest, ReadPoint, RecordKey, RecordKind, Result, Storage, StorageError, hash,
 };
 
 const GENERATION: &str = "lexical-icu-v1";
@@ -216,19 +216,27 @@ fn empty_progress(generation: String) -> Status {
 }
 
 fn validate_progress(storage: &Storage, progress: &Status) -> Result<()> {
-    if !valid_generation(&progress.generation) || progress.lexical_watermark > storage.sequence()? {
+    validate_progress_at(progress, || storage.sequence())
+}
+
+fn validate_progress_at(progress: &Status, sequence: impl FnOnce() -> Result<u64>) -> Result<()> {
+    if !valid_generation(&progress.generation) || progress.lexical_watermark > sequence()? {
         return Err(error("INDEX_CORRUPT"));
     }
     Ok(())
 }
 
 pub fn status(storage: &Storage) -> Result<Status> {
-    let progress = storage
-        .current(&state_key())?
+    status_at(&storage.latest_read_point()?)
+}
+
+fn status_at(point: &ReadPoint) -> Result<Status> {
+    let progress = point
+        .get(&state_key())?
         .map(|row| serde_json::from_str::<Status>(&row.content))
         .transpose()?
         .unwrap_or_else(|| empty_progress(GENERATION.into()));
-    validate_progress(storage, &progress)?;
+    validate_progress_at(&progress, || Ok(point.validated_at_seq))?;
     Ok(progress)
 }
 
@@ -1160,8 +1168,10 @@ impl Index {
     }
 
     pub fn status(storage: &Storage, config: &ResolvedConfig) -> Result<Status> {
-        let mut progress = status(storage)?;
-        progress.vector = vector::status(storage, config, &progress.generation)?;
+        // The vector key depends on the lexical generation. Observe both at one commit.
+        let point = storage.latest_read_point()?;
+        let mut progress = status_at(&point)?;
+        progress.vector = vector::status_with(config, &progress.generation, || Ok(point))?;
         Ok(progress)
     }
 
