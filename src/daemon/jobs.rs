@@ -2032,6 +2032,46 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stop_during_capture_space_probe_preserves_last_attempt() {
+        let (fixture, service, binding) = fixture("stop-probe", "").await;
+        service
+            .submit("waiting".into(), binding, fixture.0.join("missing.jsonl"))
+            .await
+            .unwrap();
+        let (revision, mut job) = service.job("waiting").unwrap();
+        job.attempt = MAX_ATTEMPTS - 1;
+        service
+            .save_job(&job, Some(revision), vec![])
+            .await
+            .unwrap();
+        let before = service.job("waiting").unwrap().0;
+        let gate = crate::storage::crash_tests::native_open::Gate::new(
+            &fixture.0.join("data/authority/kv"),
+        );
+        let (entered, ready) = tokio::sync::oneshot::channel();
+        let (resume, done) = std::sync::mpsc::channel();
+        let observer = tokio::task::spawn_blocking(move || {
+            gate.reached.recv_timeout(Duration::from_secs(5)).unwrap();
+            entered.send(()).unwrap();
+            let stopped = done.recv_timeout(Duration::from_secs(5));
+            drop(gate);
+            stopped
+        });
+        let (claimed, ()) = tokio::join!(service.claim("waiting", 0), async {
+            ready.await.unwrap();
+            service.dispatch("stop", Command::Stop).await.unwrap();
+            let _ = resume.send(());
+        });
+        observer.await.unwrap().unwrap();
+        assert!(!claimed.unwrap());
+        let (revision, job) = service.job("waiting").unwrap();
+        assert_eq!(revision, before);
+        assert_eq!(job.state, "queued");
+        assert_eq!(job.attempt, MAX_ATTEMPTS - 1);
+        service.storage.close().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn claim_checks_reloaded_cap_after_waiting_for_admission() {
         let (fixture, service, binding) =
             fixture("cap", "[runtime]\nmax_concurrent_jobs=2\n").await;
@@ -2341,6 +2381,8 @@ mod tests {
         std::fs::create_dir(&parent).unwrap();
         let path = parent.join("capture.jsonl");
         std::fs::write(&path, resume_frame("first") + &resume_frame("second")).unwrap();
+        use crate::storage::crash_tests::AUTHORITY_PROBES;
+        let probes = AUTHORITY_PROBES.get();
         let before = PATH_LOOKUPS.get();
         service
             .submit("capture".into(), binding.clone(), path)
@@ -2375,6 +2417,7 @@ mod tests {
             Some(report.checkpoint)
         );
         assert_eq!(PATH_LOOKUPS.get(), before);
+        assert_eq!(AUTHORITY_PROBES.get(), probes);
         service.close(Ok(())).await.unwrap();
     }
 
@@ -3161,6 +3204,14 @@ impl Service {
         }
         Ok(canonical)
     }
+    async fn check_capture_space(&self) -> Result<()> {
+        let storage = self.storage.clone();
+        tokio::task::spawn_blocking(move || storage.check_authority_space())
+            .await
+            .map_err(|_| Error("JOB_ERROR"))?
+            .map_err(Into::into)
+    }
+
     pub(super) async fn submit(
         self: &Arc<Self>,
         id: String,
@@ -3252,7 +3303,7 @@ impl Service {
             }
             // Even a small reconciliation can generate many sub-threshold commits.
             if binding.is_some() {
-                service.storage.check_authority_space()?;
+                service.check_capture_space().await?;
             }
             let live = service.config.pin();
             let snapshot = match &consult_plan {
@@ -3916,13 +3967,13 @@ impl Service {
             return Ok(false);
         }
         if job.binding.is_some()
-            && let Err(error) = self.storage.check_authority_space()
+            && let Err(error) = self.check_capture_space().await
         {
             // A fixed host job ID must remain resumable without spending an attempt.
-            if error.code == "RESOURCE_BUSY" {
+            if error.0 == "RESOURCE_BUSY" {
                 return Ok(false);
             }
-            return Err(error.into());
+            return Err(error);
         }
         if job.grill_plan.is_some()
             && let Err(error) = self.authorize_job(&job)
@@ -3940,6 +3991,10 @@ impl Service {
             self.finish_job(job, revision, "failed", Some(reason))
                 .await?;
             admission.turns.remove(&id);
+            return Ok(false);
+        }
+        // Stop can arrive without taking admission while a resource probe is pending.
+        if self.stopping.load(std::sync::atomic::Ordering::Acquire) {
             return Ok(false);
         }
         job.state = "running".into();

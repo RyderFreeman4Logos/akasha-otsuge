@@ -507,10 +507,11 @@ async def run(plan_path, config_path, root):
             group = native["daemon_group"]
             group_path = pathlib.Path(group["path"])
             group_rss = None if status_error else daemon_rss(status["resources"])
-        daemon, lookup, storage_free = await asyncio.gather(
+        daemon, lookup, storage_free, output_disk = await asyncio.gather(
             asyncio.to_thread(process_sample, plan["daemon"]),
             asyncio.to_thread(process_sample, plan["lookup"]),
             asyncio.to_thread(storage_free_bytes, plan["daemon"]["pid"], data),
+            asyncio.to_thread(shutil.disk_usage, root),
         )
         events = {
             key: int(value)
@@ -533,7 +534,7 @@ async def run(plan_path, config_path, root):
             backlog_error=backlog_error,
             events=events,
             client_peak_bytes=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * 1024,
-            filesystem_free_bytes=shutil.disk_usage(root).free,
+            filesystem_free_bytes=output_disk.free,
             storage_free_bytes=storage_free,
         )
         if status_error is not None:

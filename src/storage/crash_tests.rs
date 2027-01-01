@@ -8,6 +8,10 @@ use crate::config::{Paths, resolve};
 mod incremental;
 pub(crate) mod native_open;
 
+thread_local! {
+    pub(crate) static AUTHORITY_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 tokio::task_local! {
     pub(crate) static TRANSACTION_BEGINS: std::cell::Cell<usize>;
 }

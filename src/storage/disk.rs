@@ -26,6 +26,11 @@ impl Storage {
     }
 
     pub(crate) fn check_authority_space(&self) -> Result<()> {
+        #[cfg(test)]
+        {
+            super::crash_tests::AUTHORITY_PROBES.with(|n| n.set(n.get() + 1));
+            super::crash_tests::native_open::checkpoint(&self.root.join("kv"));
+        }
         require_space(self.authority_space()?, 0)
     }
 

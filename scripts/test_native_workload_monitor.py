@@ -3,6 +3,7 @@ import json
 import subprocess
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -917,6 +918,26 @@ class WorkloadMonitor(unittest.IsolatedAsyncioTestCase):
             await self.run_fixture("RESOURCE_BUSY", available=available)
         self.assertFalse(self.output.exists())
         self.execute.assert_not_awaited()
+
+    async def test_output_reserve_sample_does_not_block_clients_and_records_low_space(self):
+        event_loop = threading.get_ident()
+        probes = []
+
+        def available(path):
+            if path == self.output:
+                probes.append((threading.get_ident(), time.monotonic()))
+                if len(probes) == 2:
+                    return 1024**3
+            return 32 * 1024**3
+
+        with self.assertRaises(ExceptionGroup) as raised:
+            await self.run_fixture("RESOURCE_BUSY", available=available)
+        self.assertIn("free reserve", str(raised.exception.exceptions[0]))
+        self.assertEqual(len(probes), 2)
+        self.assertNotIn(event_loop, [thread for thread, _ in probes])
+        row = list(records(self.output / "metrics.jsonl"))[-1]
+        self.assertEqual(row["filesystem_free_bytes"], 1024**3)
+        self.assertGreaterEqual(row["observed_monotonic_s"], probes[-1][1])
 
     async def test_busy_status_still_stops_on_low_authority_volume(self):
         checks = 0
