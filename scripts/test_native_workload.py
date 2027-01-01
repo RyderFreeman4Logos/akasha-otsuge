@@ -1,17 +1,124 @@
 import asyncio
 import hashlib
 import json
+import os
+import stat
 import tempfile
 import threading
 import unittest
 from pathlib import Path
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, patch
 
 from scripts.native_workload import __main__ as runner
 from scripts.native_workload.ipc import ProtocolError, TransportError
 from scripts.native_workload.journal import Journal, records
 from scripts.native_workload.operations import NativeOperations, OperationError
 from scripts.native_workload.schedule import run_schedule, summarize
+
+
+class TranscriptDurability(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        from scripts.native_workload.operations_by_role import NativeWorkload
+
+        root = self.enterContext(tempfile.TemporaryDirectory())
+        plan = {key: [{}] for key in ("current", "lexical", "hybrid_vector", "scoped_history")}
+        plan["corrections"] = [dict(id=str(n)) for n in range(4)]
+        self.events = []
+        self.fail_sync = None
+        sync = os.fsync
+
+        def record(fd):
+            kind = "directory" if stat.S_ISDIR(os.fstat(fd).st_mode) else "file"
+            self.events.append(kind)
+            if self.fail_sync == kind:
+                raise OSError("sync failed")
+            sync(fd)
+
+        async def send(path, binding, identity):
+            self.events.append("send")
+            return identity
+
+        self.work = NativeWorkload(root, "fixture", plan, Mock(original_write=send), AsyncMock())
+        self.enterContext(patch.object(os, "fsync", record))
+
+    async def test_syncs_each_file_and_only_new_directory_entries_before_dispatch(self):
+        await self.work.original(4, 3, "first")
+        await self.work.original(4, 4, "next")
+        await self.work.original(5, 1, "other")
+        self.assertEqual(self.events, [
+            "file", "directory", "send", "file", "send", "file", "directory", "send",
+        ])
+        lines = (self.work.transcripts / "client-004.jsonl").read_bytes().splitlines()
+        self.assertEqual([json.loads(line)["event"]["event_id"] for line in lines],
+                         ["original-3", "original-4"])
+
+    async def test_cancellation_waits_for_transcript_sync_and_never_submits(self):
+        started, release = asyncio.Event(), threading.Event()
+        loop = asyncio.get_running_loop()
+        sync = os.fsync
+
+        def blocked(fd):
+            loop.call_soon_threadsafe(started.set)
+            self.assertTrue(release.wait(5))
+            sync(fd)
+
+        with patch.object(os, "fsync", blocked):
+            task = asyncio.create_task(self.work.original(0, 0, "cancelled"))
+            try:
+                await asyncio.wait_for(started.wait(), 5)
+                for _ in range(2):
+                    task.cancel()
+                    await asyncio.sleep(0)
+                self.assertFalse(task.done())
+            finally:
+                release.set()
+                with self.assertRaises(asyncio.CancelledError):
+                    await asyncio.wait_for(task, 5)
+        self.assertEqual(self.events, ["file", "directory"])
+
+    async def test_failed_first_sync_never_authorizes_reuse(self):
+        for client, failure in enumerate(["file", "directory"]):
+            self.fail_sync = failure
+            with self.assertRaisesRegex(OSError, "sync failed"):
+                await self.work.original(client, 1, "failed")
+            path = self.work.transcripts / f"client-{client:03d}.jsonl"
+            before = path.read_bytes()
+            self.fail_sync = None
+            with self.assertRaises(FileExistsError):
+                await self.work.original(client, 2, "later")
+            self.assertEqual(path.read_bytes(), before)
+        self.assertNotIn("send", self.events)
+
+    async def test_failed_append_sync_cannot_dispatch_or_hide_a_changed_length(self):
+        await self.work.original(0, 1, "first")
+        self.fail_sync = "file"
+        with self.assertRaisesRegex(OSError, "sync failed"):
+            await self.work.original(0, 2, "unconfirmed")
+        self.fail_sync = None
+        with self.assertRaisesRegex(OperationError, "CAPTURE_INPUT_CHANGED"):
+            await self.work.original(0, 3, "next")
+        self.assertEqual(self.events, ["file", "directory", "send", "file"])
+
+    async def test_lost_replaced_or_modified_transcript_stops_before_append(self):
+        await self.work.original(0, 1, "first")
+        path = self.work.transcripts / "client-000.jsonl"
+        saved = path.rename(path.with_suffix(".saved"))
+        with self.assertRaises(FileNotFoundError):
+            await self.work.original(0, 2, "lost")
+        path.symlink_to(saved)
+        with self.assertRaises(OSError):
+            await self.work.original(0, 3, "symlink")
+        path.unlink()
+        path.write_bytes(saved.read_bytes())
+        with self.assertRaises(OperationError):
+            await self.work.original(0, 4, "replaced")
+        self.assertEqual(path.read_bytes(), saved.read_bytes())
+        saved.replace(path)
+        path.write_bytes(b"truncated")
+        with self.assertRaises(OperationError):
+            await self.work.original(0, 5, "modified")
+        self.assertEqual(path.read_bytes(), b"truncated")
+        self.assertEqual(self.events, ["file", "directory", "send"])
 
 
 class SearchRules(unittest.IsolatedAsyncioTestCase):
@@ -258,6 +365,27 @@ class ScopedHistory(unittest.IsolatedAsyncioTestCase):
 
 
 class WorkloadBounds(unittest.IsolatedAsyncioTestCase):
+    async def test_busy_client_rechecks_quarantine_after_persisting_next_offer(self):
+        rows = []
+        release, completed = asyncio.Event(), asyncio.Event()
+
+        async def emit(*batch):
+            rows.extend(batch)
+            if batch[0]["event"] == "offered" and batch[0]["ordinal"] == 1:
+                self.assertEqual(len(batch), 1)
+                release.set()
+                await asyncio.wait_for(completed.wait(), 2)
+            if batch[0]["event"] == "outcome":
+                completed.set()
+
+        async def execute(*args):
+            await asyncio.wait_for(release.wait(), 2)
+            return dict(status="error", quarantine=True)
+
+        selected = [dict(client=1, kind="original_write", period_s=0.2, offset_s=0)]
+        await run_schedule("busy", 0.35, execute, emit, selected)
+        self.assertEqual([r["reason"] for r in rows if r["event"] == "not_dispatched"], ["quarantined"])
+
     async def test_timeout_includes_pending_terminal_poll(self):
         client = NativeOperations("unused", job_timeout_s=0.1)
         calls = []
@@ -278,9 +406,9 @@ class WorkloadBounds(unittest.IsolatedAsyncioTestCase):
     async def test_admission_write_cannot_authorize_expired_offer(self):
         events = []
 
-        async def emit(row):
-            events.append(row)
-            if row["event"] == "admitted":
+        async def emit(*rows):
+            events.extend(rows)
+            if rows[-1]["event"] == "admitted":
                 await asyncio.sleep(0.2)
 
         execute = AsyncMock()
@@ -455,8 +583,8 @@ class AdmissionEvidence(unittest.IsolatedAsyncioTestCase):
                 plan["corrections"] = [dict(id=str(n)) for n in range(4)]
                 workload = NativeWorkload(Path(temp), "pending", plan, ops, AsyncMock())
 
-                async def emit(row):
-                    events.append(row)
+                async def emit(*rows):
+                    events.extend(rows)
 
                 await run_schedule(
                     "pending",

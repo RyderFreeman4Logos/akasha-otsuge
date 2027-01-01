@@ -13,7 +13,7 @@ def encode(value):
 
 
 async def finish_write(operation):
-    # Repeated cancellation must not close a journal underneath its writer.
+    # Repeated cancellation must not leave a writer running after finalization.
     pending = asyncio.ensure_future(operation)
     cancelled = None
     while not pending.done():
@@ -25,9 +25,10 @@ async def finish_write(operation):
     if pending.cancelled():
         # TaskGroup treats a cancelled child as successful termination.
         raise RuntimeError("journal write cancelled")
-    pending.result()
+    result = pending.result()
     if cancelled is not None:
         raise cancelled
+    return result
 
 
 class JournalError(RuntimeError):
@@ -63,16 +64,19 @@ class Journal:
                 raise errors[0]
             raise BaseExceptionGroup("journal initialization failed", errors)
 
-    async def append(self, value):
+    async def append(self, value, *following):
         if self.broken:
             raise JournalError("journal previously failed")
+        rows = (value, *following)
+        if len(rows) > 8:
+            raise JournalError("journal batch exceeds eight records")
         # Only group callers already waiting when the writer takes the lock.
         # Never delay an admission to fill a batch or let it proceed before fsync.
-        if self.waiting is None or len(self.waiting) == 8:
-            batch = self.waiting = [value]
+        if self.waiting is None or len(self.waiting) + len(rows) > 8:
+            batch = self.waiting = list(rows)
             self.writer = asyncio.create_task(self._commit(batch))
         else:
-            self.waiting.append(value)
+            self.waiting.extend(rows)
         await finish_write(self.writer)
 
     async def _commit(self, batch):

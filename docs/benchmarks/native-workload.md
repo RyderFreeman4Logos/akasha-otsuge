@@ -78,6 +78,16 @@ duplicate original writes. The runner records each offer, admitted request,
 outcome and resource sample. If the process stops early, keep its journals
 and reconcile uncertain effects before starting a fresh interval.
 
+For an idle client the offer and admission remain separate journal records
+and share one sync before dispatch. If the previous operation is still in
+flight, the runner syncs the offer first and checks the client again.
+It checks the original deadline after admission in both cases.
+
+The first write from each client creates its transcript exclusively and
+syncs both the file and its directory before submission. Later appends
+verify the file identity, size and timestamps and sync the file again.
+If the file disappears or changes unexpectedly, the client stops.
+
 Each client keeps its durable retrieval job ID in the journal. After submission
 is acknowledged, a busy `job_show` is polled again for the same job within the
 original completion deadline. If observation fails, that client stops dispatching
