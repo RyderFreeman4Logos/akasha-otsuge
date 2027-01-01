@@ -119,9 +119,7 @@ class ReceiptTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "conflicting"):
             driver.main_answer([final], [{**final, "text": "different"}])
 
-    def test_candidate_retries_frozen_refusal_and_records_native_decision(self):
-        episode = driver.reference_episode
-        task = next(t for t in driver.read_reference()[1] if t["id"] == "V02")
+    def v02_candidate(self):
         archive = (
             driver.ROOT
             / "docs/benchmarks/results/mvp027/offline-transitions-r1.json.gz"
@@ -138,9 +136,20 @@ class ReceiptTests(unittest.TestCase):
         receipt.write_text(
             json.dumps({"binary_sha256": driver.sha(binary), "source_sha256": "test"})
         )
-        args = SimpleNamespace(
-            product_commit=product, importer=binary, import_build=receipt
+        return native, SimpleNamespace(
+            task="V02",
+            scratch=self.root,
+            credential=None,
+            product_commit=product,
+            importer=binary,
+            import_build=receipt,
         )
+
+    def test_candidate_retries_frozen_refusal_and_records_native_decision(self):
+        episode = driver.reference_episode
+        native, args = self.v02_candidate()
+        task = next(t for t in driver.read_reference()[1] if t["id"] == args.task)
+        native["memories"].reverse()
         result = {}
         # Control the observer response without opening an account or crediting the candidate.
         with (
@@ -161,12 +170,55 @@ class ReceiptTests(unittest.TestCase):
             episode.prepare(task, args, self.root, result)
         verify.assert_called_once()
         run.assert_called_once()
-        self.assertEqual(result["native_import"]["compiled_library_commit"], product)
         self.assertEqual(
-            [m["error"] for m in result["native_import"]["refused_revisions"]],
+            result["native_import"]["compiled_library_commit"], args.product_commit
+        )
+        self.assertEqual(
+            [m["error"] for m in result["prior_import"]["refused_revisions"]],
             ["AUTHORITY_DENIED", "PREDECESSOR_NOT_IMPORTED"],
         )
+        self.assertEqual(
+            result["native_import"]["refused_revisions"],
+            result["prior_import"]["refused_revisions"][::-1],
+        )
         self.assertFalse((self.root / "authority/seed.json").exists())
+
+    def test_malformed_candidate_revisions_are_not_registered_refusals(self):
+        episode = driver.reference_episode
+        native, args = self.v02_candidate()
+        first, second = native["memories"]
+        for case, rows in (
+            ("missing", [first]),
+            ("duplicate", [first, dict(second, ordinal=1)]),
+            ("extra", [first, second, first]),
+            ("wrong id", [first, dict(second, id="unknown")]),
+            ("wrong revision", [first, dict(second, ordinal=3)]),
+            ("boolean", [dict(first, ordinal=True), second]),
+            ("float", [first, dict(second, ordinal=2.0)]),
+            ("bad error", [first, dict(second, error="")]),
+        ):
+            stdout = json.dumps(dict(native, memories=rows)).encode()
+            result = {}
+            with (
+                self.subTest(case=case),
+                patch.object(episode, "verify_observer"),
+                patch.object(
+                    episode.subprocess,
+                    "run",
+                    return_value=SimpleNamespace(
+                        returncode=0, stdout=stdout, stderr=b""
+                    ),
+                ),
+                patch.object(driver, "sandbox") as sandbox,
+            ):
+                driver.finish_attempt(args, result)
+                sandbox.assert_not_called()
+                self.assertEqual(result["status"], "HARNESS_OR_HOST_FAILURE")
+                self.assertEqual(result["failure"]["class"], "ValueError")
+                imported = result["native_import"]
+                self.assertEqual(imported["stdout_sha256"], driver.digest(stdout))
+                self.assertNotIn("refused_revisions", imported)
+                self.assertEqual(len(result["prior_import"]["refused_revisions"]), 2)
 
     def test_unregistered_consult_argument_stops_before_service_submission(self):
         for registered, supplied in (

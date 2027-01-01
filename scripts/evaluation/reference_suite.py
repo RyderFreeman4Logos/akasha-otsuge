@@ -105,6 +105,28 @@ def plan(task):
     }
 
 
+def validate_revisions(task, rows, *, refusals_only=False):
+    """Native output covers all revisions. A refusal list covers a subset."""
+    expected = {(m["id"], m["revision"]) for m in task["memories"]}
+    field = "revision" if refusals_only else "ordinal"
+    if not isinstance(rows, list):
+        raise ValueError("invalid native revision list")
+    for row in rows:
+        if (
+            not isinstance(row, dict)
+            or not isinstance(row.get("id"), str)
+            or type(row.get(field)) is not int
+            or (row["id"], row[field]) not in expected
+        ):
+            raise ValueError("native revision identity mismatch")
+        if refusals_only or "error" in row:
+            if not isinstance(row.get("error"), str) or not row["error"]:
+                raise ValueError("invalid native revision refusal")
+        expected.remove((row["id"], row[field]))
+    if expected and not refusals_only:
+        raise ValueError("missing native revision")
+
+
 def native_case(observer, scratch, episode):
     with tempfile.TemporaryDirectory(dir=scratch, prefix="reference-episode-") as temp:
         root = Path(temp)
@@ -149,6 +171,7 @@ def native_case(observer, scratch, episode):
             or observed["current_task_sha256"] != sha(episode["current_task"].encode())
         ):
             raise ValueError("native task identity mismatch")
+        validate_revisions(episode, observed.get("memories"))
         observed["observer_stdout_sha256"] = sha(p.stdout)
         return observed
 

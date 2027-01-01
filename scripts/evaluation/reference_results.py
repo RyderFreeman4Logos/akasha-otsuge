@@ -18,6 +18,7 @@ from reference_suite import (
     plan,
     read_reference,
     sha,
+    validate_revisions,
 )
 
 PUBLIC = ROOT / "docs/benchmarks/results/mvp027"
@@ -547,12 +548,14 @@ def unfinished(task, name, path, product, profile, profile_hash, identities=None
         )
         require(source == product, "mixed-product importer")
         out["import_exit_code"] = native["exit_code"]
+        refusals = native.get("refused_revisions", [])
+        validate_revisions(task, refusals, refusals_only=True)
         out["refused_revision_counts"] = dict(
             Counter(
                 m["error"]
                 if m["error"] in {"AUTHORITY_DENIED", "PREDECESSOR_NOT_IMPORTED"}
                 else "other"
-                for m in native.get("refused_revisions", [])
+                for m in refusals
             )
         )
     return out
