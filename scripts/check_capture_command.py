@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Exercise the offline capture command through its process/JSON boundary."""
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -8,7 +9,36 @@ import sys
 import tempfile
 
 
-def check(binary):
+def check_oracle(reader, data, binding, payload):
+    digest = hashlib.sha256(payload).hexdigest()
+    expected = dict(source=binding["source"], scope=binding["scope"], stream=binding["stream"],
+                    event_id="second", raw_sha256=digest, text_sha256=digest)
+    missing = dict(expected, event_id="absent")
+
+    def read(rows, *args, error=None):
+        result = subprocess.run([reader, data, *args], timeout=10, capture_output=True,
+                                input=b"".join(json.dumps(row).encode() + b"\n" for row in rows))
+        if error:
+            assert result.returncode == 1 and result.stderr.strip() == error, result
+            return
+        assert result.returncode == 0, result.stderr
+        return [json.loads(line) for line in result.stdout.splitlines()]
+
+    verified, = read([expected])
+    assert verified["verified"] == 1 and verified["raw_sha256"] == digest
+    read([missing], error=b"CAPTURE_EVENT_MISSING")
+    probe = "--probe-unacknowledged"
+    common = dict(read_seq=verified["read_seq"], expected_raw_sha256=digest, expected_text_sha256=digest)
+    assert read([missing, expected], probe) == [
+        dict(common, probe=1, event_revision=None),
+        dict(common, probe=2, event_revision=verified["event_revision"]),
+    ]
+    read([missing, missing], probe, error=b"DUPLICATE_ORACLE_EVENT")
+    read([dict(expected, raw_sha256="0" * 64)], probe, error=b"CAPTURE_ORACLE_BYTES_MISMATCH")
+    read([dict(expected, event_id=f"missing-{i}") for i in range(61)], probe, error=b"INVALID_ORACLE_FRAME")
+
+
+def check(binary, reader=None):
     with tempfile.TemporaryDirectory(prefix="akasha-capture-command-") as directory:
         root = Path(directory)
         data, binding_path, source = (root / name for name in ("data", "binding.json", "events.jsonl"))
@@ -35,17 +65,18 @@ def check(binary):
             assert report["checkpoint"]["checkpoint"]["pending"] == pending, report
             return report
 
-        def frame(event_id, text):
+        def frame(event_id, text, raw=b"\x00\xffraw"):
             event = dict(event_id=event_id, source_version="1", runtime_instance="runtime",
                          branch="main", parent=None, fork_cutoff=None, event_time_ms=10,
                          observed_time_ms=20, visibility="user",
                          kind=dict(kind="message", message_id=event_id, phase=dict(phase="final")), text=text)
-            return (json.dumps(dict(schema_version=1, event=event, raw_hex=b"\x00\xffraw".hex()),
+            return (json.dumps(dict(schema_version=1, event=event, raw_hex=raw.hex()),
                                ensure_ascii=False) + "\n").encode()
 
         missing = reconcile(3, "source_missing")
         assert missing["processed"] == 0
-        first, second = frame("first", "原文\x00\n"), frame("second", "second")
+        payload = b"x" * 4096
+        first, second = frame("first", "原文\x00\n"), frame("second", payload.decode(), payload)
         source.write_bytes(first + second[:-2])
         partial = reconcile(3, "partial_tail")
         assert partial["processed"] == 1 and partial["deduplicated"] == 0
@@ -53,6 +84,8 @@ def check(binary):
             handle.write(second[-2:])
         complete = reconcile(0, None)
         assert complete["processed"] == 1
+        if reader:
+            check_oracle(reader, data, binding, payload)
         unchanged = reconcile(0, None)
         assert unchanged["processed"] == 0 and unchanged["checkpoint"] == complete["checkpoint"]
         binding["stream"] = "offline-backfill"
@@ -82,5 +115,5 @@ def check(binary):
 
 
 if __name__ == "__main__":
-    assert len(sys.argv) == 2, "provide the built reconcile executable"
-    check(str(Path(sys.argv[1]).resolve(strict=True)))
+    assert len(sys.argv) in (2, 3), "provide the built reconcile and optionally capture_verify executables"
+    check(*(Path(arg).resolve(strict=True) for arg in sys.argv[1:]))

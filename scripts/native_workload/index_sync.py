@@ -7,7 +7,16 @@ import time
 from spikes.helix.run_case import publish
 
 from .ipc import TransportError
+from .journal import finish_write
 from .operations import OperationError
+
+
+def _save_terminal(path, job, result):
+    publish(path, job)
+    result.update(
+        terminal_state=job["state"],
+        terminal_sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
+    )
 
 
 async def observe(ops, run_id, root, start, seconds, check_daemon):
@@ -62,7 +71,11 @@ async def observe(ops, run_id, root, start, seconds, check_daemon):
         )
         if result["offered_s"] >= seconds:
             raise TimeoutError("interval ended before index admission")
-        publish(root / "concurrent-index-intent.json", result)
+        # Keep dispatch and sampling live during fsync, but never submit ahead of the intent.
+        await finish_write(asyncio.to_thread(publish, root / "concurrent-index-intent.json", result))
+        check_daemon()
+        if time.monotonic() >= start + seconds:
+            raise TimeoutError("interval ended while recording index intent")
         deadline = start + seconds + ops.job_timeout_s
         try:
             job = await ops.request(
@@ -94,13 +107,7 @@ async def observe(ops, run_id, root, start, seconds, check_daemon):
                 state = job["state"]
                 if state in ("succeeded", "failed", "cancelled"):
                     terminal = root / "concurrent-index-terminal.json"
-                    publish(terminal, job)
-                    result.update(
-                        terminal_state=state,
-                        terminal_sha256=hashlib.sha256(
-                            terminal.read_bytes()
-                        ).hexdigest(),
-                    )
+                    await finish_write(asyncio.to_thread(_save_terminal, terminal, job, result))
                     if state != "succeeded":
                         raise RuntimeError(job.get("error") or state)
                 if state in ("running", "succeeded"):
@@ -150,7 +157,7 @@ async def observe(ops, run_id, root, start, seconds, check_daemon):
         RuntimeError,
     ) as error:
         result["error"] = {"type": type(error).__name__, "message": str(error)[:500]}
-    publish(root / "concurrent-index-observation.json", result)
+    await finish_write(asyncio.to_thread(publish, root / "concurrent-index-observation.json", result))
     return result
 
 

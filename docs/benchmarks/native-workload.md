@@ -151,12 +151,24 @@ the acknowledged originals. If those checks pass, it reports their count and
 the number of unresolved preparations (`unreconciled_originals`), then exits
 with status 1. The failed writes still require reconciliation.
 
+For those unresolved preparations only, the verifier also tries one
+`capture_verify DATA --probe-unacknowledged` batch (up to 60 writers,
+16 KiB per JSON line, 600 seconds). A complete batch at the acknowledged
+read sequence adds `unacknowledged_readback.status = "checked"` and an
+`events` entry per request. Each entry records `original_bytes_present`
+with the verified publication revision or `event_missing_at_read` with a
+null revision. Absence describes that snapshot only. An unsupported reader,
+a changed sequence, a failed byte or receipt check, or an incomplete batch
+gives `"unavailable"` without partial results. Neither outcome increases
+the verified count, retries a write, or changes the failure exit.
+
 When a correction pair has an invalid outcome, the verifier can still
 check acknowledged originals when the complete request journal reproduces
 the recorded request summary and the assessment records that failure.
 The failure report lists each invalid pair and round in `invalid_corrections`
 and includes `unreconciled_originals` even when zero. The command exits
-with status 1. Inconsistent journals or failed readbacks prevent a report.
+with status 1. Inconsistent journals or failed readbacks of acknowledged
+originals prevent a report.
 
 If corrections were offered but no pair competed, the interval still
 fails for insufficient coverage. That gap alone allows a successful

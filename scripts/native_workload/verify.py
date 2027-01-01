@@ -7,6 +7,7 @@ import os
 import subprocess
 import tempfile
 import tomllib
+from contextlib import contextmanager
 from pathlib import Path
 
 from spikes.helix.run_case import digest
@@ -14,6 +15,8 @@ from spikes.helix.run_case import digest
 from .journal import encode, records
 from .operations_by_role import body
 from .schedule import clients, offers, summarize
+
+FRAME_LIMIT = 16 * 1024
 
 
 class UnreconciledOriginals(ValueError):
@@ -48,7 +51,7 @@ def _collect_originals(run, admission, result):
     offered = set()
     accepted = {}
     failed = set()
-    unreconciled = 0
+    unreconciled = {}
     conflicts = 0
     for row in records(run / "requests.jsonl"):
         event = row["event"]
@@ -125,7 +128,7 @@ def _collect_originals(run, admission, result):
         if key in failed:
             # Consume exactly one preparation per failed outcome. It proves no success.
             failed.remove(key)
-            unreconciled += 1
+            unreconciled[key] = oracle
         else:
             originals[key] = oracle
     if failed or not originals or originals.keys() != accepted.keys():
@@ -146,6 +149,76 @@ def _confirmed_race_failure(result, summary):
         and "correction race outcomes" in assessment["gaps"]
         and encode(result.get("requests")) == encode(summary)
     )
+
+
+def _unique_fields(pairs):
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise ValueError("duplicate verifier field")
+    return obj
+
+
+def _read_reply(replies):
+    line = replies.readline(FRAME_LIMIT + 1)
+    if not line.endswith(b"\n") or len(line) > FRAME_LIMIT:
+        raise ValueError("missing or oversized verifier response")
+    return json.loads(line, object_pairs_hook=_unique_fields)
+
+
+@contextmanager
+def _readback(run, exe, data, originals, *, probe=False):
+    # Both pipes can exceed the kernel buffer. Spool only oracle frames and replies.
+    with tempfile.TemporaryFile(dir=run) as source, tempfile.TemporaryFile(dir=run) as replies:
+        for oracle in originals.values():
+            line = encode(oracle) + b"\n"
+            if len(line) > FRAME_LIMIT:
+                raise ValueError("oversized verifier input")
+            source.write(line)
+        source.seek(0)
+        args = [str(exe), str(data)]
+        if probe:
+            args.append("--probe-unacknowledged")
+        subprocess.run(
+            args, stdin=source, stdout=replies, check=True, timeout=600 if probe else None
+        )
+        replies.seek(0)
+        yield replies
+        if replies.read(1):
+            raise ValueError("unexpected extra acknowledgment")
+
+
+def _probe_unacknowledged(run, exe, data, originals, snapshot):
+    # Each original writer is quarantined after its first failed operation.
+    unavailable = dict(status="unavailable")
+    if len(originals) > 60 or type(snapshot) is not int:
+        return unavailable
+    events = {}
+    try:
+        with _readback(run, exe, data, originals, probe=True) as replies:
+            for n, (identity, oracle) in enumerate(originals.items(), 1):
+                ack = _read_reply(replies)
+                revision = ack["event_revision"]
+                if (
+                    len(ack) != 5
+                    or type(ack["probe"]) is not int
+                    or ack["probe"] != n
+                    or type(ack["read_seq"]) is not int
+                    or ack["read_seq"] != snapshot
+                    or ack["expected_raw_sha256"] != oracle["raw_sha256"]
+                    or ack["expected_text_sha256"] != oracle["text_sha256"]
+                    or (
+                        revision is not None
+                        and (type(revision) is not int or not 0 < revision <= snapshot)
+                    )
+                ):
+                    return unavailable
+                events[identity] = dict(
+                    observed="event_missing_at_read" if revision is None else "original_bytes_present",
+                    event_revision=revision,
+                )
+    except (OSError, subprocess.SubprocessError, ValueError, TypeError, KeyError, RecursionError):
+        return unavailable
+    return dict(status="checked", events=events)
 
 
 def verify(run: Path, reader: Path):
@@ -179,31 +252,22 @@ def verify(run: Path, reader: Path):
     originals, conflicts, unreconciled = _collect_originals(run, admission, result)
     exe = reader.resolve(strict=True)
     snapshot = None
-    # Both pipes can exceed the kernel buffer on the full run. Bound scratch to
-    # small oracle frames and acknowledgments rather than exporting the store.
-    with tempfile.TemporaryFile(dir=run) as source, tempfile.TemporaryFile(dir=run) as replies:
-        for row in originals.values():
-            source.write(json.dumps(row, separators=(",", ":")).encode() + b"\n")
-        source.seek(0)
-        subprocess.run([str(exe), str(data)], stdin=source, stdout=replies, check=True)
-        replies.seek(0)
+    with _readback(run, exe, data, originals) as replies:
         for n, row in enumerate(originals.values(), 1):
-            line = replies.readline(16 * 1024 + 1)
-            if not line.endswith(b"\n") or len(line) > 16 * 1024:
-                raise ValueError("missing or oversized verifier response")
-            ack = json.loads(line)
+            ack = _read_reply(replies)
             if snapshot is None:
                 snapshot = ack["read_seq"]
             if (
-                ack["read_seq"] != snapshot
+                type(ack["read_seq"]) is not int
+                or ack["read_seq"] != snapshot
+                or type(ack["verified"]) is not int
                 or ack["verified"] != n
                 or ack["raw_sha256"] != row["raw_sha256"]
                 or ack["text_sha256"] != row["text_sha256"]
+                or type(ack["event_revision"]) is not int
                 or not 0 < ack["event_revision"] <= snapshot
             ):
                 raise ValueError("native acknowledgment disagrees with original")
-        if replies.read(1):
-            raise ValueError("unexpected extra acknowledgment")
     report = dict(
         interval_thresholds_pass=result["assessment"]["interval_thresholds_pass"],
         interval_gaps=result["assessment"]["gaps"],
@@ -219,7 +283,11 @@ def verify(run: Path, reader: Path):
         report["invalid_corrections"] = invalid
     # Preserve the existing exception for callers that probe ambiguous writes.
     if unreconciled:
-        report.update(status="UNRECONCILED_ORIGINAL_ADMISSION", unreconciled_originals=unreconciled)
+        report.update(
+            status="UNRECONCILED_ORIGINAL_ADMISSION",
+            unreconciled_originals=len(unreconciled),
+            unacknowledged_readback=_probe_unacknowledged(run, exe, data, unreconciled, snapshot),
+        )
         raise UnreconciledOriginals(report)
     if invalid:
         report.update(status="UNRECONCILED_CORRECTION_OUTCOMES", unreconciled_originals=0)

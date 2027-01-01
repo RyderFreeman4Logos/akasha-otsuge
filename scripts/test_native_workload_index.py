@@ -1,11 +1,13 @@
+import asyncio
 import hashlib
 import json
 from itertools import chain, repeat
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, patch
 
 from scripts.native_workload.index_sync import completed_writes, observe
 from scripts.native_workload.ipc import ProtocolError, TransportError
@@ -13,6 +15,49 @@ from scripts.native_workload.operations import OperationError
 
 
 class ConcurrentIndex(unittest.IsolatedAsyncioTestCase):
+    async def test_intent_waits_for_disk_without_blocking_or_submitting_late(self):
+        loop = asyncio.get_running_loop()
+        for cancel in (False, True):
+            with self.subTest(cancel=cancel), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                entered, release = asyncio.Event(), threading.Event()
+                ops = Mock(job_timeout_s=2, request=AsyncMock(side_effect=[
+                    OperationError("JOB_NOT_FOUND"),
+                    dict(generation="lex", lexical_watermark=3, build_epoch=6, queue={"storage_seq": 8}),
+                ]))
+
+                def blocked(path, value):
+                    if path.name == "concurrent-index-intent.json":
+                        loop.call_soon_threadsafe(entered.set)
+                        if not release.wait(2):
+                            raise RuntimeError("blocked the event loop")
+                    path.write_text(json.dumps(value))
+
+                with patch("scripts.native_workload.index_sync.publish", blocked), \
+                     patch("scripts.native_workload.index_sync.time") as clock:
+                    start = time.monotonic()
+                    clock.monotonic.return_value = start + 2
+                    task = asyncio.create_task(observe(ops, "mixed", root, start, 4, Mock()))
+                    try:
+                        await asyncio.wait_for(entered.wait(), timeout=3)
+                        if cancel:
+                            task.cancel()
+                            await asyncio.sleep(0)
+                            task.cancel()
+                            await asyncio.sleep(0)
+                        self.assertFalse(task.done())
+                        self.assertEqual(ops.request.await_count, 2)
+                        clock.monotonic.return_value = start + 4
+                    finally:
+                        release.set()
+                    if cancel:
+                        with self.assertRaises(asyncio.CancelledError):
+                            await task
+                    else:
+                        self.assertEqual((await task)["error"]["type"], "TimeoutError")
+                    self.assertTrue((root / "concurrent-index-intent.json").exists())
+                    self.assertEqual(ops.request.await_count, 2)
+
     async def run_sync(
         self, *, physical=True, terminal_attempt=1, final_epoch=8, lost_submit=False,
         missed_reads=False,
