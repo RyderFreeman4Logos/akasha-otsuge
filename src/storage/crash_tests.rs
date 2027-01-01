@@ -789,6 +789,13 @@ fn default_budget_batches_more_writes_without_growing_the_cache_or_ssts() {
 }
 
 #[test]
+fn each_storage_profile_bounds_cached_value_log_readers() {
+    for budget in [511, 512, 2047, 2048] {
+        assert_eq!(Storage::tree_options(budget).vlog_read_handle_capacity, 512);
+    }
+}
+
+#[test]
 fn inline_revision_drops_unused_compression_capacity() {
     let mut change = request("inline").changes.remove(0);
     change.content = "\0".repeat(MAX_RECORD_CONTENT_BYTES);
