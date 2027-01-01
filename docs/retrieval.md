@@ -251,6 +251,11 @@ the key, scope and text segments together in one Lance version. If publication
 stops, a reader can still search the unindexed rows. A retry also handles gaps
 left by older writers that published one column at a time.
 
+For up to 128 local scope index segments, the search cache can remember which
+segments returned no rows for a scope. New segments and gaps in scope coverage
+are checked on the current snapshot. Every search still applies current row
+visibility and uses corpus-wide BM25 statistics.
+
 For exact queries with up to 16 tokens of at most 256 bytes each, the search
 cache can reuse document counts for the same set of terms in unchanged segments
 without deleted fragments. Repeated tokens count toward the limit.

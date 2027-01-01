@@ -4158,12 +4158,43 @@ async fn segmented_keyword_reuses_only_absent_terms_across_updates() {
     assert_eq!(search().await.unwrap(), Some(vec![("member-7".into(), 7)]));
     #[cfg(target_os = "linux")]
     assert_eq!(old(), 0, "reopened unchanged negative segments");
+    let other = Scope {
+        project: Some("new".into()),
+        ..scope
+    };
+    SCOPE_LOOKUPS
+        .scope(std::cell::Cell::new(0), async {
+            assert!(index.keyword("quartz", &other, 5).await.unwrap().is_empty());
+            assert!(SCOPE_LOOKUPS.with(|n| n.replace(0)) > 1);
+            append_lexical_texts(&index, 8..9, &other, ["quartz".into()].into_iter()).await;
+            assert_eq!(
+                index.keyword("quartz", &other, 5).await.unwrap(),
+                vec![("member-8".into(), 8)]
+            );
+            lexical::ensure_indexes(&index.table, 1, true, true, &|| Ok(()))
+                .await
+                .unwrap();
+            assert_eq!(
+                index.keyword("quartz", &other, 5).await.unwrap(),
+                vec![("member-8".into(), 8)]
+            );
+            assert_eq!(
+                SCOPE_LOOKUPS.with(std::cell::Cell::get),
+                1,
+                "only the new scope segment needs a lookup"
+            );
+        })
+        .await;
     drop(index);
     store.close().await.unwrap();
 }
 
 tokio::task_local! {
     pub(super) static TAIL_SCANS: std::cell::Cell<usize>;
+}
+
+tokio::task_local! {
+    pub(super) static SCOPE_LOOKUPS: std::cell::Cell<usize>;
 }
 
 async fn count_tail_scans<T>(query: impl Future<Output = T>) -> (T, usize) {
