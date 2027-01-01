@@ -16,7 +16,7 @@ pub enum CompactionPriority {
 	/// Files whose latest update is oldest
 	OldestLargestSeqFirst,
 
-	/// Larger files compensated by deletes (default)
+	/// Larger files weighted by deletes and the cost of overlapping tables (default)
 	#[default]
 	ByCompensatedSize,
 }
@@ -371,18 +371,12 @@ impl Strategy {
 			}
 			let mut score = gain;
 			if price_overlap {
-				// A sparse range can force a rewrite of almost the entire next level.
-				// Discount only the bytes beyond a normal level fanout. The subsequent
-				// clean cut and the full set of overlapping inputs are unchanged.
 				let bounds = Self::combined_key_range(std::iter::once(table)).unwrap();
 				let first = target.find_first_overlapping_table(&bounds);
 				let end = target.find_last_overlapping_table(&bounds);
 				let bytes: f64 = target[first..end].iter().map(|t| t.file_size as f64).sum();
-				let budget =
-					table.opts.target_file_size.max(1) as f64 * self.level_multiplier.max(1.0);
-				if bytes > budget {
-					score *= budget / bytes;
-				}
+				// Charge every overlapping byte against one target-sized output.
+				score /= 1.0 + bytes / table.opts.target_file_size.max(1) as f64;
 			}
 			let rank = (score, gain);
 			if best.is_none_or(|(_, prev)| rank > prev) {

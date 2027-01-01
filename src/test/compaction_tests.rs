@@ -1181,6 +1181,35 @@ fn prefer_a_smaller_merge_when_the_largest_sources_span_a_dense_target() {
 }
 
 #[test]
+fn prefer_less_overlap_even_within_one_level_fanout() {
+	let mut env = TestEnv::new();
+	Arc::get_mut(&mut env.options).unwrap().target_file_size = 4096;
+	let strategy = Strategy::from_options(Arc::clone(&env.options));
+	let table = |id, prefix, start, count| {
+		env.create_test_table(id, create_ordered_entries(prefix, start, count, 100, None)).unwrap()
+	};
+	let mut source = Level::default();
+	source.insert_sorted_by_key(table(1, "a", 0, 120));
+	source.insert_sorted_by_key(table(2, "b", 0, 110));
+	let mut target = Level::default();
+	for i in 0..6 {
+		target.insert_sorted_by_key(table(3 + u64::from(i), "a", i * 20, 20));
+	}
+	target.insert_sorted_by_key(table(9, "b", 0, 20));
+
+	assert!(source[0].file_size > source[1].file_size);
+	let overlap: u64 = target.tables[..6].iter().map(|t| t.file_size).sum();
+	assert!(overlap < 10 * env.options.target_file_size);
+	assert_eq!(strategy.select_tables_for_compaction(&source, &target, 1).unwrap(), [2, 9]);
+
+	source.remove(2);
+	assert_eq!(
+		strategy.select_tables_for_compaction(&source, &target, 1).unwrap(),
+		[1, 3, 4, 5, 6, 7, 8]
+	);
+}
+
+#[test]
 fn test_l1_compaction_bounds_correctness() {
 	// This test verifies that compaction uses the CORRECT table's bounds
 	// when selecting overlapping tables from the next level.
