@@ -650,6 +650,45 @@ class AdmissionEvidence(unittest.IsolatedAsyncioTestCase):
                     )
             yield dict(event="drained", continuous_interval_s=seconds, elapsed_s=seconds + 0.1)
 
+        def replay(duration, due, dispatch, finish, elapsed, start=0, offset=0):
+            stream = events(stall=False, double_winner=False)
+            header, offer, admitted, outcome = (next(stream) for _ in range(4))
+            client = header["clients"][0]
+            header["started_monotonic_s"] = start
+            offer["due_s"] = client["offset_s"] = offset
+            planned = sum(1 for _ in offers(client, duration))
+            header.update(clients=[client], duration_s=duration, planned=planned)
+            outcome.update(
+                due_s=due,
+                dispatch_s=dispatch,
+                finished_s=finish,
+                latency_s=finish - dispatch,
+                offered_latency_s=finish - due,
+                within_interval=finish < duration,
+            )
+            drained = dict(event="drained", continuous_interval_s=duration, elapsed_s=elapsed)
+            return summarize([header, offer, admitted, outcome, drained], duration)
+
+        start = 10_000_000.0
+        rounded = (start + 0.1) - start
+        self.assertNotEqual(rounded, 0.1)
+        self.assertTrue(replay(1, rounded, 0.2, 0.3, 1, start, 0.1)["complete"])
+        # A request can finish in drain only if it started inside its assigned slot.
+        late = replay(1, 0, 0.9, 1.1, 1.2)
+        self.assertTrue(late["complete"])
+        self.assertEqual(late["kinds"]["original_write"]["counts"]["late_success"], 1)
+        for case in (
+            (5, 4, 4, 4.5, 5),
+            (6, 0, 5, 5.1, 6),
+            (6, 1e-9, 5, 5.1, 6),
+            (1, 0, 1, 1.1, 1.2),
+            (1, 0, 0, float("inf"), 1),
+        ):
+            with self.subTest(case=case), self.assertRaisesRegex(ValueError, "invalid latency"):
+                replay(*case)
+        with self.assertRaisesRegex(ValueError, "interval ended early"):
+            replay(1, 0, 0, 1.1, 1)
+
         healthy = summarize(events(stall=False, double_winner=False), seconds)
         samples = [sample_tick(n) for n in range(seconds)]
         passing = runner.assess(healthy, samples, seconds, 512, 640, dict(started_monotonic_s=0))

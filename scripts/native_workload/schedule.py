@@ -240,6 +240,7 @@ def summarize(events, seconds, preparations=None, correction_targets=None):
         raise ValueError("positive duration required")
     pending, tallies = {}, collections.defaultdict(collections.Counter)
     interval, drained = None, False
+    earliest_drain = seconds
     races = collections.defaultdict(dict)
     windows = [
         dict(
@@ -258,6 +259,7 @@ def summarize(events, seconds, preparations=None, correction_targets=None):
             if interval is not None or pending or row["duration_s"] != seconds:
                 raise ValueError("invalid interval identity")
             interval = row
+            start = interval.get("started_monotonic_s", 0)
             population = {c["client"]: c for c in row["clients"]}
             if len(population) != len(row["clients"]) or row["planned"] != sum(
                 1 for c in population.values() for _ in offers(c, seconds)
@@ -267,7 +269,10 @@ def summarize(events, seconds, preparations=None, correction_targets=None):
         if interval is None or drained:
             raise ValueError("request outside its interval journal")
         if event == "drained":
-            if row["continuous_interval_s"] != seconds or row["elapsed_s"] < seconds:
+            if (
+                row["continuous_interval_s"] != seconds
+                or not earliest_drain <= row["elapsed_s"] < math.inf
+            ):
                 raise ValueError("interval ended early")
             drained = True
             continue
@@ -325,12 +330,19 @@ def summarize(events, seconds, preparations=None, correction_targets=None):
             if status not in ("success", "conflict", "error"):
                 raise ValueError("invalid outcome status")
             due, dispatched, finished = (row[k] for k in ("due_s", "dispatch_s", "finished_s"))
+            role = population[item["client"]]
+            scheduled = role["offset_s"] + item["ordinal"] * role["period_s"]
+            # Match the runner's absolute clock arithmetic, including rounding at long uptimes.
+            absolute_due = start + scheduled
             if not (
-                0 <= due <= dispatched <= finished
+                due == absolute_due - start
+                and 0 <= due <= dispatched <= finished < math.inf
+                and dispatched < min(start + seconds, absolute_due + role["period_s"]) - start
                 and math.isclose(row["latency_s"], finished - dispatched, abs_tol=1e-8)
                 and math.isclose(row["offered_latency_s"], finished - due, abs_tol=1e-8)
             ):
                 raise ValueError("invalid latency observation")
+            earliest_drain = max(earliest_drain, finished)
             if (row["client"], row["ordinal"], row["kind"]) != (
                 item["client"],
                 item["ordinal"],
