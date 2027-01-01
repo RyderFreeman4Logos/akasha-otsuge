@@ -4092,6 +4092,20 @@ impl Service {
                 self.execute_extraction(id, workflow).await
             } else if job.consult_plan.is_some() {
                 self.execute_consult(id, workflow).await
+            } else if job.retrieval_target_seq.is_some() {
+                // Index pages make synchronous probes and also await Tokio's blocking pool.
+                let runtime = tokio::runtime::Handle::current();
+                let (done, wait) = tokio::sync::oneshot::channel();
+                let worker = std::thread::Builder::new()
+                    .name("akasha-index".into())
+                    .spawn(move || {
+                        let result = runtime.block_on(self.execute_retrieval(id, workflow));
+                        let _ = done.send(());
+                        result
+                    })
+                    .map_err(|_| Error("RESOURCE_BUSY"))?;
+                let _ = wait.await;
+                worker.join().map_err(|_| Error("JOB_ERROR"))?
             } else if job.retrieval_plan.is_some() {
                 self.execute_retrieval(id, workflow).await
             } else {

@@ -1270,8 +1270,21 @@ mod tests {
         service.close(Ok(())).await.unwrap();
     }
 
-    #[tokio::test]
-    async fn index_space_probes_run_off_the_ipc_thread() -> Result<()> {
+    #[test]
+    fn index_space_probes_run_off_the_ipc_thread() -> Result<()> {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let result = runtime.block_on(async {
+            tokio::time::timeout(Duration::from_secs(15), sync_backlog()).await
+        });
+        runtime.shutdown_timeout(Duration::from_secs(2));
+        result.expect("index task must leave the only blocking thread free for filesystem work")
+    }
+
+    async fn sync_backlog() -> Result<()> {
         use crate::storage::crash_tests::AUTHORITY_PROBES;
 
         let (_fixture, service, _) = fixture("index-space-worker", "").await;
@@ -1282,26 +1295,11 @@ mod tests {
             .await?;
         assert!(service.claim(id, 0).await?);
         let target = service.job(id)?.1.retrieval_target_seq.unwrap();
-        // Catch up first so only the async boundaries probe space, not SyncMode callbacks.
-        let workflow = Deadline::start(
-            crate::config::deadline::Layer::Workflow,
-            Duration::from_secs(30),
-            None,
-        )?;
-        let index = service.retrieval_index(id, &workflow).await?;
-        let progress = index
-            .sync_batch(
-                &service.storage,
-                target,
-                service.config.pin().generation(),
-                &|| Ok(()),
-            )
-            .await?;
-        assert!(progress.lexical_watermark >= target);
-        drop(index);
+        assert!(crate::retrieval::status(&service.storage)?.lexical_watermark < target);
         service.clone().execute_job(id.into()).await?;
         let job = service.job(id)?.1;
         assert_eq!(job.state, "succeeded", "{:?}", job.error);
+        assert!(crate::retrieval::status(&service.storage)?.lexical_watermark >= target);
         service.close(Ok(())).await?;
         assert_eq!(AUTHORITY_PROBES.get(), probes);
         Ok(())
