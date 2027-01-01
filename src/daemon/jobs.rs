@@ -1541,6 +1541,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn shutdown_drains_a_disconnected_owner_that_submits_follow_up_work() {
+        use futures::FutureExt;
+
+        let (_fixture, service, _) = fixture("owner-follow-up", "").await;
+        let (resume, paused) = tokio::sync::oneshot::channel();
+        let worker = service.clone();
+        let request = service.operation(async move {
+            paused.await.unwrap();
+            let result = worker.operation(async { Ok(json!(null)) }).await;
+            assert_eq!(result.unwrap_err().0, "RESOURCE_BUSY");
+            Ok(json!(null))
+        });
+        assert!(request.now_or_never().is_none());
+        let mut closing = std::pin::pin!(service.close(Ok(())));
+        assert!(closing.as_mut().now_or_never().is_none());
+        resume.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), closing)
+            .await
+            .expect("shutdown blocked the nested submission")
+            .unwrap();
+    }
+
+    #[tokio::test]
     async fn queued_reload_leaves_owner_failures_for_shutdown() {
         use futures::FutureExt;
 

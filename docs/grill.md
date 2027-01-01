@@ -160,7 +160,19 @@ agent's choice and the original proposal revision. The current review policy
 applies to this new action. Automatic mode permits delegated adoption under the
 usual domain restrictions. Manual and policy modes put this decision in review.
 
-The same key and input replay the original selection. A competing selection
+An active, automatically approved choice requests an index sync. This can
+index other pending records and use the configured embedding provider.
+A candidate stays in review without requesting a sync. Before relying on
+search, run the returned `resume_command` (`akasha-otsuge job show SYNC_JOB_ID`)
+with the returned `sync_job_id` and wait for success. The ID identifies the job even if it later
+fails. If the receipt contains `sync_error` or the job fails or is cancelled,
+the choice is still saved. Run `akasha-otsuge index sync --idempotency-key NEW_KEY`
+and follow that job.
+
+Replaying the same key and input keeps the original selection. If it is still
+active and has no sync job, replay requests one, including for choices made
+before upgrading. Replaying a superseded choice never starts a fresh sync.
+A competing selection
 for the same scoped question and original inputs conflicts, including after
 `grill resume`. In the user's correction turn, use `correct` or `decision correct`
 with the returned ID and its current revision. See

@@ -145,6 +145,34 @@ fn agent_can_choose_a_source_backed_decision_and_keep_the_discussion_unchanged()
         let memory_id = selected["memory_id"].as_str().unwrap();
         assert_ne!(memory_id, original_id);
         assert_eq!(selected["authority"], authority);
+        if authority == "delegated_approved" {
+            assert_eq!(
+                selected["resume_command"],
+                json!(["akasha-otsuge", "job", "show", selected["sync_job_id"]])
+            );
+            let sync = finished(&daemon, selected["sync_job_id"].as_str().unwrap());
+            assert_eq!(sync["state"], "succeeded", "{sync}");
+            assert!(
+                sync["retrieval_target_seq"].as_u64().unwrap()
+                    >= selected["revision"].as_u64().unwrap()
+            );
+            let recall = daemon.cli(&[
+                "decision",
+                "recall",
+                "keyword",
+                "--project",
+                "alpha",
+                "--idempotency-key",
+                "recall-chosen",
+            ]);
+            let item = &recall["data"]["result"]["items"][0];
+            assert_eq!(item["memory_id"], memory_id, "{recall}");
+            assert_eq!(item["revision"], selected["revision"]);
+            assert_eq!(item["claim"], exported["data"]["record"]["draft"]["claim"]);
+        } else {
+            assert!(selected.get("sync_job_id").is_none());
+            assert!(selected.get("sync_error").is_none());
+        }
         let chosen = daemon.cli(&["memory", "export", memory_id])["data"].clone();
         let record = &chosen["record"];
         assert_eq!(record["draft"]["kind"], "decision");
@@ -214,7 +242,7 @@ fn agent_can_choose_a_source_backed_decision_and_keep_the_discussion_unchanged()
 #[test]
 fn principal_can_choose_the_other_role_and_correct_the_choice_across_resume() {
     let (daemon, plan) = fixture_with_source(
-        "max_rounds=1\n[review]\nmode='automatic'",
+        "max_rounds=1\n[review]\nmode='automatic'\n[runtime]\nmax_concurrent_jobs=1\nmax_queued_jobs=1",
         super::review_tests::tool_original,
     );
     submit(&daemon, "discussion", &plan);
@@ -256,7 +284,24 @@ fn principal_can_choose_the_other_role_and_correct_the_choice_across_resume() {
         "--idempotency-key",
         "chosen",
     ];
+    // Keep the only execution slot and queue entry occupied without disabling the executor.
+    hold_expert(&daemon, "held", &plan);
+    let waiting = submit(&daemon, "waiting", &plan);
+    assert_eq!(waiting["data"]["state"], "queued", "{waiting}");
+    let busy = daemon.cli(&choose)["data"].clone();
+    assert_eq!(busy["authority"], "delegated_approved", "{busy}");
+    assert_eq!(busy["sync_error"], "RESOURCE_BUSY");
+    assert!(busy.get("sync_job_id").is_none());
+    for blocked in ["waiting", "held"] {
+        daemon.cli(&["job", "cancel", blocked]);
+        assert_eq!(finished(&daemon, blocked)["state"], "cancelled");
+    }
+    std::fs::write(daemon.root.join("scenario"), "grill").unwrap();
     let selected = daemon.cli(&choose)["data"].clone();
+    assert_eq!(selected["revision"], busy["revision"]);
+    assert_eq!(selected["memory_id"], busy["memory_id"]);
+    let sync = finished(&daemon, selected["sync_job_id"].as_str().unwrap());
+    assert_eq!(sync["state"], "succeeded", "{sync}");
     let id = selected["memory_id"].as_str().unwrap();
     let before = daemon.cli(&["memory", "export", id])["data"].clone();
     let original = daemon.cli(&["memory", "export", reviewer])["data"].clone();

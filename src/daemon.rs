@@ -222,7 +222,8 @@ impl Service {
         self.stopping
             .store(true, std::sync::atomic::Ordering::Release);
         self.wake_jobs();
-        let mut owners = self.operations.lock().await;
+        // A disconnected operation may still need this lock to see that follow-up work is refused.
+        let mut owners = std::mem::take(&mut *self.operations.lock().await);
         while let Some(result) = owners.join_next().await {
             if result.is_err() {
                 first_error

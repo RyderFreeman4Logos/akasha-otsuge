@@ -89,7 +89,9 @@ To recover a current decision after compaction or in a new task, use the same to
   same tool to compare both recommendations. In the same user turn, use
   [`choose`](grill.md#record-an-agents-working-decision) with the original
   `grill_invocation`, question ID, role and reason. The CLI `resume_command`
-  remains available for longer discussions.
+  remains available for longer discussions. For an adopted choice, run the
+  returned `resume_command` to check index sync before recall. See the
+  [sync recovery steps](grill.md#record-an-agents-working-decision) if sync fails.
 - `correct` returns a receipt after a brief wait for index sync. A successful
   sync is ready for recall. If `sync_pending` is true, run the returned
   `resume_command` argument list to check the same revision and sync job.

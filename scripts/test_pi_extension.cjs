@@ -106,6 +106,8 @@ test('decision continuations use the installed executable and socket without cha
     [read, answers, ['resume_command']],
     [read, {...answers, job_id:'different'}, []],
     [choose, answers, []],
+    [choose, {sync_job_id:'sync', resume_command:['akasha-otsuge','job','show','sync']}, ['resume_command']],
+    [choose, {sync_job_id:'other', resume_command:['akasha-otsuge','job','show','sync']}, []],
     [{action:'recall',project:'reports',query:'format'}, {job_id:'search', result:answers,
       resume_command:['akasha-otsuge','decision','result','search']}, ['resume_command']],
     [action, {...receipt, sync_pending:true, sync_job_id:'sync',
