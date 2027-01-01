@@ -2260,8 +2260,8 @@ mod tests {
             )
             .unwrap();
             assert!(active.is_none());
-            // Published state, its sequence, pending rebuild and active vector.
-            assert_eq!(TRANSACTION_BEGINS.with(|n| n.replace(0)), 4);
+            // Published state and sequence share one snapshot. Pending rebuild and active vector read separately.
+            assert_eq!(TRANSACTION_BEGINS.with(|n| n.replace(0)), 3);
             assert_eq!(
                 service.queue_observation(None).unwrap(),
                 json!({
