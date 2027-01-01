@@ -146,11 +146,14 @@ reproduced corpus directly to the importer. It retains the exact probe binary,
 admits unique producer/consumer units durably and separates the 8 GiB Python
 preparation limit from the 2 GiB engine limit. Both processes and the complete
 stream hash must succeed. No second 84 GB JSONL file is retained. The controller
-reserves space for authority, two index generations, scratch and 30 GiB free;
-these are planning envelopes, not measured index sizes. It stops its own units
-before import consumes the later-index reservation. `--resume` validates run
-ownership, source/input/binary identities and dead prior units, then reconciles
-the import prefix. Completed runs validate their artifact hashes without writes.
+budgets space for authority, two estimated index generations, scratch and
+30 GiB free. Each poll checks the run directory and, once created,
+the database. Progress reports the smaller quota-aware headroom.
+A failed probe or a shortfall triggers a stop request
+for both import units. The failure record includes any cleanup errors.
+`--resume` validates run ownership, source/input/binary identities and dead
+prior units, then reconciles the import prefix. Completed runs validate their
+artifact hashes without writes.
 Use the virtual environment's Python path without resolving its symlink.
 
 An explicit `--adopt-run OLD_RUN` starts a new binary/run from a stopped partial
@@ -379,7 +382,12 @@ and invalid-count refusal. Full-database 100,000-change execution remains pendin
 It verifies the completed import receipt, excludes simultaneous case owners,
 retains the executed binary and exact request/manifest/config snapshots, and
 observes the dedicated cgroup and native cursor.
-The controller passes the reserve to native admission and polls free space.
+The controller passes the reserve to native admission and checks quota-aware
+database headroom during execution. Both controllers sleep two seconds between
+polls. Writes can continue during that interval and while probes run.
+If the generation controller cannot confirm shutdown, it records the failure
+and defers hashing that attempt's logs. Resume and abandonment both check
+that every prior unit has stopped before sealing those logs.
 Full runs retain the frozen current/next-index plan plus scratch
 and 30 GiB free. Resource changes belong to a later operation config, not a live
 case. No network or automatic operation retries are involved.

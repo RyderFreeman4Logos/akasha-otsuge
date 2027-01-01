@@ -803,6 +803,20 @@ class WorkloadMonitor(unittest.IsolatedAsyncioTestCase):
 
     async def test_status_timeout_inside_interval_remains_a_coverage_gap(self):
         result = await self.run_fixture(runner.TransportError("response", TimeoutError()))
+        samples = {r["number"]: r for r in records(self.output / "metrics.jsonl")}
+        preflight, first, second = samples[-1], samples[0], samples[1]
+        self.assertIsNone(preflight["sample_timing"]["slot_wait_s"])
+        for sample in (first, second):
+            timing = sample["sample_timing"]
+            self.assertGreaterEqual(timing["slot_wait_s"], 0)
+            phases = [
+                timing["status_started"], timing["index_started"],
+                timing["local_started"], sample["observed_monotonic_s"],
+            ]
+            self.assertEqual(phases, sorted(phases))
+        failure = first["status_error"]["observed_monotonic_s"]
+        self.assertLessEqual(first["sample_timing"]["status_started"], failure)
+        self.assertLessEqual(failure, first["sample_timing"]["index_started"])
         assessment = result["assessment"]
         self.assertFalse(assessment["interval_thresholds_pass"])
         self.assertIn("resource sample coverage", assessment["gaps"])

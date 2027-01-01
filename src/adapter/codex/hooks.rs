@@ -401,14 +401,17 @@ pub async fn handle(socket: &Path, binary: &Path, state: &Path, payload: &[u8]) 
         if hook.hook_event_name == "SessionStart" {
             return Ok(
                 json!({"hookSpecificOutput":{"hookEventName":"SessionStart","additionalContext":
-                    "Use the regular shell. Give each action a fresh KEY and reuse it for exact retries. For Grill or correction run akasha-otsuge current-turn in that user turn. Use invocation_id as TURN_ID.\n\
+                    "Use the regular shell. Fresh KEY per action, same KEY for exact retries. For Grill or correction, use invocation_id from akasha-otsuge current-turn in that turn as TURN_ID.\n\
                      akasha-otsuge grill start TURN_ID --project PROJECT --idempotency-key KEY\n\
-                     Run the Grill start reply's resume_command for answers.\n\
+                     Run the Grill start reply's resume_command. If proposals differ, weigh both and pick expert or reviewer as ROLE.\n\
+                     akasha-otsuge grill choose JOB_ID QUESTION_ID ROLE --reason 'WHY' --idempotency-key KEY\n\
+                     For one decision use its ID and current revision.\n\
                      akasha-otsuge decision correct TURN_ID MEMORY_ID --revision NUMBER --claim 'TEXT' --idempotency-key KEY\n\
-                     Poll pending sync with akasha-otsuge job show SYNC_JOB_ID. For sync_recovery=new_index_sync run akasha-otsuge index sync --idempotency-key NEW_KEY and follow that job. Otherwise, for not_queued, failed or cancelled sync, retry the exact correction with its original key when ready.\n\
+                     Only for a whole question listed in correction_groups, review all targets from akasha-otsuge grill answers JOB_ID --correction-group QUESTION_ID. Replace MEMORY_ID --revision NUMBER with --grill-group JSON. Pass the full reviewed JSON as one argument, unchanged on retries.\n\
+                     Poll pending sync with akasha-otsuge job show SYNC_JOB_ID. For sync_recovery=new_index_sync run akasha-otsuge index sync --idempotency-key NEW_KEY and follow it. Otherwise for not_queued, failed or cancelled sync, retry the exact correction with its original key when ready.\n\
                      After compaction recall directly. For recall only, a supplied --scope FILE replaces --project PROJECT.\n\
                      akasha-otsuge decision recall 'QUERY' --project PROJECT --idempotency-key KEY\n\
-                     Resume pending recall with akasha-otsuge decision result SEARCH_JOB_ID. Apply claims within their scope and conditions."
+                     Resume pending recall with akasha-otsuge decision result SEARCH_JOB_ID. Apply claims within scope and conditions."
                 }}),
             );
         }

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Observe one resumable native generation operation with exclusive ownership."""
 import argparse
+from contextlib import ExitStack
 import fcntl
 import hashlib
 import json
@@ -61,7 +62,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('config', type=pathlib.Path)
     parser.add_argument('--resume', action='store_true')
-    args = parser.parse_args()
+    with ExitStack() as locks:
+        return _run(parser.parse_args(), locks)
+
+
+def _run(args, locks):
     config_bytes = args.config.read_bytes()
     config = tomllib.loads(config_bytes.decode())
     if set(config) != {'run', 'paths', 'disk', 'reliability'} or config['reliability'] != {'max_attempts': 1}:
@@ -100,11 +105,10 @@ def main():
     if not marker.is_file() or not marker.read_text().startswith('akasha-otsuge MVP-003 '):
         raise ValueError('database is not an owned storage experiment')
     output = pathlib.Path(paths['output']).resolve()
-    lock = (database / '.akasha-case-owner.lock').open('a')
+    lock = locks.enter_context((database / '.akasha-case-owner.lock').open('a'))
     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    import_lock = None
     if (database.parent / 'controller.lock').exists():
-        import_lock = (database.parent / 'controller.lock').open('a')
+        import_lock = locks.enter_context((database.parent / 'controller.lock').open('a'))
         fcntl.flock(import_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         imported = json.loads((database.parent / 'state.json').read_text())
         if imported['phase'] != 'completed' or imported['result']['status'] != 'passed':
@@ -214,23 +218,34 @@ def main():
         child = subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT)
         try:
             while child.poll() is None:
-                free = shutil.disk_usage(database).free
+                free = available_bytes(database)
                 if free < disk['reserve_bytes']:
                     raise RuntimeError('generation disk reservation reached')
                 native = observe(database, request, attempt)
                 counters = {k: (native or {}).get(k) for k in ['completed', 'total', 'rate_per_s', 'eta_s']}
                 publish(output / 'progress.json', dict(phase=request['op'], elapsed_s=time.monotonic()-started, native=native, free_bytes=free, reserved_bytes=disk['reserve_bytes'], controller=process_identity(os.getpid()), config_epoch=1, **counters))
                 time.sleep(2)
+            if child.returncode:
+                raise RuntimeError(f'generation process failed: {child.returncode}')
         except BaseException as error:
             failure = str(error) or type(error).__name__
-            subprocess.run(['systemctl', '--user', 'stop', unit], check=True, timeout=120)
+            try:
+                subprocess.run(['systemctl', '--user', 'stop', unit], check=True, timeout=120)
+            except (OSError, subprocess.SubprocessError) as stop_error:
+                attempt['stop_unconfirmed'] = True
+                failure += f'; {unit}: {stop_error}'
         finally:
-            child.wait(timeout=120)
-    try:
-        events = [json.loads(line) for line in (attempt_dir / 'memory.jsonl').read_text().splitlines()]
-    except (OSError, ValueError) as error:
-        events = []
-        failure = (failure + '; ' if failure else '') + str(error)
+            try:
+                child.wait(timeout=120)
+            except (OSError, subprocess.SubprocessError) as wait_error:
+                attempt['stop_unconfirmed'] = True
+                failure = f"{failure or 'cleanup failed'}; {unit}: {wait_error}"
+    events = []
+    if not attempt.get('stop_unconfirmed'):
+        try:
+            events = [json.loads(line) for line in (attempt_dir / 'memory.jsonl').read_text().splitlines()]
+        except (OSError, ValueError) as error:
+            failure = (failure + '; ' if failure else '') + str(error)
     executions = [row for row in events if row['event'] == 'executable']
     exits = [row for row in events if row['event'] == 'exit']
     limit = str((640 if run['profile'] == 'low' else 2048)*1024**2)
@@ -242,6 +257,9 @@ def main():
     result = dict(status='passed' if passed else 'failed', failure=failure, exit=child.returncode, native_config_attested=native_config_attested, elapsed_s=time.monotonic()-started, operation=request['op'], generation=request['generation'])
     artifacts = [output / 'request.json', output / 'config.toml', output / 'manifest.json']
     for previous in state['attempts']:
+        # Resume and abandonment confirm stopped units before sealing late writes.
+        if previous is attempt and attempt.get('stop_unconfirmed'):
+            continue
         artifacts.extend([pathlib.Path(previous['log']), pathlib.Path(previous['log']).with_name('memory.jsonl')])
     result['artifact_sha256'] = {str(p.relative_to(output)): digest(p) for p in artifacts if p.exists()}
     attempt.update(phase='completed' if passed else 'failed', result=result)

@@ -109,6 +109,14 @@ can be in flight, including the active write. If all four slots are occupied,
 sampling waits for a slot. Missed seconds remain coverage gaps. A write failure
 stops the interval.
 
+Each metrics row includes `sample_timing`. The duration `slot_wait_s` covers
+the wait for a writer slot, which can begin before the sample is due. It is
+null during preflight. The monotonic timestamps `status_started`,
+`index_started` and `local_started` mark the start of the daemon status
+check, the queue and index check, and local measurements. Compare them with
+`observed_monotonic_s` to locate delays. Coverage still uses the actual
+observation time. Older journals omit these timings.
+
 Before creating the output directory, the runner checks for 30 GiB of free
 space on the output volume and the effective daemon storage volumes. It reads
 the authority and search write paths from the daemon's mount namespace,
