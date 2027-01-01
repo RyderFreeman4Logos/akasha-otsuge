@@ -85,6 +85,9 @@ fn files(root: &Path) -> Result<Vec<BackupFile>> {
 }
 
 fn detach_links(root: &Path) -> Result<()> {
+    #[cfg(unix)]
+    use std::os::unix::fs::MetadataExt;
+
     for entry in fs::read_dir(root)? {
         let entry = entry?;
         let path = entry.path();
@@ -93,10 +96,7 @@ fn detach_links(root: &Path) -> Result<()> {
             detach_links(&path)?;
         } else if entry.file_type()?.is_file() {
             #[cfg(unix)]
-            let shared = {
-                use std::os::unix::fs::MetadataExt;
-                metadata.nlink() > 1
-            };
+            let shared = metadata.nlink() > 1;
             #[cfg(not(unix))]
             let shared = true;
             if shared {
@@ -110,9 +110,20 @@ fn detach_links(root: &Path) -> Result<()> {
                     options.mode(0o600);
                 }
                 let mut copy = options.open(&temporary)?;
-                std::io::copy(&mut File::open(&path)?, &mut copy)?;
-                copy.sync_all()?;
-                fs::rename(&temporary, &path)?;
+                File::open(&path)
+                    .and_then(|mut source| std::io::copy(&mut source, &mut copy))
+                    .and_then(|_| copy.sync_all())
+                    .and_then(|()| fs::rename(&temporary, &path))
+                    .inspect_err(|_| {
+                        // Keep the failed checkpoint for inspection. Only our open copy is disposable.
+                        #[cfg(unix)]
+                        if let (Ok(owned), Ok(named)) =
+                            (copy.metadata(), fs::symlink_metadata(&temporary))
+                            && (owned.dev(), owned.ino()) == (named.dev(), named.ino())
+                        {
+                            let _ = fs::remove_file(&temporary);
+                        }
+                    })?;
             }
         } else {
             return Err(invalid());
@@ -246,5 +257,58 @@ impl Storage {
             return Err(error);
         }
         Ok(store)
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn failed_detach_removes_only_its_own_copy() {
+    use std::error::Error;
+    use std::io::{Error as IoError, ErrorKind};
+    use std::os::unix::fs::MetadataExt;
+
+    const CHILD: &str = "AKASHA_TEST_DETACH_ROOT";
+    if let Some(root) = std::env::var_os(CHILD) {
+        let root = PathBuf::from(root);
+        let backup = root.join("checkpoint");
+        layout::private_dir(&backup, false).unwrap();
+        fs::hard_link(root.join("source"), backup.join("table.sst")).unwrap();
+        let error = detach_links(&backup).unwrap_err();
+        assert_eq!(error.code, "STORAGE_IO");
+        let cause = error.source().unwrap().downcast_ref::<IoError>().unwrap();
+        assert_eq!(cause.kind(), ErrorKind::FileTooLarge);
+        return;
+    }
+
+    struct Fixture(PathBuf);
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            fs::remove_dir_all(&self.0).unwrap();
+        }
+    }
+    let root = std::env::temp_dir().join(format!("akasha-detach-{}", std::process::id()));
+    layout::private_dir(&root, false).unwrap();
+    let _fixture = Fixture(root.clone());
+    let source = root.join("source");
+    fs::write(&source, [42; 8192]).unwrap();
+    let original = fs::metadata(&source).unwrap();
+    // Apply the file size limit only to the child doing the copy.
+    let output = std::process::Command::new("python3")
+        .args(["-c", "import os,resource,signal,sys; signal.signal(signal.SIGXFSZ,signal.SIG_IGN); resource.setrlimit(resource.RLIMIT_FSIZE,(4096,4096)); os.execv(sys.argv[1],sys.argv[1:])"])
+        .arg(std::env::current_exe().unwrap())
+        .args(["--exact", "storage::backup::failed_detach_removes_only_its_own_copy"])
+        .env(CHILD, &root)
+        .output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let backup = root.join("checkpoint");
+    let temporary = backup.join("table.akasha-copy");
+    assert!(!temporary.try_exists().unwrap());
+    layout::write_new(&temporary, b"existing").unwrap();
+    assert!(detach_links(&backup).is_err());
+    assert_eq!(fs::read(&temporary).unwrap(), b"existing");
+    for path in [source, backup.join("table.sst")] {
+        let file = fs::metadata(&path).unwrap();
+        assert_eq!((file.dev(), file.ino()), (original.dev(), original.ino()));
+        assert_eq!(fs::read(path).unwrap(), [42; 8192]);
     }
 }

@@ -233,7 +233,7 @@ sys.exit(int((pathlib.Path(__file__).parent / "status").read_text()))
 
     def test_claim_cleanup_leaves_replaced_marker_alone(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        with bulk.claim_output(root / "trial"):
+        with bulk.prepare_vectors.claim_output(root / "trial"):
             marker, = root.iterdir()
             marker.unlink()
             marker.write_text("other")
@@ -250,9 +250,9 @@ sys.exit(int((pathlib.Path(__file__).parent / "status").read_text()))
                 signal.getsignal(signum)(signum, None)
             return install(signum, handler)
 
-        with patch.object(bulk, "__name__", "__main__"), patch.object(signal, "signal", restore):
+        with patch.object(signal, "signal", restore):
             with self.assertRaises(SystemExit) as stopped:
-                with bulk.staged_directory(target) as (partial, _):
+                with bulk.prepare_vectors.staged_directory(target, cli=True) as (partial, _):
                     partial.mkdir()
         self.assertEqual(stopped.exception.code, 128 + signal.SIGTERM)
         self.assertIs(signal.getsignal(signal.SIGTERM), previous)

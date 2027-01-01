@@ -7,6 +7,7 @@ import shutil
 import sys
 
 from download import publish
+from prepare_vectors import staged_directory
 
 
 def digest(path):
@@ -44,20 +45,25 @@ def main():
         values.append(json.loads(data))
     result = combine(*values)
     sidecar = result['vector_file']
-    if pathlib.Path(sidecar['name']).name != sidecar['name'] or sidecar['bytes'] != len(values[0]['queries'])*1536*4:
+    name = sidecar['name']
+    if (not isinstance(name, str) or pathlib.Path(name).name != name
+            or name in ('', '..', 'OWNER', 'queries.json', 'result.json', 'queries.json.tmp', 'result.json.tmp')
+            or sidecar['bytes'] != len(values[0]['queries'])*1536*4):
         raise ValueError('invalid vector sidecar')
-    source = vector_path.parent / sidecar['name']
+    source = vector_path.parent / name
     if source.stat().st_size != sidecar['bytes'] or digest(source) != sidecar['sha256']:
         raise ValueError('source vector sidecar changed')
-    output.mkdir(mode=0o700)
-    (output/'OWNER').write_text('akasha-otsuge MVP-003 owned mixed query population\n')
-    shutil.copyfile(source, output/sidecar['name'])
-    if digest(output/sidecar['name']) != sidecar['sha256']:
-        raise ValueError('copied vector sidecar changed')
-    publish(output/'queries.json', result)
-    publish(output/'result.json', dict(queries=len(result['queries']), text_queries=512,
-        queries_sha256=digest(output/'queries.json'), vectors_sha256=sidecar['sha256'],
-        input_sha256={str(p):digest(p) for p in [vector_path,text_path]}, script_sha256=digest(pathlib.Path(__file__))))
+    with staged_directory(output, cli=__name__ == "__main__") as (trial, check):
+        trial.mkdir(mode=0o700)
+        (trial/'OWNER').write_text('akasha-otsuge MVP-003 owned mixed query population\n')
+        shutil.copyfile(source, trial/name)
+        check()
+        if digest(trial/name) != sidecar['sha256']:
+            raise ValueError('copied vector sidecar changed')
+        publish(trial/'queries.json', result)
+        publish(trial/'result.json', dict(queries=len(result['queries']), text_queries=512,
+            queries_sha256=digest(trial/'queries.json'), vectors_sha256=sidecar['sha256'],
+            input_sha256={str(p):digest(p) for p in [vector_path,text_path]}, script_sha256=digest(pathlib.Path(__file__))))
     print((output/'result.json').read_text())
 
 
