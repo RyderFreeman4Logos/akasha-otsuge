@@ -7,8 +7,8 @@ import os
 import secrets
 from pathlib import Path
 
+from reference_results import frozen_revision, matches_direct_sources, matches_metadata
 from reference_results import historical as historical_h01
-from reference_results import matches_direct_sources, matches_metadata
 from reference_suite import (
     BASE,
     ERRATA_MANIFEST_SHA256,
@@ -21,7 +21,7 @@ from reference_suite import (
 
 
 def required_key(item):
-    return item["memory_id"], item["revision"]
+    return item["memory_id"], frozen_revision(item)
 
 
 def status_failures(expected, record):
@@ -524,12 +524,12 @@ def returned_item_failures(task, arm, receipt):
         registered.setdefault(key if direct else key[0], []).append(memory)
     for item in items:
         mid = item["id"] if direct else item["reference"]["key"]["id"]
+        key = (mid, frozen_revision(item)) if direct else mid
         # These are actual hits or selected memories. A withdrawal notice in
         # the answer alone does not put a memory in either result list.
         if mid in oracle["forbidden_memory_ids"]:
             failures.add(f"{arm}_forbidden_memory_returned")
             continue
-        key = (mid, item["revision"]) if direct else mid
         matches = [
             ref
             for ref in registered.get(key, ())
