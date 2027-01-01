@@ -13,6 +13,7 @@ pub(crate) struct ReadState {
     rules: RuleFreePages,
     pub(crate) verified_spans: crate::domain::VerifiedSpans,
     heads: BTreeMap<RecordKey, Revision>,
+    empty_head_range: Option<(RecordKey, RecordKey)>,
     invalidations: u64,
     #[cfg(test)]
     head_hits: usize,
@@ -63,9 +64,24 @@ impl ReadState {
         }
     }
 
+    fn remember_empty_head_range(&mut self, start: &RecordKey, end: &RecordKey, before: u64) {
+        if before != u64::MAX && before == self.invalidations {
+            self.empty_head_range = Some((start.clone(), end.clone()));
+        }
+    }
+
     pub(super) fn invalidate(&mut self, key: &RecordKey) {
         self.rules.invalidate(key);
         self.invalidations = self.invalidations.saturating_add(1);
+        // Head keys sort by kind and byte length before the identifier.
+        if let Some((start, end)) = &self.empty_head_range
+            && key.kind == start.kind
+            && key.id.len() == start.id.len()
+            && start.id <= key.id
+            && key.id < end.id
+        {
+            self.empty_head_range = None;
+        }
         if let Some(old) = self.heads.remove(key) {
             self.bytes -= Self::charge(&old);
         }
@@ -509,6 +525,39 @@ impl Storage {
             .collect()
     }
 
+    /// Reuse one proven empty range for repeated inbox polls. A cursor only
+    /// proves its suffix empty, so always scan paginated requests normally.
+    pub(crate) fn poll_head_keys(
+        &self,
+        start: &RecordKey,
+        end: &RecordKey,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<RecordKey>> {
+        let before = if after.is_none()
+            && (1..=64).contains(&limit)
+            && let Some((_lease, state)) = self.try_poll_state()
+        {
+            if let Some((lower, upper)) = &state.empty_head_range
+                && lower == start
+                && upper == end
+            {
+                return Ok(Vec::new());
+            }
+            Some(state.invalidations)
+        } else {
+            None
+        };
+        let keys = self.head_keys(start, end, after, limit)?;
+        if keys.is_empty()
+            && let Some(before) = before
+            && let Some((_lease, mut state)) = self.try_poll_state()
+        {
+            state.remember_empty_head_range(start, end, before);
+        }
+        Ok(keys)
+    }
+
     pub(crate) fn revision_seqs(
         &self,
         key: &RecordKey,
@@ -794,6 +843,24 @@ mod tests {
         assert_eq!(cache.page("b", None, 64).unwrap(), keys[..65]);
         cache.record("b", Some("127"), &rows[128..], None);
         assert_eq!(cache.page("b", None, 64), None);
+    }
+
+    #[test]
+    fn stale_empty_head_scans_cannot_hide_a_committed_key() {
+        let mut state = ReadState::default();
+        let key = |id: &str| RecordKey {
+            kind: RecordKind::State,
+            id: id.into(),
+        };
+        let (start, end) = (key("a"), key("g"));
+        let before = state.invalidations;
+        state.invalidate(&key("b"));
+        state.remember_empty_head_range(&start, &end, before);
+        assert!(state.empty_head_range.is_none());
+
+        state.invalidations = u64::MAX;
+        state.remember_empty_head_range(&start, &end, state.invalidations);
+        assert!(state.empty_head_range.is_none());
     }
 
     #[test]

@@ -105,7 +105,7 @@ impl Service {
 
     fn notification_keys(&self, after: Option<&str>) -> Result<Vec<RecordKey>> {
         let after = after.map(key).transpose()?;
-        Ok(self.storage.head_keys(
+        Ok(self.storage.poll_head_keys(
             &key(&"0".repeat(64))?,
             &state_key(format!("notification/item/{}", "g".repeat(64))),
             after.as_ref().map(|key| key.id.as_str()),

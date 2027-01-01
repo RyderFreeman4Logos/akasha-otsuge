@@ -1723,6 +1723,9 @@ mod tests {
                         // Replay all 13 unrelated commits in one snapshot, then scan inbox keys.
                         assert_eq!(last_source, first + 13);
                         assert_eq!(TRANSACTION_BEGINS.with(std::cell::Cell::get), 2);
+                    } else if i == 13 {
+                        // An unrelated commit only requires projecting the new outbox entry.
+                        assert_eq!(TRANSACTION_BEGINS.with(std::cell::Cell::get), 1);
                     }
                 })
                 .await;
