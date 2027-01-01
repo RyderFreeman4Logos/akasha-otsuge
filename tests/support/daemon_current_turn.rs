@@ -824,6 +824,111 @@ fn bound_corrections_replace_only_explicit_qualifiers_on_fresh_recall() {
 }
 
 #[test]
+fn pi_grill_answers_and_choice_are_bound_to_the_original_user_message() {
+    let (daemon, _) = grill_tests::fixture_with_source(
+        "max_rounds=1\n[review]\nmode='manual'",
+        review_tests::tool_original,
+    );
+    allow_grill_correction_turn(&daemon);
+    let event = current_event(
+        &daemon,
+        "pi",
+        ["Compare search strategies.", "Only offline."],
+    );
+    let path = daemon.root.join("pi.jsonl");
+    let user = lines(&std::fs::read_to_string(&path).unwrap())
+        .into_iter()
+        .find(|row| row["message"]["role"] == "user")
+        .unwrap();
+    let file = std::fs::OpenOptions::new().append(true).open(path).unwrap();
+    let append = |id: &str, parent: &str, message: Value| {
+        let row = json!({"type":"message","id":id,"parentId":parent,"message":message});
+        writeln!(&file, "{row}").unwrap();
+    };
+    let decide = |id: &str, parent: &str, action: Value| {
+        append(
+            id,
+            parent,
+            json!({"role":"assistant","stopReason":"toolUse","content":[
+            {"type":"toolCall","id":id,"name":"akasha_decision","arguments":action}]}),
+        );
+        let mut call = event.clone();
+        call["op"] = json!("decision");
+        call["action"] = action;
+        for field in ["turn_id", "leaf_id", "tool_call_id"] {
+            call["call"][field] = json!(id);
+        }
+        let response = native(&daemon, "pi", call.clone());
+        append(
+            &format!("{id}-result"),
+            id,
+            json!({"role":"toolResult","toolCallId":id,
+            "toolName":"akasha_decision","content":response.to_string()}),
+        );
+        (call, response)
+    };
+    let (_, start) = decide(
+        "start",
+        user["id"].as_str().unwrap(),
+        json!({"action":"grillme","project":"alpha"}),
+    );
+    let invocation = &start["data"]["invocation_id"];
+    let resume = &start["data"]["resume_action"];
+    assert_eq!(
+        resume,
+        &json!({"action":"answers","grill_invocation":invocation}),
+        "{start}"
+    );
+    let job = start["data"]["job_id"].as_str().unwrap();
+    let expected = daemon.cli(&["grill", "answers", job]);
+    let (_, answers) = decide("answers", "start-result", resume.clone());
+    for field in ["job_id", "questions", "expert", "reviewer", "sources"] {
+        assert_eq!(answers["data"][field], expected["data"][field], "{answers}");
+    }
+    let expert = &answers["data"]["expert"][0]["claim"];
+    assert_ne!(expert, &answers["data"]["reviewer"][0]["claim"]);
+    let choice = json!({"action":"choose","grill_invocation":invocation,
+        "question_id":"q1","role":"expert","reason":"Prefer the offline option."});
+    let mut unsupported = choice.clone();
+    unsupported["question_id"] = json!("q2");
+    let (_, rejected) = decide("unsupported", "answers-result", unsupported);
+    assert_eq!(rejected["error"]["code"], "GRILL_DECISION_NOT_AVAILABLE");
+
+    // Test the sibling turn before adoption so a duplicate choice cannot mask an authorization bug.
+    append("repeat", "answers-result", user["message"].clone());
+    let (_, denied) = decide("late-answers", "repeat", resume.clone());
+    assert!(
+        denied["error"].is_object() && denied["data"].is_null(),
+        "{denied}"
+    );
+    let (_, denied) = decide("late-choice", "late-answers-result", choice.clone());
+    assert!(
+        denied["error"].is_object() && denied["data"].is_null(),
+        "{denied}"
+    );
+
+    let (call, selected) = decide("choose", "answers-result", choice);
+    let receipt = &selected["data"];
+    assert_eq!(receipt["authority"], "candidate", "{selected}");
+    assert!(receipt["invocation_id"].is_string());
+    assert_eq!(&native(&daemon, "pi", call.clone())["data"], receipt);
+    let saved = daemon.cli(&["memory", "export", receipt["memory_id"].as_str().unwrap()]);
+    assert_eq!(saved["data"]["revision"]["commit_seq"], receipt["revision"]);
+    let record = &saved["data"]["record"];
+    assert_eq!(&record["draft"]["claim"], expert);
+    assert_eq!(record["draft"]["scope"]["project"], "alpha");
+    assert_eq!(record["provenance"]["actor"]["kind"], "agent");
+    assert_eq!(
+        record["provenance"]["generator"]["runner"],
+        "native-decision"
+    );
+    daemon.cli(&["access", "revoke"]);
+    let denied = native(&daemon, "pi", call);
+    assert_eq!(denied["error"]["code"], "READ_DENIED", "{denied}");
+    assert!(denied["data"].is_null());
+}
+
+#[test]
 fn native_grillme_binds_its_question_and_keeps_the_original_source() {
     const ORIGINAL: &str = "Use TSV for the spreadsheet.\nKeep JSON for clients.";
     for query in [None, Some("How should we format the report?")] {

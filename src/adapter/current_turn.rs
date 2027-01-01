@@ -4,7 +4,11 @@ use crate::config::Host;
 use crate::domain::Domain;
 use crate::storage::{Result as StorageResult, Storage, StorageError};
 use serde_json::{Value, json};
-pub(crate) fn read_current_turn(store: &Storage, invocation: &Invocation) -> StorageResult<Value> {
+pub(crate) fn read_current_turn(
+    store: &Storage,
+    invocation: &Invocation,
+    grill_start: Option<&Invocation>,
+) -> StorageResult<(Value, Option<super::CallerDecision>)> {
     invocation.ensure_local(store)?;
     let bound = invocation.diagnostic();
     let host = bound.capability.host;
@@ -23,17 +27,21 @@ pub(crate) fn read_current_turn(store: &Storage, invocation: &Invocation) -> Sto
     let limit = || StorageError::new("OUTPUT_LIMIT");
     let turn = bound.turn_id.as_deref().ok_or_else(unavailable)?;
     let call = bound.tool_call_id.as_deref().ok_or_else(unavailable)?;
-    if !matches!(bound.proof, CallerProof::RegisteredRoot { .. })
-        || bound.binding_level() != BindingLevel::ExactTurn
-        || bound.capability.binding != BindingLevel::ExactTurn
-        || invocation.coverage() != FenceCoverage::CompleteToFence
-    {
-        return Err(unavailable());
+    for anchor in std::iter::once(invocation).chain(grill_start) {
+        let bound = anchor.diagnostic();
+        if !matches!(bound.proof, CallerProof::RegisteredRoot { .. })
+            || bound.binding_level() != BindingLevel::ExactTurn
+            || bound.capability.binding != BindingLevel::ExactTurn
+            || anchor.coverage() != FenceCoverage::CompleteToFence
+        {
+            return Err(unavailable());
+        }
     }
     let binding = invocation.capture_binding()?;
     let context = invocation.read_context()?;
     let capture = Capture::new(store);
     let mut next = bound.tip.clone().ok_or_else(gap)?;
+    let mut grill_action = None;
     let mut raw_budget = 64 * 1024_usize;
     for depth in 0..64 {
         let view = capture
@@ -82,9 +90,13 @@ pub(crate) fn read_current_turn(store: &Storage, invocation: &Invocation) -> Sto
                 {
                     return Err(unavailable());
                 }
-                return Ok(
+                if grill_start.is_some() && grill_action.is_none() {
+                    return Err(unavailable());
+                }
+                return Ok((
                     json!({"invocation_id":invocation.id(),"text":text,"sources":event.normalized}),
-                );
+                    grill_action,
+                ));
             }
             let tool_name = if invocation.id().starts_with("current-turn/decision/") {
                 "akasha_decision"
@@ -96,6 +108,18 @@ pub(crate) fn read_current_turn(store: &Storage, invocation: &Invocation) -> Sto
             let tip = (depth == 0).then_some((call, tool_name));
             if depth == 0 && tool_name == "akasha_decision" {
                 verify_recorded_action(host, &raw, call, invocation.id())?;
+            }
+            // Pi assigns a new turn ID to each assistant entry. Follow the actual parent chain.
+            if depth > 0
+                && let Some(start) = grill_start
+                && start.diagnostic().tip.as_ref() == Some(&next)
+            {
+                let id = start
+                    .diagnostic()
+                    .tool_call_id
+                    .as_deref()
+                    .ok_or_else(unavailable)?;
+                grill_action = Some(verify_recorded_action(host, &raw, id, start.id())?);
             }
             if !continuation(host, &raw, meta.visibility, turn, tip) {
                 return Err(unavailable());
@@ -166,7 +190,7 @@ fn verify_recorded_action(
     raw: &Value,
     call: &str,
     invocation: &str,
-) -> StorageResult<()> {
+) -> StorageResult<super::CallerDecision> {
     let unavailable = || StorageError::new("BINDING_UNAVAILABLE");
     let blocks = match host {
         Host::Hermes => &raw["tool_calls"],
@@ -205,7 +229,8 @@ fn verify_recorded_action(
     .map_err(|_| unavailable())?;
     action
         .verify_action(invocation)
-        .map_err(|_| StorageError::new("BINDING_CONFLICT"))
+        .map_err(|_| StorageError::new("BINDING_CONFLICT"))?;
+    Ok(action)
 }
 
 fn continuation(

@@ -1,4 +1,5 @@
 use super::*;
+use crate::adapter::CallerDecision;
 
 fn native_recall_result(key: &str, read: &Value) -> Result<Value> {
     let job = &read["data"];
@@ -88,12 +89,12 @@ impl Service {
     pub(in crate::daemon) async fn run_caller_decision(
         self: &Arc<Self>,
         invocation: &str,
-        action: crate::adapter::CallerDecision,
+        action: CallerDecision,
     ) -> Result<Value> {
         action.verify_action(invocation)?;
-        let key = crate::adapter::CallerDecision::key(invocation);
+        let key = CallerDecision::key(invocation);
         let mut data = match action {
-            crate::adapter::CallerDecision::Recall { project, query } => {
+            CallerDecision::Recall { project, query } => {
                 let (scope, _) = self.current_turn_project(invocation, Some(project)).await?;
                 self.submit_retrieval(
                     key.clone(),
@@ -109,11 +110,33 @@ impl Service {
                 self.current_turn_by_id(invocation).await?;
                 native_recall_result(&key, &read)
             }
-            crate::adapter::CallerDecision::Grill { project, query } => {
-                self.start_bound_grill(invocation, project, query, key)
+            CallerDecision::Grill { project, query } => {
+                let mut start = self
+                    .start_bound_grill(invocation, project, query, key)
+                    .await?;
+                start["resume_action"] = json!({"action":"answers","grill_invocation":invocation});
+                Ok(start)
+            }
+            CallerDecision::Answers { grill_invocation } => {
+                self.native_grill_answers(invocation, &grill_invocation)
                     .await
             }
-            crate::adapter::CallerDecision::Correct(correction) => {
+            CallerDecision::Choose {
+                grill_invocation,
+                question_id,
+                role,
+                reason,
+            } => {
+                let choice = crate::grill::Choice {
+                    job_id: CallerDecision::key(&grill_invocation),
+                    question_id,
+                    role,
+                    reason,
+                };
+                self.record_grill_choice(choice, key, Some((invocation, &grill_invocation)))
+                    .await
+            }
+            CallerDecision::Correct(correction) => {
                 let mut receipt = self
                     .correct_decision(invocation.to_owned(), correction.clone(), key.clone())
                     .await?;
@@ -156,7 +179,14 @@ impl Service {
         invocation_id: &str,
         project: Option<String>,
     ) -> Result<(crate::domain::Scope, Value)> {
-        let (mut scope, turn) = self.current_turn_by_id(invocation_id).await?;
+        let (scope, turn) = self.current_turn_by_id(invocation_id).await?;
+        Ok((Self::turn_project(scope, project)?, turn))
+    }
+
+    fn turn_project(
+        mut scope: crate::domain::Scope,
+        project: Option<String>,
+    ) -> Result<crate::domain::Scope> {
         if let Some(project) = project {
             if scope
                 .project
@@ -167,7 +197,42 @@ impl Service {
             }
             scope.project = Some(project);
         }
-        Ok((scope, turn))
+        Ok(scope)
+    }
+
+    pub(in crate::daemon) async fn check_grill_turn(
+        &self,
+        invocation: &str,
+        grill_invocation: &str,
+        plan: &crate::grill::Plan,
+    ) -> Result<()> {
+        let owner = jobs::owner_scope().user;
+        let current = Invocation::load(&self.storage, invocation, &owner).await?;
+        let start = Invocation::load(&self.storage, grill_invocation, &owner).await?;
+        let bound = current.diagnostic();
+        let original = start.diagnostic();
+        if start.native_paths.is_empty()
+            || current.native_paths.is_empty()
+            || original.caller != bound.caller
+            || original.runtime_instance != bound.runtime_instance
+            || original.branch != bound.branch
+            || original.scope != bound.scope
+            || original.workspace != bound.workspace
+        {
+            return Err(Error("BINDING_UNAVAILABLE"));
+        }
+        let (turn, action) = self.read_bound_message(&current, Some(&start)).await?;
+        let Some(CallerDecision::Grill { project, query }) = action else {
+            return Err(Error("BINDING_CONFLICT"));
+        };
+        if plan.resume_from.is_some()
+            || plan.scope != Self::turn_project(bound.scope.clone(), project)?
+            || Some(plan.question.as_str()) != query.as_deref().or_else(|| turn["text"].as_str())
+            || turn["sources"] != json!(plan.sources)
+        {
+            return Err(Error("BINDING_CONFLICT"));
+        }
+        Ok(())
     }
 
     pub(in crate::daemon) async fn current_turn_by_id(
@@ -189,8 +254,21 @@ impl Service {
         &self,
         invocation: &Invocation,
     ) -> Result<Value> {
-        for path in
-            std::iter::once(&invocation.diagnostic().workspace).chain(&invocation.native_paths)
+        Ok(self.read_bound_message(invocation, None).await?.0)
+    }
+
+    async fn read_bound_message(
+        &self,
+        invocation: &Invocation,
+        grill_start: Option<&Invocation>,
+    ) -> Result<(Value, Option<CallerDecision>)> {
+        for path in std::iter::once(&invocation.diagnostic().workspace)
+            .chain(&invocation.native_paths)
+            .chain(
+                grill_start
+                    .into_iter()
+                    .flat_map(|start| &start.native_paths),
+            )
         {
             if self.allowed_path(path).as_ref().ok() != Some(path) {
                 return Err(Error("READ_DENIED"));
@@ -198,7 +276,9 @@ impl Service {
         }
         Ok(self
             .storage
-            .serialized_read(|| crate::adapter::read_current_turn(&self.storage, invocation))
+            .serialized_read(|| {
+                crate::adapter::read_current_turn(&self.storage, invocation, grill_start)
+            })
             .await?)
     }
 

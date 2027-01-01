@@ -51,6 +51,17 @@ you supply `query`.
 {"action":"grillme","project":"cache-reports"}
 ```
 
+Pass the returned `resume_action` to the same tool. It contains the
+`answers` action and the original `invocation_id` as `grill_invocation`.
+Keep that value for `choose`. Each follow-up checks the original call and
+user message on the current branch. A new user message ends this flow,
+even if it repeats the same text.
+
+If the job is still pending after a short wait, retry `resume_action`.
+For a longer wait or an answer over 16 KiB (`output_limited`), use the
+returned shell command. If the host can no longer establish the original
+turn, use the authorized CLI with the job ID.
+
 In Codex, run `akasha-otsuge current-turn` through the installed hook. Use the
 returned `invocation_id` as `TURN_ID` in the regular shell. Add `--question` to
 focus the discussion.
@@ -127,7 +138,16 @@ Pi/Codex samples, precise source identities and the retained failures.
 
 ## Record an agent's working decision
 
-Read the question ID and both recommendations from `grill answers`. The agent weighs the trade-offs and adopts a cited decision under the configured policy. For example, if the expert's proposal fits question `format`:
+Read the question ID and compare both recommendations. Choose a cited
+decision from the `expert` or `reviewer` and explain why it fits.
+In the same native tool, replace `START_ID` with the `grill_invocation`
+from the original `resume_action`.
+
+```json
+{"action":"choose","grill_invocation":"START_ID","question_id":"format","role":"expert","reason":"Operators can import this format directly."}
+```
+
+The equivalent CLI command uses the job ID.
 
 ```sh
 akasha-otsuge grill choose design-42 format expert --reason 'Operators can import this format directly.' --idempotency-key choice-42

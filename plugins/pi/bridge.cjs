@@ -90,7 +90,7 @@ function routeDecisionCommands(defaults, action, data) {
         || (argv.length === 15 && argv[9] === '--qualifiers' && argv[11] === '--grill-group'))
       && argv.at(-2) === '--idempotency-key' && argv.at(-1) === data.patch_id;
     const resume = field === 'resume_command' && (
-      (action === 'grillme' && command === 'grill' && verb === 'answers' && argv.length === 4 && id === data.job_id)
+      ((action === 'grillme' || action === 'answers') && command === 'grill' && verb === 'answers' && argv.length === 4 && id === data.job_id)
       || (action === 'recall' && command === 'decision' && verb === 'result' && argv.length === 4 && id === data.job_id)
       || (action === 'correct' && command === 'job' && verb === 'show' && argv.length === 4 && id === data.sync_job_id)
       || (action === 'correct' && command === 'index' && verb === 'sync' && argv.length === 5
@@ -141,7 +141,7 @@ function registerCaller(pi, getAgentDir, defaults, parameters, decisionParameter
   for (const op of ['consult','current_turn','decision']) {
     const name = 'akasha_' + op;
     pi.registerTool({name, label: {consult:'Akasha consult',current_turn:'Akasha current turn',decision:'Akasha decision'}[op],
-    description:op === 'decision' ? 'Use recall with project and query for current decisions. Use grillme for an unattended Grill (optional project and question as query). Use correct with a full claim and either memory_id plus revision or a complete grill_group from grill answers. In qualifiers, supply only conditions or assumptions lists to replace. Call directly in this user turn without current_turn.' : op === 'current_turn' ? 'Read the original user text and verified source spans for this native turn.' : 'Consult saved user context. A pending result contains a durable job_id; retrieve it with akasha-otsuge consult show JOB_ID or cancel with akasha-otsuge job cancel JOB_ID.', parameters: op === 'decision' ? decisionParameters : op === 'consult' ? parameters : {...parameters,properties:{},required:[],additionalProperties:false},
+    description:op === 'decision' ? 'Call directly without current_turn. Use recall with project and query. For unattended Grill, call grillme (optional project and query). In this turn use its invocation_id as grill_invocation for answers and choose. Compare answers, then choose with question_id, role and reason. Use correct with a full claim and either memory_id plus revision or a complete grill_group. In qualifiers supply only conditions or assumptions lists to replace.' : op === 'current_turn' ? 'Read the original user text and verified source spans for this native turn.' : 'Consult saved user context. A pending result contains a durable job_id; retrieve it with akasha-otsuge consult show JOB_ID or cancel with akasha-otsuge job cancel JOB_ID.', parameters: op === 'decision' ? decisionParameters : op === 'consult' ? parameters : {...parameters,properties:{},required:[],additionalProperties:false},
     async execute(toolCallId, args, signal, _onUpdate, ctx) {
       let result;
       try {

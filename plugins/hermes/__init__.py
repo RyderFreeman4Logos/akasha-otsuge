@@ -120,7 +120,7 @@ def _exchange(ctx, event, *, runner=False):
 
 
 def _key(args, session_id, task_id, tool_name):
-    fields = {'akasha_consult': {'hint'}, 'akasha_decision': {'action','project','query','memory_id','revision','claim','qualifiers','grill_group'}}
+    fields = {'akasha_consult': {'hint'}, 'akasha_decision': {'action','project','query','grill_invocation','question_id','role','reason','memory_id','revision','claim','qualifiers','grill_group'}}
     if (not isinstance(args, dict) or set(args) - fields.get(tool_name,set())
             or (args.get('hint') is not None
                 and (not isinstance(args['hint'], str) or len(args['hint']) > 512))):
@@ -391,9 +391,11 @@ def register(ctx):
     from functools import partial
     decision = ctx.register_tool(name='akasha_decision',toolset='akasha',
                       handler=partial(consume,'akasha_decision'),
-                      schema={'name':'akasha_decision','description':'Use recall with project and query for current decisions. Use grillme for an unattended Grill (optional project and question as query). Use correct with a full claim and either memory_id plus revision or a complete grill_group from grill answers. In qualifiers, supply only conditions or assumptions lists to replace. Call directly in this user turn without current_turn.',
+                      schema={'name':'akasha_decision','description':'Call directly without current_turn. Use recall with project and query. For unattended Grill, call grillme (optional project and query). In this turn use its invocation_id as grill_invocation for answers and choose. Compare answers, then choose with question_id, role and reason. Use correct with a full claim and either memory_id plus revision or a complete grill_group. In qualifiers supply only conditions or assumptions lists to replace.',
                               'parameters':{'type':'object','required':['action'],'properties':{
-                                  'action':{'enum':['recall','grillme','correct']},'project':{'type':'string'},'query':{'type':'string'},'memory_id':{'type':'string'},
+                                  'action':{'enum':['recall','grillme','answers','choose','correct']},'project':{'type':'string'},'query':{'type':'string'},'memory_id':{'type':'string'},
+                                  'grill_invocation':{'type':'string'},'question_id':{'type':'string'},
+                                  'role':{'enum':['expert','reviewer']},'reason':{'type':'string'},
                                   'revision':{'type':'integer','minimum':1},'claim':{'type':'string'},
                                   'grill_group':{'type':'object','required':['job_id','question_id','targets'],
                                       'properties':{'job_id':{'type':'string'},'question_id':{'type':'string'},

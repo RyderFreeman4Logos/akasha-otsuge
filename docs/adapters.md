@@ -85,8 +85,11 @@ To recover a current decision after compaction or in a new task, use the same to
 {"action":"recall","project":"reports","query":"report format"}
 ```
 
-- `grillme` returns a job ID. Run its `resume_command` (`akasha-otsuge grill answers JOB_ID`)
-  to compare both recommendations before [choosing a decision](grill.md#record-an-agents-working-decision).
+- `grillme` returns a job ID and a `resume_action`. Pass that action to the
+  same tool to compare both recommendations. In the same user turn, use
+  [`choose`](grill.md#record-an-agents-working-decision) with the original
+  `grill_invocation`, question ID, role and reason. The CLI `resume_command`
+  remains available for longer discussions.
 - `correct` returns a receipt after a brief wait for index sync. A successful
   sync is ready for recall. If `sync_pending` is true, run the returned
   `resume_command` argument list to check the same revision and sync job.

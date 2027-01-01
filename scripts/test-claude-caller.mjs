@@ -208,6 +208,10 @@ test('caller registers the real consult tool with only an optional hint', async 
   const $ = {tool:{register:async definition => definitions.push(definition)}};
   await hooks.get('session.start')($, {}, async () => {});
   assert.deepEqual(definitions.map(tool=>tool.name), ['decision','current_turn','consult']);
+  const fields = definitions[0].inputSchema.properties;
+  for (const action of ['answers','choose']) assert(fields.action.enum.includes(action));
+  for (const key of ['grill_invocation','question_id','reason']) assert.equal(fields[key].type,'string');
+  assert.deepEqual(fields.role.enum,['expert','reviewer']);
   assert.deepEqual(Object.keys(definitions[1].inputSchema.properties), []);
   assert.deepEqual(Object.keys(definitions[2].inputSchema.properties), ['hint']);
   assert(definitions.every(tool=>tool.inputSchema.additionalProperties===false));
@@ -226,6 +230,9 @@ test('current turn sends a bound native read without a Consult', async () => {
   const native=await fixture();
   await native.original();
   await native.decide({action:'grillme',project:'demo'});
+  const grill_invocation = 'current-turn/decision/grill';
+  await native.decide({action:'answers',grill_invocation});
+  await native.decide({action:'choose',grill_invocation,question_id:'format',role:'expert',reason:'Use TSV.'});
   await native.decide({action:'correct',claim:'Use TSV.',qualifiers:{conditions:['Spreadsheet only']},
     grill_group:{job_id:'discussion',question_id:'format',targets:[{role:'expert',memory_id:'saved-choice',revision:7,claim:'Use CSV.'},{role:'reviewer',memory_id:'peer',revision:8,claim:'Use CSV.'}]}});
 });
