@@ -1,5 +1,10 @@
 #!/usr/bin/env python3
-"""Paired native index benchmark on a bounded prefix of the licensed DBpedia corpus."""
+"""Paired native index benchmark on a bounded prefix of the licensed DBpedia corpus.
+
+The output appears after the seed closes and passes validation. A hard kill can
+leave a private .seed-* directory and a .seed-<hash>.lock beside the destination.
+Check for live writers before manually removing either.
+"""
 import argparse
 import collections
 import contextlib
@@ -95,12 +100,13 @@ def read_baseline(args):
     return seed, result, {"receipt": str(receipt), "sha256": hashlib.sha256(raw).hexdigest()}
 
 
-def prepare(args):
+def prepare(args, check=lambda: None):
     inventory = json.loads(pathlib.Path(__file__).with_name("sources.json").read_text())["sources"][0]
     sources = []
     count = 0
     from pyarrow import parquet
     for i, item in enumerate(inventory["files"]):
+        check()
         path = args.corpus / f"vectors-{i:05d}.parquet"
         verify(path, item)
         sources.append(dict(item, path=str(path), layout="dbpedia"))
@@ -116,15 +122,18 @@ def prepare(args):
         read_baseline(args)
     binding = args.output / "binding.json"
     publish(binding, {"source_manifest_sha256": sha(args.output / "inputs.json"), "observed_time_ms": 1})
+    check()
     seed = args.output / "seed"
     seed.mkdir(mode=0o700)
     pairs = collections.Counter()
     witnesses = {}
     body_bytes = 0
     digest = hashlib.sha256()
+    n = 0
     with subprocess.Popen([args.seeder, seed, binding], stdin=subprocess.PIPE, stdout=subprocess.PIPE) as child:
         try:
             for n, row in enumerate(itertools.islice(records(args.corpus, (len(sources), 0), {}), args.rows), 1):
+                check()
                 raw = row["body"].encode()
                 vector = row.pop("embedding")
                 row["vector_cohort"] = len(raw) <= 4096
@@ -145,7 +154,9 @@ def prepare(args):
                     headroom(args.output)
         finally:
             child.stdin.close()
-        require(child.wait() == 0 and n == args.rows, "incomplete seeding")
+            child.stdout.close()
+            child.wait()
+        require(child.returncode == 0 and n == args.rows, "incomplete seeding")
     require(len(witnesses) == 8, "missing partition witnesses")
     publish(args.output / "seed.json", {"acknowledgements_sha256": digest.hexdigest(), "rows": args.rows,
             "indexed_text_bytes": body_bytes, "vectors": pairs.total(), "allocated_bytes": allocation(seed)})
@@ -242,6 +253,37 @@ def audit_native(auditor, data, mode):
     return json.loads(audit.stdout)
 
 
+@contextlib.contextmanager
+def claim_output(data):
+    # No-replace publication alone would allow two full seeds to be built at once.
+    lock = data.with_name(".seed-" + hashlib.sha256(os.fsencode(data.name)).hexdigest() + ".lock")
+    with lock.open("xb") as owner:
+        try:
+            if os.path.lexists(data):
+                raise FileExistsError(data)
+            yield
+        finally:
+            if os.path.samestat(os.fstat(owner.fileno()), lock.lstat()):
+                lock.unlink()
+
+
+@contextlib.contextmanager
+def staged_directory(data):
+    with prepare_vectors.defer_termination(cli=__name__ == "__main__") as check, claim_output(data):
+        with tempfile.TemporaryDirectory(dir=data.parent, prefix=".seed-") as tmp:
+            check()
+            partial = pathlib.Path(tmp) / data.name
+            yield partial, check
+            check()
+            # Linux RENAME_NOREPLACE also protects an empty directory created during preparation.
+            libc = ctypes.CDLL(None, use_errno=True)
+            if libc.renameat2(-100, os.fsencode(partial), -100, os.fsencode(data), 1):
+                code = ctypes.get_errno()
+                raise OSError(code, os.strerror(code), str(data))
+    # Check after restoring the handler, including signals deferred during cleanup.
+    check()
+
+
 def copy_seed(seed, data):
     if os.path.lexists(data):
         raise FileExistsError(data)
@@ -252,26 +294,15 @@ def copy_seed(seed, data):
             info = path.stat()
             required += max(info.st_blocks * 512, (info.st_size + block - 1) // block * block)
     headroom(data.parent, admission_bytes=required)
-    with prepare_vectors.defer_termination(cli=__name__ == "__main__") as check:
-        with tempfile.TemporaryDirectory(dir=data.parent, prefix=".seed-") as tmp:
+    with staged_directory(data) as (partial, check):
+        # Allocate separate extents and evict only this trial's copied files.
+        subprocess.run(["cp", "--reflink=never", "-a", seed, partial], check=True)
+        for path in partial.rglob("*"):
             check()
-            partial = pathlib.Path(tmp) / data.name
-            # Allocate separate extents and evict only this trial's copied files.
-            subprocess.run(["cp", "--reflink=never", "-a", seed, partial], check=True)
-            for path in partial.rglob("*"):
-                check()
-                if not path.is_symlink() and path.is_file():
-                    with path.open("rb") as stream:
-                        os.fsync(stream.fileno())
-                        os.posix_fadvise(stream.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
-            check()
-            # Linux RENAME_NOREPLACE also protects an empty directory created during the copy.
-            libc = ctypes.CDLL(None, use_errno=True)
-            if libc.renameat2(-100, os.fsencode(partial), -100, os.fsencode(data), 1):
-                code = ctypes.get_errno()
-                raise OSError(code, os.strerror(code), str(data))
-        # After publication the complete copy belongs to the trial.
-        check()
+            if not path.is_symlink() and path.is_file():
+                with path.open("rb") as stream:
+                    os.fsync(stream.fileno())
+                    os.posix_fadvise(stream.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
 
 
 def run_arm(args, label, binary, httpd, lookup, expected, text_bytes, witnesses):
@@ -414,14 +445,17 @@ def main():
     for path in (args.baseline, args.candidate, args.seeder, args.auditor):
         require(path.is_file() and os.access(path, os.X_OK), f"executable missing: {path}")
     require(sha(args.baseline) != sha(args.candidate), "baseline and candidate binaries are identical")
-    args.output.mkdir(mode=0o700)
-    publish(args.output / "admission.json", {"rows": args.rows, "first": args.first, "started_unix_s": time.time(),
-            "binaries": {k: sha(getattr(args, k)) for k in ("baseline", "candidate", "seeder", "auditor")},
-            "scripts": {p.name: sha(p) for p in map(pathlib.Path, (__file__, Lookup.__init__.__code__.co_filename,
-                                                                records.__code__.co_filename, prepare_vectors.__file__,
-                                                                verify.__code__.co_filename,
-                                                                available_bytes.__code__.co_filename))}})
-    manifest, pairs, text_bytes, witnesses = prepare(args)
+    with staged_directory(args.output) as (trial, check):
+        trial.mkdir(mode=0o700)
+        publish(trial / "admission.json", {"rows": args.rows, "first": args.first, "started_unix_s": time.time(),
+                "binaries": {k: sha(getattr(args, k)) for k in ("baseline", "candidate", "seeder", "auditor")},
+                "scripts": {p.name: sha(p) for p in map(pathlib.Path, (__file__, Lookup.__init__.__code__.co_filename,
+                                                                    records.__code__.co_filename, prepare_vectors.__file__,
+                                                                    verify.__code__.co_filename,
+                                                                    available_bytes.__code__.co_filename))}})
+        staged = argparse.Namespace(**vars(args))
+        staged.output = trial
+        manifest, pairs, text_bytes, witnesses = prepare(staged, check)
     with contextlib.closing(AuditedLookup(manifest)) as lookup, server(lookup) as httpd:
         thread = threading.Thread(target=httpd.serve_forever, daemon=True)
         thread.start()

@@ -1,3 +1,4 @@
+import json
 import signal
 import sys
 import tempfile
@@ -15,6 +16,70 @@ with patch.object(sys, "path", [str(data), *sys.path]), patch.dict(sys.modules, 
 
 
 class BulkPrefixTests(unittest.TestCase):
+    def test_initial_seed_is_published_only_after_close_and_validation(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        out = root / "trial"
+        seeder = root / "seeder"
+        seeder.write_text(f"#!{sys.executable}\n" + """
+import hashlib, json, pathlib, sys
+seed = pathlib.Path(sys.argv[1])
+(seed / "authority").write_bytes(b"data")
+for n, line in enumerate(sys.stdin, 1):
+    body = json.loads(line)["body"].encode()
+    print(json.dumps(dict(source_id=str(n), source_revision=2*n, body_sha256=hashlib.sha256(body).hexdigest(),
+                          memories=[[str(n)+"/0", 2*n+1]])), flush=True)
+(seed.parent / "closed").write_text(str(n))
+sys.exit(int((pathlib.Path(__file__).parent / "status").read_text()))
+""")
+        seeder.chmod(0o700)
+        args = SimpleNamespace(output=out, corpus=root, baseline=Path(sys.executable), candidate=seeder,
+                               seeder=seeder, auditor=seeder, rows=256, first="baseline", reuse_baseline=None)
+        self.enterContext(patch.object(bulk.argparse.ArgumentParser, "parse_args", return_value=args))
+        self.enterContext(patch.dict(sys.modules, {"pyarrow": arrow}))
+        reader = self.enterContext(patch.object(arrow.parquet, "ParquetFile", create=True))
+        reader.return_value.__enter__.return_value.metadata.num_rows = args.rows
+        self.enterContext(patch.object(bulk, "verify", lambda path, item: None))
+        space = Mock(return_value=40 * 1024**3)
+        self.enterContext(patch.object(bulk, "available_bytes", lambda directory: space(directory)))
+        self.enterContext(patch.object(bulk, "AuditedLookup", side_effect=RuntimeError("after publication")))
+
+        def records(*args):
+            for i in range(256):
+                if i == 1:
+                    with patch.object(bulk.subprocess, "Popen", side_effect=AssertionError("second seeder ran")):
+                        with self.assertRaises(FileExistsError):
+                            bulk.main()
+                if interrupt and i == 1:
+                    signal.getsignal(signal.SIGTERM)(signal.SIGTERM, None)
+                yield dict(body=str(i), partition=f"p{i%partitions}", embedding=[1.0]*1536)
+
+        self.enterContext(patch.object(bulk, "records", records))
+        status = root / "status"
+        interrupt = False
+        for partitions, code, reason in [(8, 1, "incomplete seeding"), (7, 0, "missing partition"),
+                                         (8, 0, "32 GiB")]:
+            status.write_text(str(code))
+            if reason == "32 GiB":
+                space.side_effect = [40 * 1024**3, 40 * 1024**3, 0]
+            with self.assertRaisesRegex(ValueError, reason):
+                bulk.main()
+            self.assertCountEqual(root.iterdir(), [seeder, status])
+        space.side_effect = None
+        interrupt = True
+        with patch.object(bulk, "__name__", "__main__"), self.assertRaises(SystemExit) as stopped:
+            bulk.main()
+        self.assertEqual(stopped.exception.code, 128 + signal.SIGTERM)
+        self.assertCountEqual(root.iterdir(), [seeder, status])
+        interrupt = False
+        with self.assertRaisesRegex(RuntimeError, "after publication"):
+            bulk.main()
+        self.assertEqual((out / "closed").read_text(), "256")
+        self.assertEqual((out / "seed/authority").read_bytes(), b"data")
+        self.assertEqual(json.loads((out / "seed.json").read_text())["rows"], 256)
+        with self.assertRaises(FileExistsError):
+            bulk.main()
+        self.assertCountEqual(root.iterdir(), [seeder, status, out])
+
     def test_incompatible_baseline_never_starts_seeding(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         previous = root / "previous"
@@ -165,3 +230,30 @@ class BulkPrefixTests(unittest.TestCase):
         self.assertCountEqual(root.iterdir(), [seed, target])
         self.assertEqual(list(target.iterdir()), [])
         self.assertEqual((seed / "log").read_bytes(), b"original")
+
+    def test_claim_cleanup_leaves_replaced_marker_alone(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        with bulk.claim_output(root / "trial"):
+            marker, = root.iterdir()
+            marker.unlink()
+            marker.write_text("other")
+        self.assertEqual(marker.read_text(), "other")
+
+    def test_termination_during_handler_restore_keeps_the_complete_copy_and_stops(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        target = root / "data"
+        previous = signal.getsignal(signal.SIGTERM)
+        install = signal.signal
+
+        def restore(signum, handler):
+            if handler is previous:
+                signal.getsignal(signum)(signum, None)
+            return install(signum, handler)
+
+        with patch.object(bulk, "__name__", "__main__"), patch.object(signal, "signal", restore):
+            with self.assertRaises(SystemExit) as stopped:
+                with bulk.staged_directory(target) as (partial, _):
+                    partial.mkdir()
+        self.assertEqual(stopped.exception.code, 128 + signal.SIGTERM)
+        self.assertIs(signal.getsignal(signal.SIGTERM), previous)
+        self.assertEqual(list(root.iterdir()), [target])
