@@ -38,7 +38,7 @@ def offers(client, seconds):
 
 
 async def run_schedule(run_id, seconds, execute, emit, selected=None):
-    """emit must fsync admission before returning; execute performs one logical operation.
+    """emit(*rows) must sync all rows in order before returning; execute runs one operation.
 
     The caller owns immutable source/config/input admission and resource sampling.
     An interrupted continuous interval cannot be resumed into a passing interval.
@@ -116,16 +116,14 @@ async def run_schedule(run_id, seconds, execute, emit, selected=None):
                 due = start + offset
                 await asyncio.sleep(max(0, due - loop.time()))
                 identity = f"{run_id}/client/{client['client']}/request/{ordinal}"
-                await emit(
-                    dict(
-                        event="offered",
-                        identity=identity,
-                        client=client["client"],
-                        kind=client["kind"],
-                        ordinal=ordinal,
-                        due_s=offset,
-                    )
+                request = dict(
+                    identity=identity, client=client["client"], kind=client["kind"], ordinal=ordinal
                 )
+                offer = (dict(event="offered", due_s=offset, **request),)
+                # An in-flight operation may finish or quarantine this client during the sync.
+                if active is not None and not active.done():
+                    await emit(*offer)
+                    offer = ()
                 if active is not None and active.done():
                     active.result()
                 reason = (
@@ -138,17 +136,9 @@ async def run_schedule(run_id, seconds, execute, emit, selected=None):
                     else None
                 )
                 if reason is not None:
-                    await emit(dict(event="not_dispatched", identity=identity, reason=reason))
+                    await emit(*offer, dict(event="not_dispatched", identity=identity, reason=reason))
                     continue
-                await emit(
-                    dict(
-                        event="admitted",
-                        identity=identity,
-                        client=client["client"],
-                        kind=client["kind"],
-                        ordinal=ordinal,
-                    )
-                )
+                await emit(*offer, dict(event="admitted", **request))
                 active = running.create_task(perform(identity, ordinal, due))
         return client["client"]
 

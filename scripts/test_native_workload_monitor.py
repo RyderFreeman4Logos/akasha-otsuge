@@ -168,10 +168,10 @@ class WorkloadMonitor(unittest.IsolatedAsyncioTestCase):
                 snapshots.append(dict(value["counts"]))
             publish(path, value)
 
-        async def offer_during_publish(journal, row):
+        async def offer_during_publish(journal, row, *following):
             if row["event"] == "offered":
                 await publishing.wait()
-            await append(journal, row)
+            await append(journal, row, *following)
             if row["event"] == "offered":
                 # The request counter is committed before this callback runs.
                 loop.call_soon(offered.set)
@@ -247,6 +247,41 @@ class WorkloadMonitor(unittest.IsolatedAsyncioTestCase):
                 await second
         self.assertEqual(committed, [])
         self.assertEqual(list(records(path)), [1])
+
+    async def test_ready_client_syncs_offer_and_admission_once_before_dispatch(self):
+        path = self.root / "requests.jsonl"
+        committed = []
+        journal = runner.Journal(path, on_commit=lambda row: committed.append(row["event"]))
+        self.addCleanup(journal.close)
+        client = dict(client=1, kind="original_write", period_s=1, offset_s=0)
+        sync = runner.os.fsync
+        batches = []
+
+        async def execute(*args):
+            self.assertEqual(committed, ["interval", "offered", "admitted"])
+            return dict(status="success")
+
+        def record(fd):
+            batches.append([r["event"] for r in records(path)][len(committed):])
+            sync(fd)
+
+        with patch.object(runner.os, "fsync", record):
+            await runner.run_schedule("ready", 0.2, execute, journal.append, [client])
+        self.assertEqual(batches, [["interval"], ["offered", "admitted"], ["outcome"], ["drained"]])
+        self.assertEqual(committed, [r["event"] for r in records(path)])
+        self.assertEqual(list(records(path))[3]["outcome"], {"status": "success"})
+
+    async def test_paired_admission_cannot_overflow_or_straddle_a_batch(self):
+        path = self.root / "journal"
+        journal = runner.Journal(path)
+        self.addCleanup(journal.close)
+        with self.assertRaises(JournalError):
+            await journal.append(*range(9))
+        with patch.object(runner.os, "fsync", side_effect=[None, OSError("admission sync")]):
+            with self.assertRaisesRegex(JournalError, "admission sync"):
+                await asyncio.gather(journal.append(*range(7)), journal.append(7, 8))
+        self.assertEqual(journal.sequence, 7)
+        self.assertEqual(list(records(path)), list(range(9)))
 
     async def test_concurrent_records_share_sync_and_commit_before_cancellation(self):
         path = self.root / "journal"
@@ -409,16 +444,16 @@ class WorkloadMonitor(unittest.IsolatedAsyncioTestCase):
     async def test_stalled_preparation_write_stops_dispatch(self):
         append = runner.Journal.append
 
-        async def stall(journal, row):
+        async def stall(journal, row, *following):
             if Path(journal.file.name).name != "preparations.jsonl":
-                return await append(journal, row)
+                return await append(journal, row, *following)
             write = journal.file.write
 
             def partial(data):
                 return write(data[:1]) if not journal.file.tell() else 0
 
             with patch.object(journal.file, "write", partial):
-                await append(journal, row)
+                await append(journal, row, *following)
 
         with patch.object(runner.Journal, "append", stall):
             await self.assert_preparation_failure("original_write")
@@ -559,11 +594,11 @@ class WorkloadMonitor(unittest.IsolatedAsyncioTestCase):
         writing, stopped, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
         append = runner.Journal.append
 
-        async def block_first(journal, row):
+        async def block_first(journal, row, *following):
             if row.get("event") == "sample" and row["number"] == 0:
                 writing.set()
                 await release.wait()
-            await append(journal, row)
+            await append(journal, row, *following)
 
         async def schedule(run_id, seconds, work, emit):
             self.assertEqual([r["number"] for r in records(self.output / "metrics.jsonl")], [-1])
@@ -625,13 +660,13 @@ class WorkloadMonitor(unittest.IsolatedAsyncioTestCase):
                 queued.set()
             return tick(number, elapsed)
 
-        async def partial(journal, row):
+        async def partial(journal, row, *following):
             if row.get("event") == "sample" and row["number"] >= 0:
                 attempts.append(row["number"])
                 journal.file.write(b"{")
                 await asyncio.wait_for(queued.wait(), 3)
                 raise OSError("partial sample")
-            await append(journal, row)
+            await append(journal, row, *following)
 
         with (
             patch.object(runner.Journal, "append", partial),
@@ -668,9 +703,10 @@ class WorkloadMonitor(unittest.IsolatedAsyncioTestCase):
         cutoff = None
         delayed = None
 
-        async def delay_one_admission(journal, row):
+        async def delay_one_admission(journal, row, *following):
             nonlocal cutoff, delayed
-            await append(journal, row)
+            await append(journal, row, *following)
+            row = following[-1] if following else row
             if row.get("event") == "interval":
                 cutoff = row["started_monotonic_s"] + row["duration_s"]
             elif row.get("event") == "admitted" and delayed is None:

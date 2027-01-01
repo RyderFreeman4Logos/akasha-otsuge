@@ -6,9 +6,11 @@ import hashlib
 import json
 import os
 import pathlib
+import stat
 import time
 
 from .ipc import TransportError
+from .journal import finish_write
 from .operations import OperationError
 
 
@@ -26,6 +28,10 @@ def body(identity):
     return prefix + hashlib.shake_256(identity.encode()).hexdigest(2048)[:remaining]
 
 
+def _transcript_identity(info):
+    return info.st_dev, info.st_ino, info.st_size, info.st_ctime_ns, info.st_mtime_ns
+
+
 class NativeWorkload:
     def __init__(self, root, run_id, plan, operations, prepare):
         self.root, self.run_id, self.plan = pathlib.Path(root), run_id, plan
@@ -37,6 +43,7 @@ class NativeWorkload:
             if not plan[kind]:
                 raise ValueError("missing native operation oracle: " + kind)
         self.transcripts = self.root / "transcripts"
+        self.synced_transcripts = {}
         self.transcripts.mkdir(mode=0o700)
         directory = os.open(self.root, os.O_RDONLY | os.O_DIRECTORY)
         try:
@@ -95,19 +102,35 @@ class NativeWorkload:
             )
         )
 
+        # Each client has at most one active request. Earlier offers may have been skipped.
+        previous = self.synced_transcripts.get(client)
+
         def append():
-            fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+            flags = os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW | os.O_NONBLOCK
+            if previous is None:
+                flags |= os.O_CREAT | os.O_EXCL
+            fd = os.open(path, flags, 0o600)
             with os.fdopen(fd, "ab") as out:
+                before = os.fstat(fd)
+                if not stat.S_ISREG(before.st_mode) or (
+                    previous is not None and _transcript_identity(before) != previous
+                ):
+                    raise OperationError("CAPTURE_INPUT_CHANGED")
                 out.write(frame)
                 out.flush()
-                os.fsync(out.fileno())
-            directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
-            try:
-                os.fsync(directory)
-            finally:
-                os.close(directory)
+                os.fsync(fd)
+                if previous is None:
+                    directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+                    try:
+                        os.fsync(directory)
+                    finally:
+                        os.close(directory)
+                after = path.lstat()
+                if not os.path.samestat(before, after) or after.st_size != before.st_size + len(frame):
+                    raise OperationError("CAPTURE_INPUT_CHANGED")
+                return _transcript_identity(after)
 
-        await asyncio.to_thread(append)
+        self.synced_transcripts[client] = await finish_write(asyncio.to_thread(append))
         job = await self.operations.original_write(path, binding, identity)
         duplicate = False
         if ordinal % 10 == 9:
