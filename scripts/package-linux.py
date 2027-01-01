@@ -1,15 +1,18 @@
 #!/usr/bin/env python3
 """Build a native Linux package from this checkout and print its SHA-256."""
 import argparse
+from contextlib import ExitStack, contextmanager
 import gzip
 import hashlib
 import io
 import itertools
 import json
+import os
 from pathlib import Path
 import platform
 import posixpath
 import re
+import signal
 import subprocess
 import tarfile
 import tempfile
@@ -142,6 +145,28 @@ def dependency_notices(compiled, native_builds):
     return notices
 
 
+@contextmanager
+def defer_termination():
+    # A signal must not interrupt link creation, rollback or staging cleanup.
+    stopping = None
+
+    def stop(signum, _frame):
+        nonlocal stopping
+        stopping = signum
+
+    def check():
+        if stopping:
+            raise SystemExit(128 + stopping)
+
+    with ExitStack() as restore:
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            if signal.getsignal(sig) != signal.SIG_IGN:
+                previous = signal.signal(sig, stop)
+                restore.callback(signal.signal, sig, previous)
+        yield check
+    check()  # Keep both files if publication finished before the stop.
+
+
 def package(destination):
     if platform.system() != "Linux":
         raise SystemExit("Run the native package build on Linux.")
@@ -195,13 +220,14 @@ def package(destination):
             metadata, path = entry.split("\t", 1)
             paths[path] = metadata.split()[1]
     destination.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(dir=destination) as tmp:
+    with defer_termination() as check, tempfile.TemporaryDirectory(dir=destination) as tmp:
         staged = Path(tmp) / release.name
         with staged.open("xb") as raw, gzip.GzipFile(filename="", mode="wb", fileobj=raw,
                 mtime=0, compresslevel=6) as gz, tarfile.open(fileobj=gz, mode="w|") as archive:
             with binary.open("rb") as stream:
                 add(archive, f"{prefix}/bin/{name}", stream, binary.stat().st_size, 0o755, stamp)
             for path in sorted(documents):
+                check()
                 content = subprocess.check_output(["git", "show", f"{commit}:{path}"], cwd=ROOT)
                 if path.endswith(".md"):
                     content = package_markdown(content.decode(), path, members, paths,
@@ -209,20 +235,28 @@ def package(destination):
                 mode = 0o755 if path == "examples/notifier-file.py" else 0o644
                 add(archive, f"{prefix}/{path}", io.BytesIO(content), len(content), mode, stamp)
             for path, content in sorted(notices.items()):
+                check()
                 add(archive, f"{prefix}/{path}", io.BytesIO(content), len(content), 0o644, stamp)
             content = (commit + "\n").encode()
             add(archive, f"{prefix}/SOURCE_COMMIT", io.BytesIO(content), len(content), 0o644, stamp)
+        check()
         if output("git", "rev-parse", "HEAD") != commit or output("git", "diff", "HEAD", "--name-only"):
             raise SystemExit("Source changed during the release build.")
         with staged.open("rb") as stream:
             line = f"{hashlib.file_digest(stream, 'sha256').hexdigest()}  {release.name}\n"
         sums = Path(tmp) / checksum.name
         sums.write_text(line)
+        check()
         release.hardlink_to(staged)
         try:
+            check()
             checksum.hardlink_to(sums)
-        except OSError:
-            release.unlink()
+        except (OSError, SystemExit):
+            try:
+                if os.path.samestat(release.lstat(), staged.lstat()):
+                    release.unlink()
+            except FileNotFoundError:
+                pass
             raise
     print(line, end="")
 

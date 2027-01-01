@@ -36,6 +36,10 @@ GitHub Actions runs the same gate in a clean Ubuntu 24.04 checkout. Daemon accep
 installs that release into a temporary prefix, checks its hash, and exercises the
 installed executable's IPC, configuration, jobs, history and receipts. A separate
 kernel UID must pass an accessible control and be denied private paths/IPC.
+Before installation, the temporary volume must have room for the release binary
+and an 8 MiB reserve. On a direct Btrfs mount the check also accounts for
+allocation limits and quotas on the installation subvolume. On OverlayFS it uses
+the space reported by the mounted volume, even when the upper path is hidden.
 The installation check reports success after the test daemon has stopped and
 its temporary installation has been removed. If it cannot confirm process exit
 or directory ownership, inspect the reported path before reclaiming it.
@@ -70,6 +74,11 @@ To package a clean checkout on Linux, run `python3 scripts/package-linux.py targ
 The output directory receives a source-identified native archive and its SHA-256 file.
 The archive includes the executable, operator documentation, configuration example,
 license and source commit. See [Linux binary installation](linux-install.md).
+
+During packaging, Ctrl+C or SIGTERM can take effect after the current archive
+member finishes. The packager removes its staging directory and withdraws its
+own unfinished archive. Once both files are published, it keeps the archive
+and its checksum together. A forced kill can still leave partial output.
 
 For a downloadable candidate, select **CI → Run workflow** in GitHub Actions and
 choose the source branch. After the checks pass, the run publishes an artifact
