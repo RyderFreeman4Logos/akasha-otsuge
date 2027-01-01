@@ -36,7 +36,7 @@ fn pending_key() -> RecordKey {
 
 impl Service {
     fn pending_incidents(&self) -> Result<(Option<u64>, Vec<String>)> {
-        let Some(row) = self.storage.current(&pending_key())? else {
+        let Some(row) = self.storage.current_for_poll(&pending_key())? else {
             return Ok((None, vec![]));
         };
         let ids: Vec<String> = serde_json::from_str(&row.content)?;

@@ -13,6 +13,7 @@ pub(crate) struct ReadState {
     rules: RuleFreePages,
     pub(crate) verified_spans: crate::domain::VerifiedSpans,
     heads: BTreeMap<RecordKey, Revision>,
+    empty_state_heads: Vec<RecordKey>,
     empty_head_range: Option<(RecordKey, RecordKey)>,
     invalidations: u64,
     #[cfg(test)]
@@ -64,6 +65,19 @@ impl ReadState {
         }
     }
 
+    fn remember_empty_state(&mut self, key: &RecordKey, before: u64) {
+        if before != u64::MAX
+            && before == self.invalidations
+            && !self.empty_state_heads.contains(key)
+        {
+            // Two misses cover alternating polls of the active job and incident lists.
+            if self.empty_state_heads.len() == 2 {
+                self.empty_state_heads.remove(0);
+            }
+            self.empty_state_heads.push(key.clone());
+        }
+    }
+
     fn remember_empty_head_range(&mut self, start: &RecordKey, end: &RecordKey, before: u64) {
         if before != u64::MAX && before == self.invalidations {
             self.empty_head_range = Some((start.clone(), end.clone()));
@@ -72,6 +86,7 @@ impl ReadState {
 
     pub(super) fn invalidate(&mut self, key: &RecordKey) {
         self.rules.invalidate(key);
+        self.empty_state_heads.retain(|head| head != key);
         self.invalidations = self.invalidations.saturating_add(1);
         // Head keys sort by kind and byte length before the identifier.
         if let Some((start, end)) = &self.empty_head_range
@@ -454,6 +469,9 @@ impl Storage {
                     return self.poll_revision(&read.0, key, read.head_seq(key)?);
                 };
                 snapshot = None;
+                if state.empty_state_heads.contains(key) {
+                    return Ok(None);
+                }
                 if let Some(row) = state.cached_head(key, None) {
                     return Ok(Some(row));
                 }
@@ -461,7 +479,14 @@ impl Storage {
             };
             // A cold read must not hold up writers. Only cache it if no commit intervened.
             let row = self.current(key)?;
-            self.cache_poll(row.as_ref(), before);
+            if row.is_none()
+                && key.kind == RecordKind::State
+                && let Some((_lease, mut state)) = self.try_poll_state()
+            {
+                state.remember_empty_state(key, before);
+            } else {
+                self.cache_poll(row.as_ref(), before);
+            }
             Ok(row)
         }
     }
@@ -856,11 +881,22 @@ mod tests {
         let before = state.invalidations;
         state.invalidate(&key("b"));
         state.remember_empty_head_range(&start, &end, before);
+        state.remember_empty_state(&start, before);
         assert!(state.empty_head_range.is_none());
+        assert!(state.empty_state_heads.is_empty());
+
+        for id in ["a", "a", "b", "c"] {
+            state.remember_empty_state(&key(id), state.invalidations);
+        }
+        assert_eq!(state.empty_state_heads, [key("b"), key("c")]);
+        state.invalidate(&key("b"));
+        state.invalidate(&key("c"));
 
         state.invalidations = u64::MAX;
         state.remember_empty_head_range(&start, &end, state.invalidations);
+        state.remember_empty_state(&start, state.invalidations);
         assert!(state.empty_head_range.is_none());
+        assert!(state.empty_state_heads.is_empty());
     }
 
     #[test]

@@ -1501,9 +1501,18 @@ mod tests {
     async fn empty_incident_scan_does_not_wait_for_job_admission() {
         use futures::FutureExt;
 
+        use crate::storage::crash_tests::TRANSACTION_BEGINS;
         let (_dir, service, _) = fixture("idle-incidents", "").await;
         let guard = service.admission.lock().await;
-        service.advance_incidents().now_or_never().unwrap().unwrap();
+        let scan = || {
+            assert_eq!(service.active().unwrap(), (None, vec![]));
+            service.advance_incidents().now_or_never().unwrap().unwrap();
+        };
+        scan();
+        TRANSACTION_BEGINS.sync_scope(Default::default(), || {
+            scan();
+            assert_eq!(TRANSACTION_BEGINS.with(std::cell::Cell::get), 0);
+        });
         drop(guard);
         service.storage.close().await.unwrap();
     }

@@ -353,15 +353,26 @@ async fn empty_head_poll_rechecks_busy_reads_and_new_members() -> Result<()> {
         })
     };
 
+    let head = |begins| {
+        TRANSACTION_BEGINS.sync_scope(Default::default(), || {
+            let value = store.current_for_poll(&start).unwrap();
+            assert_eq!(TRANSACTION_BEGINS.with(std::cell::Cell::get), begins);
+            value
+        })
+    };
     {
         let _writer = store.writer.lock().await;
         assert!(poll(None, 1).is_empty());
+        assert!(head(1).is_none());
     }
+    assert!(head(1).is_none());
+    assert!(head(0).is_none());
     assert!(poll(None, 1).is_empty());
     assert!(poll(None, 0).is_empty());
     {
         let _writer = store.writer.lock().await;
         assert!(poll(None, 1).is_empty());
+        assert!(head(1).is_none());
     }
     assert!(poll(Some("c"), 1).is_empty());
     assert_eq!(
@@ -374,10 +385,13 @@ async fn empty_head_poll_rechecks_busy_reads_and_new_members() -> Result<()> {
     // An unresolved WAL intent must bypass even a previously verified empty range.
     store.tree.arm_commit(1)?;
     assert!(poll(None, 1).is_empty());
+    assert!(head(1).is_none());
     store.tree.finish_commit()?;
     store.commit(&request("g")).await?;
     assert!(poll(None, 0).is_empty());
+    assert!(head(0).is_none());
     store.commit(&request("a")).await?;
+    assert_eq!(head(1).unwrap().key, start);
     assert!(poll(Some("c"), 1).is_empty());
     assert_eq!(poll(None, 1), [key("a")]);
     store.commit(&request("d")).await?;
