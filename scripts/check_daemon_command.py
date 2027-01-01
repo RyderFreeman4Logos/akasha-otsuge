@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 import pathlib
+import runpy
 import secrets
 import selectors
 import shutil
@@ -45,7 +46,7 @@ def retire(root, parent_fd, fd, daemons, failure):
 
 
 @contextmanager
-def installed_fixture(root=None):
+def installed_fixture(root=None, *, required_bytes=0):
     alternate_uid = root is None
     if alternate_uid:
         parent = pathlib.Path(tempfile.gettempdir()).resolve(strict=True)
@@ -59,6 +60,15 @@ def installed_fixture(root=None):
         daemons = []
         try:
             fd = scratch.pin_empty(root, parent_fd, files)
+            if required_bytes:
+                free = shutil.disk_usage(root).free
+                # Probe the pinned subvolume. Container installations may not see an overlay's upper path.
+                if scratch.active_mount(fd).fstype == 'btrfs':
+                    helper = pathlib.Path(__file__).resolve().parents[1] / 'spikes/data/scratch_space.py'
+                    available = runpy.run_path(str(helper))['fd_available']
+                    free = min(free, available(fd, pathlib.Path('/proc/self'), root, set()))
+                if free < required_bytes:
+                    raise SystemExit(f'Not enough space to install the candidate on {root}')
             if alternate_uid:
                 os.fchmod(fd, 0o755)  # The alternate UID inherits this cwd.
             yield root, daemons
@@ -228,12 +238,11 @@ def another_uid():
 def main():
     candidate = pathlib.Path(sys.argv[1]).resolve()
     install = '--install' in sys.argv[2:]
-    with installed_fixture() as (root, daemons):
+    # Keep the same closeout reserve as src/storage/disk.rs on the install volume.
+    required = candidate.stat().st_size + 8 * 1024 * 1024 if install else 0
+    with installed_fixture(required_bytes=required) as (root, daemons):
         binary = candidate
         if install:
-            # Keep the same closeout reserve as src/storage/disk.rs on the install volume.
-            if shutil.disk_usage(root).free < candidate.stat().st_size + 8 * 1024 * 1024:
-                raise SystemExit(f'Not enough space to install the candidate on {root}')
             result = command(['cargo', 'install', '--path', '.', '--locked', '--offline',
                               '--root', str(root / 'install')], timeout=600)
             assert result.returncode == 0, result.stderr

@@ -1,10 +1,101 @@
+import hashlib
 import importlib.util
+import json
 from pathlib import Path
+import signal
+import subprocess
+import sys
+import tempfile
 import unittest
+from unittest.mock import patch
 
 spec = importlib.util.spec_from_file_location("package_linux", Path(__file__).with_name("package-linux.py"))
 release = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(release)
+
+
+def package_fixture(directory, stop):
+    """Run real archive creation and publication with a synthetic compiler result."""
+    root = Path(directory)
+    (root / "Cargo.toml").write_text('[package]\nname = "test"\nversion = "1"\n')
+    binary = root / "test"
+    with Path("/proc/self/exe").open("rb") as host:
+        binary.write_bytes(host.read(20))
+
+    def output(*command):
+        if command[:2] == ("cargo", "build"):
+            return json.dumps(dict(reason="compiler-artifact", package_id="test", executable=str(binary),
+                                   target=dict(name="test", kind=["bin"])))
+        if command == (str(binary), "--version"):
+            return "test 1"
+        if command[:2] == ("git", "rev-parse"):
+            return "a" * 40
+        if command[:2] == ("git", "show"):
+            return "1"
+        return ""
+
+    add = release.add
+    link = Path.hardlink_to
+
+    def write(archive, name, *args):
+        add(archive, name, *args)
+        if stop == "write" and name.endswith("/bin/test"):
+            signal.raise_signal(signal.SIGTERM)
+
+    def publish(path, staged):
+        link(path, staged)
+        if path.suffix == ".gz":
+            if stop == "collision":
+                Path(str(path) + ".sha256").write_bytes(b"existing")
+            if stop == "replaced":
+                path.unlink()
+                path.write_bytes(b"replacement")
+            if stop == "interrupt":
+                signal.raise_signal(signal.SIGINT)
+            if stop in ("archive", "replaced", "ignored"):
+                signal.raise_signal(signal.SIGTERM)
+        elif stop == "complete":
+            signal.raise_signal(signal.SIGTERM)
+
+    signal.signal(signal.SIGINT, signal.default_int_handler)
+    signal.signal(signal.SIGTERM, signal.SIG_IGN if stop == "ignored" else signal.SIG_DFL)
+    previous = {sig: signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGTERM)}
+    try:
+        with (patch.object(release, "ROOT", root), patch.object(release, "output", output),
+              patch.object(release, "dependency_notices", return_value={}),
+              patch.object(subprocess, "check_output", return_value=b""),
+              patch.object(release, "add", write), patch.object(Path, "hardlink_to", publish)):
+            release.package(root / "dist")
+    finally:
+        if any(signal.getsignal(sig) != handler for sig, handler in previous.items()):
+            raise AssertionError("package did not restore the signal handler")
+
+
+class PackagePublicationTests(unittest.TestCase):
+    def test_interrupted_publication_and_checksum_collision_preserve_existing_files(self):
+        probe = "import sys; from test_package_linux import package_fixture; package_fixture(*sys.argv[1:])"
+        for stop in ("write", "archive", "interrupt", "replaced", "collision", "complete", "ignored", "success"):
+            with self.subTest(stop=stop), tempfile.TemporaryDirectory() as root:
+                result = subprocess.run([sys.executable, "-B", "-c", probe, root, stop],
+                                        cwd=Path(__file__).parent, capture_output=True, timeout=10)
+                dest = Path(root) / "dist"
+                archive = dest / f"test-1-{'a' * 12}-linux-{release.platform.machine()}.tar.gz"
+                checksum = Path(str(archive) + ".sha256")
+                if stop in ("success", "ignored", "complete"):
+                    self.assertCountEqual(dest.iterdir(), [archive, checksum])
+                    line = f"{hashlib.sha256(archive.read_bytes()).hexdigest()}  {archive.name}\n".encode()
+                    self.assertEqual(checksum.read_bytes(), line)
+                    self.assertEqual(result.stdout, line if stop != "complete" else b"")
+                elif stop == "collision":
+                    self.assertCountEqual(dest.iterdir(), [checksum])
+                    self.assertEqual(checksum.read_bytes(), b"existing")
+                elif stop == "replaced":
+                    self.assertCountEqual(dest.iterdir(), [archive])
+                    self.assertEqual(archive.read_bytes(), b"replacement")
+                else:
+                    self.assertEqual(list(dest.iterdir()), [])
+                code = {"success": 0, "ignored": 0, "collision": 1, "interrupt": 130}.get(stop, 143)
+                self.assertEqual(result.returncode, code, result.stderr)
 
 
 class PackageGuideTests(unittest.TestCase):
