@@ -127,14 +127,19 @@ impl Input {
 
 impl super::RevisionSnapshot {
     pub(crate) fn import_identity(&self) -> Result<Option<ImportIdentity>> {
+        Ok(self.import_boundary()?.map(|(identity, _)| identity))
+    }
+
+    fn import_boundary(&self) -> Result<Option<(ImportIdentity, u64)>> {
         let Some(bytes) = self.0.get(IMPORT)? else {
             return Ok(None);
         };
         let identity: ImportIdentity = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
-        if identity.commit_seq > self.sequence()? || !identity.valid() {
+        let current = self.sequence()?;
+        if identity.commit_seq > current || !identity.valid() {
             return Err(invalid());
         }
-        Ok(Some(identity))
+        Ok(Some((identity, current)))
     }
 }
 
@@ -148,10 +153,12 @@ impl Storage {
     }
 
     pub(crate) fn locally_created(&self, key: &super::RecordKey) -> Result<bool> {
-        match self.import_identity()? {
-            Some(identity) => Ok(self.at(key, identity.commit_seq)?.is_none()),
-            None => Ok(true),
-        }
+        let snapshot = self.revision_snapshot()?;
+        let Some((identity, current)) = snapshot.import_boundary()? else {
+            return Ok(true);
+        };
+        let boundary = super::ReadPoint::new(snapshot.0, current, Some(identity.commit_seq))?;
+        Ok(boundary.get(key)?.is_none())
     }
 
     pub(crate) fn runtime_token(&self, token: &str) -> Result<String> {

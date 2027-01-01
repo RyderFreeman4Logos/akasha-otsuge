@@ -359,6 +359,8 @@ impl RecordKey {
     }
 }
 
+type HeadResult = Result<Option<Revision>>;
+
 impl Storage {
     #[cfg(test)]
     pub(crate) async fn head_hits(&self) -> usize {
@@ -371,28 +373,35 @@ impl Storage {
         self.tree.can_cache_poll().then_some((lease, state))
     }
 
-    fn busy_head(
-        &self,
-        read: &super::RevisionSnapshot,
-        key: &RecordKey,
-    ) -> Result<Option<Revision>> {
-        let seq = read.head_seq(key)?;
+    fn poll_revision(&self, tx: &Transaction, key: &RecordKey, seq: u64) -> HeadResult {
         if seq != 0
             && let Ok(mut state) = self.read_state.try_lock()
             && let Some(row) = state.cached_revision(key, seq)
         {
             return Ok(Some(row));
         }
-        Self::current_in(&read.0, key, seq)
+        Self::current_in(tx, key, seq)
     }
 
-    pub(crate) fn current_for_poll(&self, key: &RecordKey) -> Result<Option<Revision>> {
+    /// Use a single snapshot even if a writer starts or finishes during the scan.
+    pub(crate) fn poll_heads_at(
+        &self,
+        at: Option<u64>,
+    ) -> Result<(u64, impl Fn(&RecordKey) -> HeadResult + '_)> {
+        let point = self.begin_read_point(at)?;
+        Ok((point.at, move |key: &RecordKey| {
+            check_id(&key.id)?;
+            self.poll_revision(&point.tx, key, point.head_seq(key)?)
+        }))
+    }
+
+    pub(crate) fn current_for_poll(&self, key: &RecordKey) -> HeadResult {
         self.poll_heads()(key)
     }
 
     /// Poll a bounded group of heads whose updates the caller excludes for this scan.
     /// Reuse a snapshot only while the writer is busy. Never cache those rows.
-    pub(crate) fn poll_heads(&self) -> impl FnMut(&RecordKey) -> Result<Option<Revision>> + '_ {
+    pub(crate) fn poll_heads(&self) -> impl FnMut(&RecordKey) -> HeadResult + '_ {
         let mut snapshot: Option<super::RevisionSnapshot> = None;
         move |key| {
             let before = {
@@ -401,7 +410,7 @@ impl Storage {
                         Some(read) => read,
                         None => snapshot.insert(self.revision_snapshot()?),
                     };
-                    return self.busy_head(read, key);
+                    return self.poll_revision(&read.0, key, read.head_seq(key)?);
                 };
                 snapshot = None;
                 if let Some(row) = state.cached_head(key, None) {
@@ -526,9 +535,6 @@ impl Storage {
     }
 
     pub(crate) fn read_point(&self, at: u64) -> Result<ReadPoint> {
-        if at > i64::MAX as u64 {
-            return Err(StorageError::new("INVALID_READ_POINT"));
-        }
         self.begin_read_point(Some(at))
     }
 
@@ -537,6 +543,9 @@ impl Storage {
     }
 
     fn begin_read_point(&self, at: Option<u64>) -> Result<ReadPoint> {
+        if at.is_some_and(|seq| seq > i64::MAX as u64) {
+            return Err(StorageError::new("INVALID_READ_POINT"));
+        }
         let tx = self.tree.begin()?;
         let validated_at_seq = sequence(tx.get(SEQUENCE)?)?;
         ReadPoint::new(tx, validated_at_seq, at)
@@ -556,7 +565,7 @@ impl ReadPoint {
         Self::new(tx, seq, None)
     }
 
-    fn new(tx: Transaction, validated_at_seq: u64, at: Option<u64>) -> Result<Self> {
+    pub(super) fn new(tx: Transaction, validated_at_seq: u64, at: Option<u64>) -> Result<Self> {
         let at = at.unwrap_or(validated_at_seq);
         if at > validated_at_seq || at > i64::MAX as u64 {
             return Err(StorageError::new("INVALID_READ_POINT"));
@@ -615,6 +624,10 @@ impl ReadPoint {
     }
 
     fn lookup(&self, key: &RecordKey) -> Result<Option<Revision>> {
+        Storage::current_in(&self.tx, key, self.head_seq(key)?)
+    }
+
+    fn head_seq(&self, key: &RecordKey) -> Result<u64> {
         let head = key.head();
         // The sequence and the head must come from the same transaction.
         let seq = number(if self.at == self.validated_at_seq {
@@ -622,15 +635,10 @@ impl ReadPoint {
         } else {
             self.tx.get_at(head.as_bytes(), self.at + 1)?
         })?;
-        if seq == 0 {
-            return Ok(None);
-        }
         if seq > self.at {
             return Err(StorageError::new("STORAGE_CORRUPT"));
         }
-        read_revision(&self.tx, key, seq)?
-            .map(Some)
-            .ok_or_else(|| StorageError::new("STORAGE_CORRUPT"))
+        Ok(seq)
     }
 }
 

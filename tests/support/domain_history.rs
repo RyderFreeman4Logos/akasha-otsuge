@@ -1053,6 +1053,7 @@ async fn recall_replays_known_format_two_engines_only() {
         .record;
 
     for (revision, known) in [
+        ("76b0cde949584ab6961ca20d1398d71715226a4a", true),
         ("6c9ce307739b9d6eb2e11e0f67448277d4909863", true),
         ("164e86c4fce1b6264a79bcf95c62262bb1367e45", true),
         ("4338a790c8edc56ef5ea1e46157427af4815be3c", true),
