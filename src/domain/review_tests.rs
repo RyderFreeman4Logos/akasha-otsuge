@@ -156,15 +156,25 @@ async fn state_pages_reuse_the_live_grant_head_and_recheck_local_authority() {
         .unwrap()
         .commit_seq;
     assert_eq!(check_busy().await.unwrap(), Ok(local));
-    let page = state(imported).await.unwrap();
-    assert_eq!((page.read_seq, page.validated_at_seq), (imported, local));
-    let hits = store.head_hits().await;
-    assert_eq!(state(imported).await.unwrap(), page);
-    assert_eq!(store.head_hits().await, hits + 1);
-    assert_eq!(get().await.unwrap().data, MemoryState::Absent);
-    assert_eq!(store.head_hits().await, hits + 2);
-    ranked().await.unwrap();
-    assert_eq!(store.head_hits().await, hits + 3);
+    use crate::storage::crash_tests::TRANSACTION_BEGINS;
+    TRANSACTION_BEGINS
+        .scope(Default::default(), async {
+            let count = || TRANSACTION_BEGINS.with(|v| v.replace(0));
+            let page = state(imported).await.unwrap();
+            assert_eq!((page.read_seq, page.validated_at_seq), (imported, local));
+            let hits = store.head_hits().await;
+            let cold = count();
+            assert_eq!(state(imported).await.unwrap(), page);
+            let history = count();
+            assert_eq!(store.head_hits().await, hits + 1);
+            assert_eq!(get().await.unwrap().data, MemoryState::Absent);
+            let current = count();
+            assert_eq!(store.head_hits().await, hits + 2);
+            ranked().await.unwrap();
+            assert_eq!(store.head_hits().await, hits + 3);
+            assert_eq!([cold, history, current, count()], [1; 4]);
+        })
+        .await;
     let unrelated = domain
         .set_read_grant("another", "reader", Some(&scope), None, 1)
         .await
@@ -177,10 +187,17 @@ async fn state_pages_reuse_the_live_grant_head_and_recheck_local_authority() {
         (imported, unrelated)
     );
     assert_eq!(store.head_hits().await, hits + 1);
-    assert_eq!(
-        state(unrelated + 1).await.unwrap_err().code,
-        "INVALID_READ_POINT"
-    );
+    for at in [unrelated + 1, i64::MAX as u64, u64::MAX] {
+        assert_eq!(state(at).await.unwrap_err().code, "INVALID_READ_POINT");
+        assert_eq!(
+            domain
+                .get(&reader, "missing", Some(at))
+                .await
+                .unwrap_err()
+                .code,
+            "INVALID_READ_POINT"
+        );
+    }
     domain
         .set_read_grant("revoke", "operator", None, Some(local), 1)
         .await
@@ -561,7 +578,33 @@ async fn recall_selection_shares_one_snapshot_without_changing_revision_checks()
     };
     draft.selected.remove(0);
     draft.retrieval_mode = RetrievalMode::CurrentState;
-    domain.get(&reader, "memory", None).await.unwrap();
+    TRANSACTION_BEGINS
+        .scope(Default::default(), async {
+            let count = || TRANSACTION_BEGINS.with(|v| v.replace(0));
+            let current = domain.get(&reader, "memory", None).await.unwrap();
+            let now = count();
+            let historical = domain
+                .get(&reader, "memory", Some(draft.read_seq))
+                .await
+                .unwrap();
+            let past = count();
+            assert_eq!(current.data, historical.data);
+            let MemoryState::Active(ref item) = current.data else {
+                panic!("missing adoption")
+            };
+            assert_eq!(item.memory.revision, draft.selected[0]);
+            assert_eq!(
+                domain.get(&reader, "memory", Some(0)).await.unwrap().data,
+                MemoryState::Absent
+            );
+            let zero = count();
+            assert_eq!(
+                domain.get(&reader, "memory", None).await.unwrap().data,
+                current.data
+            );
+            assert_eq!([now, past, zero, count()], [1; 4]);
+        })
+        .await;
     let hits = store.head_hits().await;
     draft.request_id = "older".into();
     assert_eq!(begins(&draft).await, empty);
@@ -596,6 +639,18 @@ async fn recall_selection_shares_one_snapshot_without_changing_revision_checks()
         )
         .await
         .unwrap();
+    // A historical adoption must neither reuse nor replace the cached current adoption.
+    let current = domain.get(&reader, "memory", None).await.unwrap();
+    let old = domain
+        .get(&reader, "memory", Some(draft.read_seq))
+        .await
+        .unwrap();
+    let MemoryState::Active(ref original) = old.data else {
+        panic!("missing original adoption")
+    };
+    assert_eq!(original.memory.revision, draft.selected[0]);
+    assert_ne!(current.data, old.data);
+    assert_eq!(domain.get(&reader, "memory", None).await.unwrap(), current);
     draft.request_id = "superseded".into();
     assert_eq!(error_code(&draft).await, "STALE_RECALL");
     store.close().await.unwrap();
@@ -817,8 +872,8 @@ async fn recall_loads_one_live_grant_per_serialized_operation() {
                         })
                         .await
                         .unwrap();
-                    // One live import check and one snapshot for all three candidates.
-                    assert_eq!(TRANSACTION_BEGINS.with(std::cell::Cell::get), 2);
+                    // The live import check and all three candidates share a snapshot.
+                    assert_eq!(TRANSACTION_BEGINS.with(std::cell::Cell::get), 1);
                 })
                 .await;
             assert_eq!(ranked.len(), 1, "read past the valid prefix");
