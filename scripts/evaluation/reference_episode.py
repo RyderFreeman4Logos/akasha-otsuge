@@ -6,11 +6,22 @@ import subprocess
 from pathlib import Path
 
 from build_reference import BASE, verify_observer
-from reference_suite import canonical, input_only, sha
+from reference_suite import canonical, input_only, sha, validate_revisions
 
 
 class EpisodeUnavailable(ValueError):
     """A registered episode cannot yet be supplied through both equivalent native tools."""
+
+
+def refused_revisions(case, native):
+    """Match every frozen revision exactly once before recording any refusals."""
+    rows = native.get("memories")
+    validate_revisions(case, rows)
+    return [
+        {"id": m["id"], "revision": m["ordinal"], "error": m["error"]}
+        for m in rows
+        if "error" in m
+    ]
 
 
 def withdrawn_revisions(case, native):
@@ -117,11 +128,7 @@ def prepare(task, args, private, result):
     if row["subject_sha256"] != result["registered_input_sha256"]:
         raise ValueError("frozen registered episode hash mismatch")
     native = row["native"]
-    refused = [
-        {"id": m["id"], "revision": m["ordinal"], "error": m["error"]}
-        for m in native["memories"]
-        if "error" in m
-    ]
+    refused = refused_revisions(case, native)
     result["prior_import"] = {
         "archive_sha256": archive_hash,
         "observer_stdout_sha256": native["observer_stdout_sha256"],
@@ -187,11 +194,7 @@ def prepare(task, args, private, result):
         or observed["missing"] != (missing[0] if missing else None)
     ):
         raise EpisodeUnavailable("native scope or capture fence did not match")
-    failures = [
-        {"id": m["id"], "revision": m["ordinal"], "error": m["error"]}
-        for m in observed["memories"]
-        if "error" in m
-    ]
+    failures = refused_revisions(case, observed)
     result["native_import"]["refused_revisions"] = failures
     flags = eligibility(case, observed, failures)
     if flags:

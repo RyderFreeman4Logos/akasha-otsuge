@@ -919,16 +919,17 @@ class PublicResults(unittest.TestCase):
     def test_incomplete_receipts_keep_the_denominator_and_reject_cross_product_reuse(
         self,
     ):
+        task = next(t for t in read_reference()[1] if t["id"] == "V02")
         with tempfile.TemporaryDirectory() as d:
             path = Path(d) / "consult.json"
             self.assertEqual(
                 unfinished(
-                    self.task, "consult", path, BASE, self.profile, self.profile_hash
+                    task, "consult", path, BASE, self.profile, self.profile_hash
                 ),
                 {"driver_status": "MISSING_RECEIPT"},
             )
             raw = {
-                "task_id": "A01",
+                "task_id": task["id"],
                 "strategy": "consult",
                 "attempt_kind": "model_arm",
                 "requested_product_commit": BASE,
@@ -937,19 +938,21 @@ class PublicResults(unittest.TestCase):
                 "native_import": {
                     "compiled_library_commit": BASE,
                     "exit_code": 0,
-                    "refused_revisions": [{"error": "AUTHORITY_DENIED"}],
+                    "refused_revisions": [
+                        {"id": "V02-memory", "revision": 2, "error": "AUTHORITY_DENIED"}
+                    ],
                 },
             }
             path.write_text(json.dumps(raw))
             pending = unfinished(
-                self.task, "consult", path, BASE, self.profile, self.profile_hash
+                task, "consult", path, BASE, self.profile, self.profile_hash
             )
             self.assertEqual(
                 pending["refused_revision_counts"], {"AUTHORITY_DENIED": 1}
             )
             with self.assertRaisesRegex(ValueError, "mixed-product"):
                 unfinished(
-                    self.task,
+                    task,
                     "consult",
                     path,
                     "f" * 40,
@@ -963,6 +966,29 @@ class PublicResults(unittest.TestCase):
                     path,
                     "reference_import.rs",
                 )
+            refused = raw["native_import"]["refused_revisions"][0]
+            for rows in (
+                [refused, refused],
+                [dict(refused, revision=True)],
+                [dict(refused, id="other")],
+                [{"error": "AUTHORITY_DENIED"}],
+                [{"id": "V02-memory", "revision": 1}],
+                [dict(refused, error=[])],
+            ):
+                raw["native_import"]["refused_revisions"] = rows
+                path.write_text(json.dumps(raw))
+                with (
+                    self.subTest(rows=rows),
+                    self.assertRaisesRegex(ValueError, "revision"),
+                ):
+                    unfinished(
+                        task,
+                        "consult",
+                        path,
+                        BASE,
+                        self.profile,
+                        self.profile_hash,
+                    )
 
     def test_private_gap_and_answers_stay_out(self):
         pub = {
