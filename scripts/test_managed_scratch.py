@@ -3,6 +3,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -206,6 +207,48 @@ with allocate(Path(sys.argv[1]), Path(sys.argv[2])) as (payload, release):
                 self.assertEqual(exit_row["code"], 1)
                 self.assertTrue(exit_row["scratch_cleanup"]["removed"])
                 self.assertFalse(payload.exists())
+
+    def test_service_stop_records_failure_and_releases_scratch_without_xattrs(self):
+        from spikes import measure
+        previous = signal.getsignal(signal.SIGTERM)
+
+        def request_stop(*_):
+            handler = signal.getsignal(signal.SIGTERM)
+            self.assertIsNot(handler, previous)
+            handler(signal.SIGTERM, None)
+            return 1
+
+        for stage in ("startup", "running"):
+            receipt = self.base / (stage + ".jsonl")
+            with self.subTest(stage=stage), self.dedicated_group(), \
+                    patch.dict(os.environ, AKASHA_MEASURE_SCRATCH_MIN_BYTES="1"), \
+                    patch.object(sys, "argv", ["measure", str(receipt), "worker"]), \
+                    patch.object(os, "setxattr", side_effect=OSError(errno.EOPNOTSUPP, "no xattrs")), \
+                    patch.object(measure, "available_bytes", side_effect=[1, 1] if stage == "running" else request_stop), \
+                    patch.object(measure, "executable_event", return_value={"event": "executable"}), \
+                    patch.object(measure.time, "sleep", side_effect=request_stop), \
+                    patch.object(measure.subprocess, "Popen") as spawn, \
+                    patch.object(scratch, "live_members", return_value=[]), \
+                    patch.object(scratch, "guard_consumers", return_value=set()):
+                child = spawn.return_value
+                child.poll.return_value = None
+                child.wait.side_effect = lambda **kw: setattr(child.poll, "return_value", 0)
+                with self.assertRaises(SystemExit) as stopped:
+                    measure.main()
+                self.assertIs(signal.getsignal(signal.SIGTERM), previous)
+                self.assertEqual(stopped.exception.code, 1)
+                if stage == "startup":
+                    spawn.assert_not_called()
+                else:
+                    child.terminate.assert_called_once()
+                    child.wait.assert_called_once_with(timeout=5)
+                rows = list(map(json.loads, receipt.read_text().splitlines()))
+                self.assertEqual(rows[-2]["event"], "native_exit")
+                self.assertEqual(rows[-2]["native_code"], None if stage == "startup" else 0)
+                self.assertEqual(rows[-2]["observer_error"], "SIGTERM")
+                self.assertTrue(rows[-1]["scratch_cleanup"]["removed"])
+                self.assertFalse(Path(rows[0]["native_environment"]["TMPDIR"]).exists())
+                self.assertFalse(any((self.root / "leases").iterdir()))
 
     def test_failed_observation_reaps_worker_and_records_failure_before_cleanup(self):
         from spikes import measure

@@ -76,6 +76,30 @@ async function exchange(defaults, event, signal, runner = false) {
   });
 }
 
+// The daemon returns portable argv. Pin only decision follow-ups to the same
+// installation as pi-call, keeping the original arguments for exact retries.
+function routeDecisionCommands(defaults, action, data) {
+  for (const field of ['resume_command', 'replay_command']) {
+    const argv = data[field];
+    if (!Array.isArray(argv) || argv[0] !== 'akasha-otsuge' || !argv.every(arg => typeof arg === 'string')) continue;
+    const [, command, verb, id] = argv;
+    const correction = action === 'correct' && command === 'decision' && verb === 'correct'
+      && id === data.invocation_id && argv[4] === data.memory_id
+      && argv[5] === '--revision' && argv[7] === '--claim'
+      && (argv.length === 11 || (argv.length === 13 && ['--qualifiers','--grill-group'].includes(argv[9]))
+        || (argv.length === 15 && argv[9] === '--qualifiers' && argv[11] === '--grill-group'))
+      && argv.at(-2) === '--idempotency-key' && argv.at(-1) === data.patch_id;
+    const resume = field === 'resume_command' && (
+      (action === 'grillme' && command === 'grill' && verb === 'answers' && argv.length === 4 && id === data.job_id)
+      || (action === 'recall' && command === 'decision' && verb === 'result' && argv.length === 4 && id === data.job_id)
+      || (action === 'correct' && command === 'job' && verb === 'show' && argv.length === 4 && id === data.sync_job_id)
+      || (action === 'correct' && command === 'index' && verb === 'sync' && argv.length === 5
+        && id === '--idempotency-key' && data.sync_recovery === 'new_index_sync')
+    );
+    if (correction || resume) data[field] = [defaults.akasha_binary, '--socket', defaults.socket, ...argv.slice(1)];
+  }
+}
+
 function registerCaller(pi, getAgentDir, defaults, parameters, decisionParameters) {
   let registration, dirty = false;
   function identity(ctx) {
@@ -134,6 +158,7 @@ function registerCaller(pi, getAgentDir, defaults, parameters, decisionParameter
         const token = await registered(native, signal);
         const data = await exchange(defaults, {op, registration:token,
           call:{...native, turn_id:matches[0], tool_call_id:toolCallId}, ...(op === 'consult' ? {args} : op === 'decision' ? {action:args} : {})}, signal);
+        if (op === 'decision') routeDecisionCommands(defaults, args.action, data);
         result = {schema_version:1, data};
       } catch (error) { result = {schema_version:1, error:{code:code(error)}}; }
       return {content:[{type:'text', text:JSON.stringify(result)}], details:{}};
