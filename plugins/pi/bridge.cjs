@@ -92,7 +92,7 @@ function routeDecisionCommands(defaults, action, data) {
     const resume = field === 'resume_command' && (
       ((action === 'grillme' || action === 'answers') && command === 'grill' && verb === 'answers' && argv.length === 4 && id === data.job_id)
       || (action === 'recall' && command === 'decision' && verb === 'result' && argv.length === 4 && id === data.job_id)
-      || (action === 'correct' && command === 'job' && verb === 'show' && argv.length === 4 && id === data.sync_job_id)
+      || ((action === 'correct' || action === 'choose') && command === 'job' && verb === 'show' && argv.length === 4 && id === data.sync_job_id)
       || (action === 'correct' && command === 'index' && verb === 'sync' && argv.length === 5
         && id === '--idempotency-key' && data.sync_recovery === 'new_index_sync')
     );

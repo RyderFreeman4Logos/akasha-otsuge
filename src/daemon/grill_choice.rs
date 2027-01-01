@@ -324,12 +324,67 @@ impl Service {
     }
 
     pub(in crate::daemon) async fn record_grill_choice(
-        &self,
+        self: &Arc<Self>,
         choice: Choice,
         id: String,
         caller: Option<(&str, &str)>,
     ) -> Result<Value> {
+        let guard = self.admission.lock().await;
+        let saved = self.commit_grill_choice(&choice, id, caller).await?;
+        let memory = &saved.revision.key.id;
+        let revision = saved.revision.commit_seq;
+        let mut receipt =
+            json!({"memory_id":memory,"revision":revision,"authority":saved.record.authority});
+        if saved.record.authority != Authority::DelegatedApproved
+            || saved.record.lifecycle != Lifecycle::Active
+        {
+            return Ok(receipt);
+        }
+        let sync = format!("grill-sync/{memory}/{revision}");
+        // Replaying a superseded choice can recover an existing job, never start a new one.
+        if Domain::new(&self.storage)
+            .active(memory)?
+            .is_none_or(|v| v.revision.commit_seq != revision)
+            && self.storage.current(&job_key(&sync))?.is_none()
+        {
+            return Ok(receipt);
+        }
+        drop(guard);
+        let queued = self
+            .submit_retrieval(sync.clone(), crate::retrieval::Request::Sync)
+            .await;
         let _guard = self.admission.lock().await;
+        let (_, job) = self.correction_job(&choice.job_id)?;
+        if let Some((invocation, start)) = caller {
+            self.check_grill_turn(
+                invocation,
+                start,
+                job.grill_plan.as_ref().ok_or(Error("JOB_CORRUPT"))?,
+            )
+            .await?;
+        }
+        // Report the stable job ID. Its live state belongs to job show.
+        match queued {
+            Ok(job)
+                if job["retrieval_target_seq"]
+                    .as_u64()
+                    .is_some_and(|seq| seq >= revision) =>
+            {
+                receipt["sync_job_id"] = json!(sync);
+                receipt["resume_command"] = json!(["akasha-otsuge", "job", "show", sync]);
+            }
+            Ok(_) => receipt["sync_error"] = json!("INDEX_TARGET_STALE"),
+            Err(error) => receipt["sync_error"] = json!(error.0),
+        }
+        Ok(receipt)
+    }
+
+    async fn commit_grill_choice(
+        &self,
+        choice: &Choice,
+        id: String,
+        caller: Option<(&str, &str)>,
+    ) -> Result<crate::domain::MemoryView> {
         if !ipc::identifier(&id) || choice.reason.trim().is_empty() || choice.reason.len() > 4096 {
             return Err(Error("INVALID_REQUEST"));
         }
@@ -360,9 +415,9 @@ impl Service {
         let binding = match caller {
             Some((invocation, _)) => format!(
                 "grill-choice/{}",
-                hash(&serde_json::to_vec(&(invocation, &choice))?)
+                hash(&serde_json::to_vec(&(invocation, choice))?)
             ),
-            None => format!("grill-choice/{}", hash(&serde_json::to_vec(&choice)?)),
+            None => format!("grill-choice/{}", hash(&serde_json::to_vec(choice)?)),
         };
         if let Some(receipt) = self.storage.receipt(&id)? {
             let saved = domain
@@ -371,9 +426,7 @@ impl Service {
             if saved.record.provenance.binding != binding {
                 return Err(Error("IDEMPOTENCY_CONFLICT"));
             }
-            return Ok(
-                json!({"memory_id":memory_id,"revision":receipt.commit_seq,"authority":saved.record.authority}),
-            );
+            return Ok(saved);
         }
         let candidates = job
             .result
@@ -461,9 +514,7 @@ impl Service {
             .revision(&memory_id, receipt.commit_seq)?
             .ok_or(Error("DOMAIN_CORRUPT"))?;
         self.wake_jobs();
-        Ok(
-            json!({"memory_id":memory_id,"revision":receipt.commit_seq,"authority":saved.record.authority}),
-        )
+        Ok(saved)
     }
 }
 
