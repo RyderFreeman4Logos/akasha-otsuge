@@ -171,11 +171,14 @@ impl<'a> Capture<'a> {
         config: u64,
     ) -> Result<EventView> {
         let (metadata, payload) = validate(draft, raw, config)?;
-        self.ingest_validated(binding, metadata, payload, ingress, advance, config)
-            .await
+        let reference = self
+            .publish_validated(binding, metadata, payload, ingress, advance, config)
+            .await?;
+        self.current_event(binding, &reference)?
+            .ok_or_else(|| error("CAPTURE_CORRUPT"))
     }
 
-    async fn ingest_validated(
+    async fn publish_validated(
         &self,
         binding: &CaptureBinding,
         metadata: EventDraft,
@@ -183,7 +186,7 @@ impl<'a> Capture<'a> {
         ingress: &Ingress,
         advance: Option<&Advance>,
         config: u64,
-    ) -> Result<EventView> {
+    ) -> Result<EventRef> {
         ingress.check_scope(&binding.scope)?;
         if let Some(a) = advance {
             validate_advance(binding, a)?;
@@ -272,8 +275,7 @@ impl<'a> Capture<'a> {
             .await?;
         #[cfg(test)]
         crate::storage::crash_tests::checkpoint("capture-published");
-        self.current_event(binding, &reference)?
-            .ok_or_else(|| error("CAPTURE_CORRUPT"))
+        Ok(reference)
     }
 
     async fn stage_event(

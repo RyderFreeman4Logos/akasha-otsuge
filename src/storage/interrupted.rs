@@ -15,7 +15,7 @@ use super::{StorageError, hash, layout};
 const INTENT: &str = ".pending-wal";
 const BLOCK: usize = 32 * 1024;
 
-pub(super) fn latest(root: &Path) -> io::Result<(usize, File)> {
+pub(super) fn latest(root: &Path) -> io::Result<(usize, File, Metadata)> {
     let dir = root.join("kv/wal");
     if !fs::symlink_metadata(&dir)?.is_dir() {
         return Err(io::ErrorKind::InvalidData.into());
@@ -40,7 +40,7 @@ pub(super) fn latest(root: &Path) -> io::Result<(usize, File)> {
     if !meta.is_file() || meta.nlink() != 1 || meta.uid() != rustix::process::geteuid().as_raw() {
         return Err(io::ErrorKind::InvalidData.into());
     }
-    Ok((id, file))
+    Ok((id, file, meta))
 }
 
 fn witness(id: usize, wal: &Metadata, offset: u64) -> io::Result<String> {
@@ -60,8 +60,7 @@ pub(super) struct Intent {
 
 impl Intent {
     pub(super) fn arm(&mut self, root: &Path, seq: u64) -> io::Result<()> {
-        let (id, wal) = latest(root)?;
-        let meta = wal.metadata()?;
+        let (id, _wal, meta) = latest(root)?;
         let proof = witness(id, &meta, meta.len())?;
         // One private inode per open writer. A short write can be overwritten
         // on retry, and a late cleanup cannot unlink a successor's marker.
@@ -159,8 +158,7 @@ pub(super) fn recover(root: &Path, failure: &StorageError) -> super::Result<bool
     }
     let mut intent = [0; 64];
     marker.read_exact_at(&mut intent, 0)?;
-    let (id, wal) = latest(root)?;
-    let meta = wal.metadata()?;
+    let (id, wal, meta) = latest(root)?;
     let start = *offset as u64;
     // All supported native revisions rotate after successful replay, even
     // if the opener does not know about our marker. Never repair older logs.
