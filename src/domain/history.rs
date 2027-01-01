@@ -664,14 +664,8 @@ impl Domain<'_> {
                 if active_count == 0 && examined > 0 {
                     empty.record(&query, after, &keys[examined - 1].0.id);
                 }
-                // A byte-limited page validated an extra member outside the retained prefix.
-                if rule_prefix
-                    && examined > 0
-                    && examined == keys.len().min(budget.limit)
-                    && active_count == examined
-                    && items.is_empty()
-                {
-                    rules.record(prefix, page_budget, &keys[..examined], next.is_some());
+                if rule_prefix && examined > 0 && active_count == examined && items.is_empty() {
+                    rules.record(prefix, page_budget, &keys, examined);
                 }
                 if remember_members {
                     members.record(&query, after, &active, next);
