@@ -65,6 +65,7 @@ mod tests {
 
     thread_local! {
         pub(super) static PATH_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        pub(super) static JOB_ORIGINS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     }
 
     pub(super) struct Fixture(pub(super) PathBuf);
@@ -2404,10 +2405,12 @@ mod tests {
         use crate::storage::crash_tests::AUTHORITY_PROBES;
         let probes = AUTHORITY_PROBES.get();
         let before = PATH_LOOKUPS.get();
+        let origins = JOB_ORIGINS.get();
         service
             .submit("capture".into(), binding.clone(), path)
             .await
             .unwrap();
+        assert_eq!(JOB_ORIGINS.get(), origins);
         assert!(service.claim("capture", 0).await.unwrap());
         let (reached, ready) = tokio::sync::oneshot::channel();
         let (resume, release) = tokio::sync::oneshot::channel();
@@ -3021,6 +3024,8 @@ pub(super) fn owner_scope() -> Scope {
 
 impl Service {
     fn require_local_job(&self, id: &str) -> Result<()> {
+        #[cfg(test)]
+        tests::JOB_ORIGINS.set(tests::JOB_ORIGINS.get() + 1);
         if !self.storage.locally_created(&job_key(id))? {
             return Err(Error("IMPORTED_RUNTIME_AUTHORITY"));
         }
@@ -3274,17 +3279,19 @@ impl Service {
             if !ipc::identifier(&id) {
                 return Err(Error("INVALID_REQUEST"));
             }
-            service.require_local_job(&id)?;
-            // Resolving the transcript and live roots can block the single IPC thread.
-            let path = if let Some(path) = path {
+            // Check the import boundary before resolving any capture path. Both can block.
+            let resolve = move |service: &Service| {
+                service.require_local_job(&id)?;
+                let path = path.map(|p| service.allowed_path(&p)).transpose()?;
+                Ok::<_, Error>((id, path))
+            };
+            let (id, path) = if binding.is_some() {
                 let resolver = service.clone();
-                Some(
-                    tokio::task::spawn_blocking(move || resolver.allowed_path(&path))
-                        .await
-                        .map_err(|_| Error("JOB_ERROR"))??,
-                )
+                tokio::task::spawn_blocking(move || resolve(&resolver))
+                    .await
+                    .map_err(|_| Error("JOB_ERROR"))??
             } else {
-                None
+                resolve(&service)?
             };
             if let Some(binding) = &binding {
                 binding.binding()?;

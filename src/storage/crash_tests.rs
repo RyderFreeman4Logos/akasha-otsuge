@@ -781,6 +781,14 @@ fn commit_replaces_legacy_counter_history_and_preserves_active_readers() {
 }
 
 #[test]
+fn default_budget_batches_more_writes_without_growing_the_cache_or_ssts() {
+    assert_eq!(tree_sizes_mib(511), (8, 32, 8));
+    assert_eq!(tree_sizes_mib(512), (16, 32, 8));
+    assert_eq!(tree_sizes_mib(2047), (16, 32, 8));
+    assert_eq!(tree_sizes_mib(2048), (64, 128, 64));
+}
+
+#[test]
 fn inline_revision_drops_unused_compression_capacity() {
     let mut change = request("inline").changes.remove(0);
     change.content = "\0".repeat(MAX_RECORD_CONTENT_BYTES);

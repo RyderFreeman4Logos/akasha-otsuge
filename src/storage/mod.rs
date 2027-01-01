@@ -176,6 +176,15 @@ fn head_cache_mib(budget_mib: u32) -> usize {
     if budget_mib >= 2048 { 16 } else { 2 }
 }
 
+fn tree_sizes_mib(budget_mib: u32) -> (usize, usize, usize) {
+    match budget_mib {
+        2048.. => (64, 128, 64),
+        // Retained buffers count toward the limit. Batch more writes before merging into L1.
+        512.. => (16, 32, 8),
+        _ => (8, 32, 8),
+    }
+}
+
 fn valid_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= 256
 }
@@ -424,12 +433,9 @@ impl Storage {
     }
 
     fn open_tree(config: &ResolvedConfig, root: &import_publish::Root) -> Result<Arc<PinnedTree>> {
-        let (memtable, cache, sst) = if config.config().runtime.memory_budget_mib >= 2048 {
-            (64, 128, 64)
-        } else {
-            (8, 32, 8)
-        };
-        let reserved = head_cache_mib(config.config().runtime.memory_budget_mib) + 1;
+        let budget = config.config().runtime.memory_budget_mib;
+        let (memtable, cache, sst) = tree_sizes_mib(budget);
+        let reserved = head_cache_mib(budget) + 1;
         let options = Options::new()
             .with_path(root.path().join("kv"))
             .with_max_memtable_size(memtable * MIB)

@@ -43,9 +43,17 @@ store. Legacy SQLite is neither a writable backend nor a daemon state store.
 
 `storage::Storage` is a library consumed by the following product modules.
 `open(&ResolvedConfig)` uses `paths.data_dir/authority`, containing `format.json`
-and the native `kv/` directory. Configuration owns the resource profile. Budgets
-below 2048 MiB use 8/32/8 MiB memtable/cache/SST settings; larger budgets use
-64/128/64 MiB. Both use a two-memtable stall threshold, 8 KiB value-log
+and the native `kv/` directory. The memory budget sets the storage profile.
+
+| Daemon budget (MiB) | Memtable (MiB) | Read cache (MiB) | Target SST (MiB) |
+| --- | ---: | ---: | ---: |
+| Below 512 | 8 | 32 | 8 |
+| 512–2047 | 16 | 32 | 8 |
+| 2048 | 64 | 128 | 64 |
+
+The default profile batches more writes before flushing to reduce repeated
+level merges. Each active or queued memtable can retain more memory.
+All profiles use a two-memtable stall threshold, 8 KiB value-log
 threshold, 16 MiB value-log segments, full value-log checksums, Zstd compression,
 unlimited native version retention and absolute-consistency WAL recovery.
 The [storage ADR][source-storage-decision] records the original 256-byte cutoff.
