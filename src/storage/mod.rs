@@ -170,6 +170,7 @@ pub const FORMAT_VERSION: u8 = 2;
 pub(crate) const EVIDENCE_BATCH: usize = 4;
 pub(crate) const MAX_RECORD_CONTENT_BYTES: usize = 128 * 1024;
 const MIB: usize = 1024 * 1024;
+const VLOG_THRESHOLD: usize = 8192;
 
 fn head_cache_mib(budget_mib: u32) -> usize {
     if budget_mib >= 2048 { 16 } else { 2 }
@@ -267,7 +268,13 @@ impl Change {
             &self.content,
             hash(self.content.as_bytes()),
         ))?;
-        Ok(zstd::bulk::compress(&bytes, 1)?)
+        let mut encoded = zstd::bulk::compress(&bytes, 1)?;
+        // Inline values keep this allocation until flush. Leave space for the
+        // engine's two-byte header and eight-byte version timestamp.
+        if encoded.len() <= VLOG_THRESHOLD && encoded.capacity() > 2 * encoded.len() {
+            encoded.shrink_to(encoded.len() + 10);
+        }
+        Ok(encoded)
     }
 }
 
@@ -431,7 +438,7 @@ impl Storage {
             .with_target_file_size((sst * MIB) as u64)
             .with_compression_per_level(vec![CompressionType::ZstdCompression])
             .with_enable_vlog(true)
-            .with_vlog_value_threshold(8192)
+            .with_vlog_value_threshold(VLOG_THRESHOLD)
             .with_vlog_max_file_size((16 * MIB) as u64)
             .with_vlog_checksum_verification(VLogChecksumLevel::Full)
             .with_memtable_stall_threshold(2)
@@ -797,7 +804,7 @@ impl Storage {
     }
 
     pub fn sequence(&self) -> Result<u64> {
-        sequence(self.tree.begin()?.get(SEQUENCE)?)
+        Ok(self.tree.begin_with_sequence()?.1)
     }
 
     pub fn receipt(&self, request_id: &str) -> Result<Option<CommitReceipt>> {

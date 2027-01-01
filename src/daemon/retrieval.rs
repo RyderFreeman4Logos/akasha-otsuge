@@ -272,8 +272,8 @@ impl Service {
             let acquire = async {
                 let builder = self.index_builder.lock().await;
                 let slot = self.native_index_slot(id, workflow).await?;
-                self.storage
-                    .check_index_space(&config.resolved().config().paths.data_dir)?;
+                self.check_index_space(&config).await?;
+                self.authorize_index_work(id, workflow)?;
                 Ok::<_, Error>((builder, slot))
             };
             Some(tokio::select! {
@@ -463,8 +463,8 @@ impl Service {
                     return Err(Error("WORKFLOW_TIMEOUT"));
                 }
             }
-            self.storage
-                .check_index_space(&config.resolved().config().paths.data_dir)?;
+            self.check_index_space(config).await?;
+            self.authorize_index_work(id, workflow)?;
             let (mut progress, window) = index
                 .sync_window(
                     &self.storage,
@@ -1268,6 +1268,43 @@ mod tests {
             assert_eq!(visits, expected_visits);
         }
         service.close(Ok(())).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn index_space_probes_run_off_the_ipc_thread() -> Result<()> {
+        use crate::storage::crash_tests::AUTHORITY_PROBES;
+
+        let (_fixture, service, _) = fixture("index-space-worker", "").await;
+        let probes = AUTHORITY_PROBES.get();
+        let id = "index-space";
+        service
+            .submit_retrieval(id.into(), RetrievalRequest::Sync)
+            .await?;
+        assert!(service.claim(id, 0).await?);
+        let target = service.job(id)?.1.retrieval_target_seq.unwrap();
+        // Catch up first so only the async boundaries probe space, not SyncMode callbacks.
+        let workflow = Deadline::start(
+            crate::config::deadline::Layer::Workflow,
+            Duration::from_secs(30),
+            None,
+        )?;
+        let index = service.retrieval_index(id, &workflow).await?;
+        let progress = index
+            .sync_batch(
+                &service.storage,
+                target,
+                service.config.pin().generation(),
+                &|| Ok(()),
+            )
+            .await?;
+        assert!(progress.lexical_watermark >= target);
+        drop(index);
+        service.clone().execute_job(id.into()).await?;
+        let job = service.job(id)?.1;
+        assert_eq!(job.state, "succeeded", "{:?}", job.error);
+        service.close(Ok(())).await?;
+        assert_eq!(AUTHORITY_PROBES.get(), probes);
+        Ok(())
     }
 
     #[tokio::test]

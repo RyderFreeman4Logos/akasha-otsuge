@@ -2031,6 +2031,42 @@ mod tests {
         service.storage.close().await.unwrap();
     }
 
+    async fn stop_during_space_probe<T>(
+        fixture: &Fixture,
+        service: &Arc<Service>,
+        operation: impl Future<Output = T>,
+    ) -> T {
+        let gate = crate::storage::crash_tests::native_open::Gate::new(
+            &fixture.0.join("data/authority/kv"),
+        );
+        let (entered, ready) = tokio::sync::oneshot::channel();
+        let (resume, done) = std::sync::mpsc::channel();
+        let observer = tokio::task::spawn_blocking(move || {
+            gate.reached.recv_timeout(Duration::from_secs(5)).unwrap();
+            entered.send(()).unwrap();
+            let stopped = done.recv_timeout(Duration::from_secs(5));
+            drop(gate);
+            stopped
+        });
+        let (result, ()) = tokio::join!(operation, async {
+            ready.await.unwrap();
+            service.dispatch("stop", Command::Stop).await.unwrap();
+            let _ = resume.send(());
+        });
+        observer.await.unwrap().unwrap();
+        result
+    }
+
+    #[tokio::test]
+    async fn stop_during_index_space_probe_prevents_admission() {
+        let (fixture, service, _) = fixture("stop-index-probe", "").await;
+        let submit = service.submit_retrieval("waiting".into(), crate::retrieval::Request::Sync);
+        let result = stop_during_space_probe(&fixture, &service, submit).await;
+        assert_eq!(result.unwrap_err().0, "RESOURCE_BUSY");
+        assert_eq!(service.job("waiting").err().unwrap().0, "JOB_NOT_FOUND");
+        service.storage.close().await.unwrap();
+    }
+
     #[tokio::test]
     async fn stop_during_capture_space_probe_preserves_last_attempt() {
         let (fixture, service, binding) = fixture("stop-probe", "").await;
@@ -2045,24 +2081,8 @@ mod tests {
             .await
             .unwrap();
         let before = service.job("waiting").unwrap().0;
-        let gate = crate::storage::crash_tests::native_open::Gate::new(
-            &fixture.0.join("data/authority/kv"),
-        );
-        let (entered, ready) = tokio::sync::oneshot::channel();
-        let (resume, done) = std::sync::mpsc::channel();
-        let observer = tokio::task::spawn_blocking(move || {
-            gate.reached.recv_timeout(Duration::from_secs(5)).unwrap();
-            entered.send(()).unwrap();
-            let stopped = done.recv_timeout(Duration::from_secs(5));
-            drop(gate);
-            stopped
-        });
-        let (claimed, ()) = tokio::join!(service.claim("waiting", 0), async {
-            ready.await.unwrap();
-            service.dispatch("stop", Command::Stop).await.unwrap();
-            let _ = resume.send(());
-        });
-        observer.await.unwrap().unwrap();
+        let claimed =
+            stop_during_space_probe(&fixture, &service, service.claim("waiting", 0)).await;
         assert!(!claimed.unwrap());
         let (revision, job) = service.job("waiting").unwrap();
         assert_eq!(revision, before);
@@ -3212,6 +3232,15 @@ impl Service {
             .map_err(Into::into)
     }
 
+    async fn check_index_space(&self, config: &crate::config::Snapshot<()>) -> Result<()> {
+        let storage = self.storage.clone();
+        let data_dir = config.resolved().config().paths.data_dir.clone();
+        tokio::task::spawn_blocking(move || storage.check_index_space(&data_dir))
+            .await
+            .map_err(|_| Error("JOB_ERROR"))?
+            .map_err(Into::into)
+    }
+
     pub(super) async fn submit(
         self: &Arc<Self>,
         id: String,
@@ -3352,9 +3381,11 @@ impl Service {
                 retrieval_plan,
                 Some(crate::retrieval::Request::Sync | crate::retrieval::Request::Rebuild)
             ) {
-                service
-                    .storage
-                    .check_index_space(&snapshot.resolved().config().paths.data_dir)?;
+                service.check_index_space(&snapshot).await?;
+                // Stop can arrive without taking admission while the probe is pending.
+                if service.stopping.load(std::sync::atomic::Ordering::Acquire) {
+                    return Err(Error("RESOURCE_BUSY"));
+                }
                 Some(service.storage.sequence()?)
             } else {
                 None

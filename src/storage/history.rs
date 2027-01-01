@@ -566,8 +566,7 @@ impl Storage {
         if at.is_some_and(|seq| seq > i64::MAX as u64) {
             return Err(StorageError::new("INVALID_READ_POINT"));
         }
-        let tx = self.tree.begin()?;
-        let validated_at_seq = sequence(tx.get(SEQUENCE)?)?;
+        let (tx, validated_at_seq) = self.tree.begin_with_sequence()?;
         ReadPoint::new(tx, validated_at_seq, at)
     }
 }
