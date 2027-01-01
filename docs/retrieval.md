@@ -139,7 +139,9 @@ point and page budget. It retains at most 64 membership keys per scope
 for up to 16 scopes. A memory or adoption write invalidates pages that
 include that member. A scope membership write clears the affected page.
 A rule outside its current validity window still counts as a rule for
-this check. Byte-limited pages are read again. Historical state listing
+this check. If the byte limit stops the scan, the cache also tracks the
+first member that did not fit. A change to that member can move the page
+boundary. The cursor stays on the last member that fit. Historical state listing
 always returns the actual records. As with other cached reads, damage can go undetected
 until the next physical read.
 

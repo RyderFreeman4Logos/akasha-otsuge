@@ -196,6 +196,7 @@ pub(crate) struct RuleFreePages {
 struct RuleFreePage {
     budget: (usize, usize),
     keys: Vec<String>,
+    examined: usize,
     more: bool,
 }
 
@@ -232,9 +233,9 @@ impl RuleFreePages {
             .get(prefix)
             .filter(|page| page.budget == budget)?;
         Some((
-            page.keys.len(),
+            page.examined,
             if page.more {
-                page.keys.last().map(String::as_str)
+                Some(page.keys.get(..page.examined)?.last()?.as_str())
             } else {
                 None
             },
@@ -246,14 +247,27 @@ impl RuleFreePages {
         prefix: String,
         budget: (usize, usize),
         keys: &[(RecordKey, bool)],
-        more: bool,
+        examined: usize,
     ) {
         if self.pages.len() >= 16 && !self.pages.contains_key(&prefix) {
             self.pages.pop_first();
         }
-        let keys = keys.iter().map(|(key, _)| key.id.clone()).collect();
-        self.pages
-            .insert(prefix, RuleFreePage { budget, keys, more });
+        let more = examined < keys.len();
+        // Watch the first member that exceeded the byte budget without advancing past it.
+        let keys = keys
+            .iter()
+            .take((examined + 1).min(budget.0))
+            .map(|(key, _)| key.id.clone())
+            .collect();
+        self.pages.insert(
+            prefix,
+            RuleFreePage {
+                budget,
+                keys,
+                examined,
+                more,
+            },
+        );
     }
 }
 
@@ -883,9 +897,15 @@ mod tests {
         for i in 0..17 {
             let prefix = format!("scope/{i:02}/");
             let id = format!("{prefix}{}", crate::storage::hash(i.to_string().as_bytes()));
-            state.rules.record(prefix, budget, &[(key(id), true)], true);
+            state.rules.record(
+                prefix,
+                budget,
+                &[(key(id), true), (key("next".into()), true)],
+                1,
+            );
         }
         assert_eq!(state.rules.pages.len(), 16);
+        assert!(state.rules.pages.values().all(|page| page.keys.len() == 1));
         let prefix = "scope/16/";
         let digest = crate::storage::hash(b"16");
         let last = format!("{prefix}{digest}");
@@ -904,6 +924,20 @@ mod tests {
         });
         assert!(state.rules.page("scope/14/", budget).is_none());
         assert!(state.rules.page("scope/13/", budget).is_some());
+
+        let budget = (64, 2048);
+        let boundary = format!("{prefix}{}", crate::storage::hash(b"overflow"));
+        let keys = [(key(last.clone()), true), (key(boundary), true)];
+        state.rules.record(prefix.into(), budget, &keys, 1);
+        assert_eq!(
+            state.rules.page(prefix, budget),
+            Some((1, Some(last.as_str())))
+        );
+        state.invalidate(&RecordKey {
+            kind: RecordKind::Memory,
+            id: "overflow".into(),
+        });
+        assert!(state.rules.page(prefix, budget).is_none());
     }
 
     #[test]

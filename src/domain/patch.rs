@@ -86,21 +86,23 @@ impl Domain<'_> {
     ) -> Result<MemoryView> {
         self.storage
             .serialized_read(|| {
-                self.permission(context, None)?;
+                let permission = self.read_permission(context)?;
                 if !id(memory) {
                     return Err(error("INVALID_MEMORY"));
                 }
-                let memory = self
-                    .memory(memory)?
-                    .ok_or_else(|| error("MEMORY_NOT_FOUND"))?;
-                self.permission(context, Some(&memory.record.draft.scope))?;
-                Ok(memory)
+                permission
+                    .check_memory(self.memory(memory)?)?
+                    .ok_or_else(|| error("MEMORY_NOT_FOUND"))
             })
             .await
     }
 
-    fn patch_audit(&self, context: &ReadContext, request: &str) -> Result<PatchAudit> {
-        self.permission(context, None)?;
+    fn patch_audit(
+        &self,
+        context: &ReadContext,
+        permission: &history::ReadPermission,
+        request: &str,
+    ) -> Result<PatchAudit> {
         let stored = self
             .storage
             .current(&key(request)?)?
@@ -109,7 +111,7 @@ impl Domain<'_> {
         if audit.schema_version != 1 || audit.principal != context.principal {
             return Err(error("READ_DENIED"));
         }
-        self.permission(context, Some(&audit.patch.scope))?;
+        permission.check(Some(&audit.patch.scope))?;
         Ok(audit)
     }
 
@@ -120,7 +122,8 @@ impl Domain<'_> {
     ) -> Result<(MemoryPatch, String)> {
         self.storage
             .serialized_read(|| {
-                let audit = self.patch_audit(context, request)?;
+                let permission = self.read_permission(context)?;
+                let audit = self.patch_audit(context, &permission, request)?;
                 if !self.storage.locally_created(&key(request)?)?
                     || audit.provenance.origin != Origin::MemoryEdit
                     || audit.provenance.actor != Actor::Agent("external-editor".into())
@@ -138,7 +141,11 @@ impl Domain<'_> {
         request: &str,
     ) -> Result<serde_json::Value> {
         self.storage
-            .serialized_read(|| Ok(serde_json::to_value(self.patch_audit(context, request)?)?))
+            .serialized_read(|| {
+                let permission = self.read_permission(context)?;
+                let audit = self.patch_audit(context, &permission, request)?;
+                Ok(serde_json::to_value(audit)?)
+            })
             .await
     }
 
@@ -153,7 +160,8 @@ impl Domain<'_> {
     ) -> Result<CommitReceipt> {
         self.storage
             .commit_or_reuse(|| {
-                self.permission(context, Some(&patch.scope))?;
+                let permission = self.read_permission(context)?;
+                permission.check(Some(&patch.scope))?;
                 patch.validate()?;
                 let audit_key = key(request)?;
                 let digest = |provenance: &Provenance| -> Result<String> {
@@ -167,7 +175,7 @@ impl Domain<'_> {
                     if !receipt.revisions.iter().any(|r| r.key == audit_key) {
                         return Err(error("IDEMPOTENCY_CONFLICT"));
                     }
-                    let audit = self.patch_audit(context, request)?;
+                    let audit = self.patch_audit(context, &permission, request)?;
                     let mut requested = ingress.provenance.clone();
                     // Only a retry may reproduce the old generic CLI provenance.
                     let key = hash(request.as_bytes());
@@ -191,14 +199,14 @@ impl Domain<'_> {
                 }
                 for span in &patch.evidence {
                     let source = self.span(span)?;
-                    self.permission(context, Some(&source.payload.scope))?;
+                    permission.check(Some(&source.payload.scope))?;
                 }
                 let mut changes = Vec::new();
                 for edit in &patch.changes {
                     let old = self
                         .memory(&edit.memory_id)?
                         .ok_or_else(|| error("MEMORY_NOT_FOUND"))?;
-                    self.permission(context, Some(&old.record.draft.scope))?;
+                    permission.check(Some(&old.record.draft.scope))?;
                     if old.revision.commit_seq != edit.expected_revision {
                         return Err(error("REVISION_CONFLICT"));
                     }
@@ -206,8 +214,12 @@ impl Domain<'_> {
                         return Err(error("SCOPE_DENIED"));
                     }
                     for span in &edit.draft.source_spans {
+                        // Exact evidence spans were checked under this same writer lease.
+                        if patch.evidence.contains(span) {
+                            continue;
+                        }
                         let source = self.span(span)?;
-                        self.permission(context, Some(&source.payload.scope))?;
+                        permission.check(Some(&source.payload.scope))?;
                     }
                     let write = MemoryWrite {
                         request_id: request.into(),

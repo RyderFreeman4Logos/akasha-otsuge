@@ -411,6 +411,55 @@ async fn rule_prefix_rechecks_grants_versions_and_time_without_skipping_state() 
 }
 
 #[tokio::test]
+async fn rule_free_page_reuses_the_byte_limited_prefix_without_claiming_completion() {
+    use history::SCOPE_VISITS;
+    let root = std::env::temp_dir().join(format!("akasha-rule-bytes-{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    let _fixture = Fixture(root.clone());
+    let store = Storage::open(&config(&root)).await.unwrap();
+    seed(&store).await;
+    let domain = Domain::new(&store);
+    let reader = context();
+    let ingress = Ingress::tool("compiler", "controlled-fixture", scope()).unwrap();
+    let automatic = Policy {
+        mode: ReviewMode::Automatic,
+        ..policy()
+    };
+    let mut draft = domain.memory("memory").unwrap().unwrap().record.draft;
+    draft.claim = "x".repeat(24 * 1024);
+    for i in 0..12 {
+        let write = MemoryWrite {
+            request_id: format!("propose-{i}"),
+            memory_id: format!("fact-{i}"),
+            expected_revision: None,
+            draft: draft.clone(),
+        };
+        domain.propose(&write, &ingress, &automatic).await.unwrap();
+    }
+    let scan = async || {
+        SCOPE_VISITS
+            .scope(std::cell::Cell::new(0), async {
+                let at = store.sequence().unwrap();
+                let rules = domain
+                    .applicable_rules(&reader, &scope(), at, 0, 100)
+                    .await
+                    .unwrap();
+                assert_eq!(rules, (vec![], false));
+                SCOPE_VISITS.with(std::cell::Cell::get)
+            })
+            .await
+    };
+    assert!((2..12).contains(&scan().await));
+    assert_eq!(scan().await, 0);
+    domain
+        .set_read_grant("other", "other", Some(&scope()), None, 1)
+        .await
+        .unwrap();
+    assert_eq!(scan().await, 0);
+    store.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn recall_selection_shares_one_snapshot_without_changing_revision_checks() {
     use crate::storage::crash_tests::TRANSACTION_BEGINS;
     let root = std::env::temp_dir().join(format!("akasha-selection-{}", std::process::id()));
@@ -653,6 +702,96 @@ async fn recall_selection_shares_one_snapshot_without_changing_revision_checks()
     assert_eq!(domain.get(&reader, "memory", None).await.unwrap(), current);
     draft.request_id = "superseded".into();
     assert_eq!(error_code(&draft).await, "STALE_RECALL");
+    store.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn patch_reads_one_live_grant_and_reuses_only_matching_evidence() {
+    use history::GRANT_READS;
+    use std::cell::Cell;
+
+    async fn reads<T>(spans: usize, operation: impl Future<Output = T>) -> T {
+        let measured = async {
+            let result = operation.await;
+            let counts = (GRANT_READS.with(Cell::get), SPAN_READS.with(Cell::get));
+            assert_eq!(counts, (1, spans));
+            result
+        };
+        GRANT_READS
+            .scope(Cell::new(0), SPAN_READS.scope(Cell::new(0), measured))
+            .await
+    }
+
+    let root = std::env::temp_dir().join(format!("akasha-patch-reads-{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    let _fixture = Fixture(root.clone());
+    let store = Storage::open(&config(&root)).await.unwrap();
+    seed(&store).await;
+    let domain = Domain::new(&store);
+    let reader = context();
+    let policy = policy();
+    let ingress = Ingress::agent(
+        "external-editor",
+        "fixture-edit",
+        scope(),
+        Origin::MemoryEdit,
+        Generator {
+            runner: "fixture".into(),
+            model: "controlled".into(),
+            prompt_version: "v1".into(),
+        },
+    )
+    .unwrap();
+    let memory = domain.memory("memory").unwrap().unwrap();
+    let mut draft = memory.record.draft;
+    draft.claim = "The controlled build passed on Linux".into();
+    let patch = MemoryPatch {
+        scope: scope(),
+        evidence: draft.source_spans.clone(),
+        changes: vec![MemoryEdit {
+            memory_id: "memory".into(),
+            expected_revision: memory.revision.commit_seq,
+            draft,
+        }],
+        reason: "Narrow the claim".into(),
+        expires_at_ms: 2,
+    };
+    let apply = || domain.apply_patch(&reader, "edit", &patch, &ingress, &policy, 1);
+    // The evidence check and proposal preparation each read the shared span once.
+    let receipt = reads(2, apply()).await.unwrap();
+    assert_eq!(reads(0, apply()).await.unwrap(), receipt);
+    assert_eq!(store.sequence().unwrap(), receipt.commit_seq);
+    reads(0, domain.export_memory(&reader, "memory"))
+        .await
+        .unwrap();
+    reads(0, domain.show_patch(&reader, "edit")).await.unwrap();
+    let (_, binding) = reads(0, domain.local_edit(&reader, "edit")).await.unwrap();
+    assert_eq!(binding, "fixture-edit");
+
+    // Identical bytes from another user's source still require permission.
+    let mut extra = patch.evidence[0].clone();
+    let mut source = domain.span(&extra).unwrap().payload;
+    source.event_id = "other".into();
+    source.scope.user = "other".into();
+    let tool = Ingress::tool("compiler", "fixture", source.scope.clone()).unwrap();
+    let saved = domain
+        .record_source("other-source", &source, &tool, 1)
+        .await
+        .unwrap();
+    extra.event_id = source.event_id;
+    extra.revision = saved.commit_seq;
+    let mut denied = patch.clone();
+    denied.changes[0].expected_revision = receipt.commit_seq;
+    denied.changes[0].draft.source_spans.push(extra);
+    let attempt = domain.apply_patch(&reader, "denied", &denied, &ingress, &policy, 1);
+    assert_eq!(reads(2, attempt).await.unwrap_err().code, "READ_DENIED");
+    assert_eq!(store.sequence().unwrap(), saved.commit_seq);
+
+    domain
+        .change_local_reader("revoke", "operator", None, 1)
+        .await
+        .unwrap();
+    assert_eq!(reads(0, apply()).await.unwrap_err().code, "READ_DENIED");
     store.close().await.unwrap();
 }
 
