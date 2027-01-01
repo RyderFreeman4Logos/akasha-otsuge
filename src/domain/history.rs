@@ -228,19 +228,28 @@ impl Domain<'_> {
     }
 
     pub(super) fn read_permission(&self, context: &ReadContext) -> Result<ReadPermission> {
-        self.read_permission_with(context, |key| self.storage.current_for_poll(key))
+        self.read_permission_with(context, None)
     }
 
     fn read_permission_with(
         &self,
         context: &ReadContext,
-        current: impl FnOnce(&RecordKey) -> Result<Option<Revision>>,
+        read: Option<&mut crate::storage::CurrentRead<'_>>,
     ) -> Result<ReadPermission> {
         #[cfg(test)]
         let _ = GRANT_READS.try_with(|n| n.set(n.get() + 1));
-        let revision =
-            current(&grant_key(&context.principal))?.ok_or_else(|| error("READ_DENIED"))?;
-        if !self.storage.locally_written(revision.commit_seq)? {
+        let key = grant_key(&context.principal);
+        let (row, snapshot) = match read {
+            Some(read) => (read.live_head(&key)?, None),
+            None => self.storage.poll_with_snapshot(&key)?,
+        };
+        let revision = row.ok_or_else(|| error("READ_DENIED"))?;
+        // When a writer is busy, check the import boundary in the grant's own snapshot.
+        let snapshot = match snapshot {
+            Some(read) => read,
+            None => self.storage.revision_snapshot()?,
+        };
+        if !snapshot.locally_written(revision.commit_seq)? {
             return Err(error("READ_DENIED"));
         }
         let grant: ReadGrant = serde_json::from_str(&revision.content)?;
@@ -377,12 +386,12 @@ impl Domain<'_> {
         &self,
         context: &ReadContext,
         memory: &str,
-        current: impl FnOnce(&RecordKey) -> Result<Option<Revision>>,
+        read: Option<&mut crate::storage::CurrentRead<'_>>,
     ) -> Result<ReadPermission> {
         if !id(memory) {
             return Err(error("INVALID_MEMORY"));
         }
-        self.read_permission_with(context, current)
+        self.read_permission_with(context, read)
     }
 
     pub(super) fn granted_memory(
@@ -401,8 +410,7 @@ impl Domain<'_> {
     ) -> Result<ReadResult<MemoryState>> {
         self.storage
             .read_current(|mut read| {
-                let permission =
-                    self.memory_permission(context, memory, |key| read.live_head(key))?;
+                let permission = self.memory_permission(context, memory, Some(&mut read))?;
                 self.get_locked(&mut read, &permission, memory, at)
             })
             .await
@@ -466,8 +474,7 @@ impl Domain<'_> {
             let stop = self
                 .storage
                 .read_current(|mut read| {
-                    let permission =
-                        self.memory_permission(context, &first.0, |key| read.live_head(key))?;
+                    let permission = self.memory_permission(context, &first.0, Some(&mut read))?;
                     for (memory, revision) in std::iter::once(first).chain(&mut ranked).take(8) {
                         if !id(&memory) {
                             return Err(error("INVALID_MEMORY"));
@@ -554,7 +561,7 @@ impl Domain<'_> {
         self.storage
             .read_current(|mut read| {
                 // Reuse only the live revision under the writer lease, never a permission.
-                self.read_permission_with(context, |key| read.live_head(key))?
+                self.read_permission_with(context, Some(&mut read))?
                     .check(Some(scope))?;
                 let point = self.storage.read_point(at)?;
                 let (empty, members, rules) = read.state_ranges();
@@ -677,7 +684,7 @@ impl Domain<'_> {
         let scopes = self
             .storage
             .read_current(|mut read| {
-                let permission = self.read_permission_with(context, |key| read.live_head(key))?;
+                let permission = self.read_permission_with(context, Some(&mut read))?;
                 permission.check(Some(scope))?;
                 let mut scopes = vec![scope.clone()];
                 for mask in 1..8 {
@@ -833,8 +840,7 @@ impl Domain<'_> {
         }
         self.storage
             .serialized_read(|| {
-                let permission = self
-                    .memory_permission(context, memory, |key| self.storage.current_for_poll(key))?;
+                let permission = self.memory_permission(context, memory, None)?;
                 let current = self.granted_memory(&permission, memory)?;
                 let seqs = self.storage.revision_seqs(
                     &memory_key(memory),

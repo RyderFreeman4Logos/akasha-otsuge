@@ -458,37 +458,53 @@ impl Storage {
     /// Poll a bounded group of heads whose updates the caller excludes for this scan.
     /// Reuse a snapshot only while the writer is busy. Never cache those rows.
     pub(crate) fn poll_heads(&self) -> impl FnMut(&RecordKey) -> HeadResult + '_ {
-        let mut snapshot: Option<super::RevisionSnapshot> = None;
-        move |key| {
-            let before = {
-                let Some((_lease, mut state)) = self.try_poll_state() else {
-                    let read = match &mut snapshot {
-                        Some(read) => read,
-                        None => snapshot.insert(self.revision_snapshot()?),
-                    };
-                    return self.poll_revision(&read.0, key, read.head_seq(key)?);
+        let mut snapshot = None;
+        move |key| self.poll_head(key, &mut snapshot)
+    }
+
+    /// Never carry the snapshot of an earlier poll into a new permission check.
+    pub(crate) fn poll_with_snapshot(
+        &self,
+        key: &RecordKey,
+    ) -> Result<(Option<Revision>, Option<super::RevisionSnapshot>)> {
+        let mut snapshot = None;
+        let row = self.poll_head(key, &mut snapshot)?;
+        Ok((row, snapshot))
+    }
+
+    fn poll_head(
+        &self,
+        key: &RecordKey,
+        snapshot: &mut Option<super::RevisionSnapshot>,
+    ) -> HeadResult {
+        let before = {
+            let Some((_lease, mut state)) = self.try_poll_state() else {
+                let read = match snapshot {
+                    Some(read) => read,
+                    None => snapshot.insert(self.revision_snapshot()?),
                 };
-                snapshot = None;
-                if state.empty_state_heads.contains(key) {
-                    return Ok(None);
-                }
-                if let Some(row) = state.cached_head(key, None) {
-                    return Ok(Some(row));
-                }
-                state.invalidations
+                return self.poll_revision(&read.0, key, read.head_seq(key)?);
             };
-            // A cold read must not hold up writers. Only cache it if no commit intervened.
-            let row = self.current(key)?;
-            if row.is_none()
-                && key.kind == RecordKind::State
-                && let Some((_lease, mut state)) = self.try_poll_state()
-            {
-                state.remember_empty_state(key, before);
-            } else {
-                self.cache_poll(row.as_ref(), before);
+            *snapshot = None;
+            if state.empty_state_heads.contains(key) {
+                return Ok(None);
             }
-            Ok(row)
+            if let Some(row) = state.cached_head(key, None) {
+                return Ok(Some(row));
+            }
+            state.invalidations
+        };
+        // A cold read must not hold up writers. Only cache it if no commit intervened.
+        let row = self.current(key)?;
+        if row.is_none()
+            && key.kind == RecordKind::State
+            && let Some((_lease, mut state)) = self.try_poll_state()
+        {
+            state.remember_empty_state(key, before);
+        } else {
+            self.cache_poll(row.as_ref(), before);
         }
+        Ok(row)
     }
 
     pub(crate) async fn read_current<T>(
