@@ -169,7 +169,9 @@ pub(crate) fn replay_segments_sync(
 					&mut memtables,
 				)?;
 			}
-			memtables.push((current_memtable, false, seg.id));
+			if !current_memtable.is_empty() {
+				memtables.push((current_memtable, false, seg.id));
+			}
 		}
 		Ok((max_seq, memtables, total_batches, segments_processed))
 	}

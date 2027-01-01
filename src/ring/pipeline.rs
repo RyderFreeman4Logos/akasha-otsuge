@@ -2256,7 +2256,16 @@ mod encode_values_tests {
 				.unwrap();
 		}
 		assert_eq!(batch.size, rebuilt.size);
-		assert_eq!(batch.memtable_size_estimate(), rebuilt.memtable_size_estimate());
+		// Cloning into the reference batch discards spare capacity.
+		let spare: usize = batch
+			.entries
+			.iter()
+			.map(|e| {
+				e.key.capacity() - e.key.len()
+					+ e.value.as_ref().map_or(0, |v| v.capacity() - v.len())
+			})
+			.sum();
+		assert_eq!(batch.memtable_size_estimate(), rebuilt.memtable_size_estimate() + spare as u64);
 		tree.core.is_closed.store(true, Ordering::SeqCst);
 	}
 

@@ -1402,11 +1402,13 @@ async fn a_stale_subset_is_re_appended_as_one_group() {
 	within(async {
 		let dir = TempDir::new("wal_rotation").unwrap();
 		let path = dir.path().to_path_buf();
-		let tree = Arc::new(open(&path, ROTATING));
+		// Include the retained keys and values so the 34 commits span exactly two tables.
+		let max_mt = ROTATING + 2 * 1024;
+		let tree = Arc::new(open(&path, max_mt));
 		// The segments stay on disk: nothing flushes the memtable that rotates.
 		stop_background_tasks(&tree).await;
 
-		let prefill = shape_pairs(&[Small; 10], ROTATING, 0);
+		let prefill = shape_pairs(&[Small; 10], max_mt, 0);
 		for (k, v) in &prefill {
 			let mut txn = tree.begin().unwrap();
 			txn.set_durability(Durability::Immediate);
@@ -1416,7 +1418,7 @@ async fn a_stale_subset_is_re_appended_as_one_group() {
 		let first = active_wal(&tree);
 		let groups = observe_groups(&tree);
 
-		let group = shape_pairs(&[Small; 24], ROTATING, 1000);
+		let group = shape_pairs(&[Small; 24], max_mt, 1000);
 		let results = commit_group(
 			&tree,
 			Durability::Immediate,
@@ -1455,7 +1457,7 @@ async fn a_stale_subset_is_re_appended_as_one_group() {
 		let missing = crash_by_drop_and_recover(
 			Arc::try_unwrap(tree).ok().expect("the writers are done"),
 			&path,
-			ROTATING,
+			max_mt,
 			&everything,
 		);
 		assert!(missing.is_empty(), "lost on drop without close: {missing:?}");

@@ -1635,8 +1635,8 @@ impl Core {
 
 	/// Replays WAL with configurable corruption handling.
 	///
-	/// Creates one memtable per WAL segment. Flushes all but the last memtable
-	/// to SST via the provided callback. Returns the last memtable as active.
+	/// Flushes recovered memtables to SST in WAL order. The final segment can
+	/// remain active only if it fits in a single ordinary memtable.
 	///
 	/// Every replay of a tree (open and restore) goes through here with the context of the tree.
 	///
@@ -1843,21 +1843,18 @@ impl Core {
 			}
 		}
 
-		// Return the last memtable as the active one — unless it's an oversized
-		// memtable that `replay_wal` allocated specifically to absorb a single batch
-		// that exceeded `arena_size` on its own (see the `ArenaFull` handling there).
-		// Such a memtable must never become the live active memtable: its capacity has
-		// nothing to do with `opts.max_memtable_size`, so it would silently blow
-		// through the configured memory bound for however long it stays active. Flush
-		// it immediately like the other recovered memtables instead.
+		// An oversized recovery memtable cannot become active under the live memory limit.
+		// Keeping the tail of a split segment active would pin its WAL number and flush
+		// the same prefix again on every reopen. Finish that segment while recovering.
+		let split_tail = memtable_count > 1
+			&& memtables[memtable_count - 2].2 == memtables[memtable_count - 1].2;
 		let (last_memtable, oversized, last_wal_number) = memtables.into_iter().last().unwrap();
-		if oversized {
+		if oversized || split_tail {
 			tracing::debug!(
-				"Recovery: last memtable (wal={}) is oversized (arena_capacity={} != {}), \
-				flushing instead of activating",
+				"Recovery: flushing last memtable (wal={}, oversized={}, split={})",
 				last_wal_number,
-				last_memtable.arena_capacity(),
-				arena_size
+				oversized,
+				split_tail
 			);
 			if !last_memtable.is_empty() {
 				flush_memtable(last_memtable, last_wal_number, false)?;

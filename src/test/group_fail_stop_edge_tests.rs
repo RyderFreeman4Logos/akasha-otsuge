@@ -355,6 +355,10 @@ async fn a_batch_the_memtable_took_part_of_stops_the_database() {
 			loop {
 				{
 					let active = tree.core.inner.active_memtable.read().unwrap();
+					// Force a physical arena failure even though the normal payload
+					// budget would rotate this memtable first.
+					active.omit_payload_charge_for_estimate_drift();
+					assert_eq!(tree.core.inner.immutable_count(), 0, "{what}: early rotation");
 					if active.arena_capacity() - active.size() < room {
 						break;
 					}
@@ -2013,6 +2017,17 @@ fn non_empty_segments(dir: &Path) -> Vec<u64> {
 	found
 }
 
+// Keep the ten recovered rows, three acknowledgments and first four group entries
+// together, including their buffers, but force a rotation within the full group.
+const RECOVERED_MEMTABLE: usize = SMALL + 1024;
+
+fn recovered_opts(path: &Path) -> Options {
+	Options {
+		max_memtable_size: RECOVERED_MEMTABLE,
+		..opts(path)
+	}
+}
+
 /// Opens a copy of the crash image `live` in `into`, and checks the state recovery leaves, which
 /// every scenario below starts from: the rows of the crashed segments are in the active memtable,
 /// which is tagged with the segment recovery continues in, and that segment is empty.
@@ -2020,7 +2035,7 @@ async fn recovered_tree(live: &Path, into: &Path, rows: &Entries) -> Arc<Tree> {
 	copy_dir(live, into);
 	let crashed = non_empty_segments(into);
 	assert!(!crashed.is_empty(), "the crash image holds records");
-	let tree = open(opts(into)).await;
+	let tree = open(recovered_opts(into)).await;
 	let inner = &tree.core.inner;
 	let active = inner.wal.read().get_active_log_number();
 	let memtable = Arc::clone(&inner.active_memtable.read().unwrap());
@@ -2061,7 +2076,7 @@ enum OnRecovered {
 
 impl OnRecovered {
 	fn group(self) -> Entries {
-		let big = |key: &str| (key.to_string(), vec![NEW; SMALL + 1000]);
+		let big = |key: &str| (key.to_string(), vec![NEW; RECOVERED_MEMTABLE + 1000]);
 		let small = |i: usize| (format!("group{i}"), vec![NEW; 40]);
 		match self {
 			OnRecovered::Reappend | OnRecovered::FlushThenReappend => group(),
@@ -2096,7 +2111,7 @@ async fn a_group_fails_on_a_recovered_tree(scenario: OnRecovered) {
 	let images = TempDir::new("group_fail_stop_images").unwrap();
 
 	// Commits that are acknowledged, and a crash.
-	let crashed = open(opts(first.path())).await;
+	let crashed = open(recovered_opts(first.path())).await;
 	for result in commit_group(&crashed, &base(), Durability::Immediate).await {
 		result.unwrap();
 	}
@@ -2160,12 +2175,12 @@ async fn a_group_fails_on_a_recovered_tree(scenario: OnRecovered) {
 	let second = images.path().join("second");
 	copy_dir(&live, &second);
 	crash(&tree);
-	let again = open(opts(&second)).await;
+	let again = open(recovered_opts(&second)).await;
 	assert_eq!(scan(&again), expected, "{what}: the image of the recovered tree");
 	crash(&again);
 
 	// The tree recovered from it is not stopped, and what it acknowledges survives a crash.
-	let third = open(opts(&second)).await;
+	let third = open(recovered_opts(&second)).await;
 	commit_one(Arc::clone(&third), "after".into(), vec![b'z'; 40], Durability::Immediate)
 		.await
 		.unwrap();
@@ -2174,16 +2189,15 @@ async fn a_group_fails_on_a_recovered_tree(scenario: OnRecovered) {
 	let fourth = images.path().join("fourth");
 	copy_dir(&second, &fourth);
 	crash(&third);
-	let last = open(opts(&fourth)).await;
+	let last = open(recovered_opts(&fourth)).await;
 	assert_eq!(scan(&last), expected, "{what}: the image of the tree recovered twice");
 	crash(&last);
 }
 
 /// A segment that holds more than one memtable of records, as one does while a group is applied
 /// across a rotation and its rest is not logged again yet, is replayed into several memtables.
-/// Recovery writes all but the last to tables. It must not record the segment as flushed then:
-/// the records of the last one are in no table, and a crash before it is flushed would lose them
-/// from a group that recovery has just shown whole.
+/// Recovery must retain the segment until its last table is durable. Every subsequent
+/// recovery must see the whole group.
 #[test(tokio::test)]
 async fn a_segment_larger_than_a_memtable_is_replayed_whole_by_every_recovery() {
 	for durability in [Durability::Immediate, Durability::Eventual] {

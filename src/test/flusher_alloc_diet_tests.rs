@@ -917,15 +917,16 @@ fn overflowing_value_len(first: &Batch, key_len: usize) -> usize {
 	let fresh = MemTable::new(SMALL_MEMTABLE);
 	let used = MemTable::new(SMALL_MEMTABLE);
 	used.add(first).unwrap();
-	let largest_fitting_fresh = (0..=SMALL_MEMTABLE)
-		.rev()
-		.find(|vlen| fresh.can_fit(max_entry_bytes(key_len, *vlen)))
-		.expect("some batch fits an empty memtable");
+	// The second batch retains its value in the new table. Use the first length
+	// that forces rotation so the third batch still fits next to it.
+	let first_overflow = (0..=SMALL_MEMTABLE)
+		.find(|vlen| !used.can_fit(max_entry_bytes(key_len, *vlen)))
+		.expect("some batch overflows the used memtable");
 	assert!(
-		!used.can_fit(max_entry_bytes(key_len, largest_fitting_fresh)),
+		fresh.can_fit(max_entry_bytes(key_len, first_overflow)),
 		"the first batch leaves less room than an empty memtable has"
 	);
-	largest_fitting_fresh
+	first_overflow
 }
 
 /// A batch that does not fit what is left of the memtable stops the apply after batches that were
@@ -939,7 +940,7 @@ async fn a_batch_that_overflows_the_memtable_in_the_middle_of_a_group_is_applied
 	let capacity = tree.core.inner.active_memtable.read().unwrap().arena_capacity();
 	assert!(capacity >= SMALL_MEMTABLE, "the arena is as big as the memtable size");
 
-	let first_ops = vec![Op::Set(b"first".to_vec(), vec![0xA1; 10], 1)];
+	let first_ops = vec![Op::Set(b"first".to_vec(), vec![0xA1; 100], 1)];
 	let key = b"second".to_vec();
 	// What the group logs is encoded, so what is probed is too.
 	let first = copied_batch(&raw_batch(&first_ops, 0, 1));
@@ -1029,11 +1030,13 @@ async fn a_value_log_group_is_sized_after_its_values_are_replaced_by_pointers() 
 		for i in 0..10 {
 			// Below and above the threshold, and one of each in a batch.
 			group.push(vec![
-				Op::Set(format!("s{i:02}a").into_bytes(), value(i, 90), 1),
+				Op::Set(format!("s{i:02}a").into_bytes(), value(i, 400), 1),
 				Op::Set(format!("s{i:02}b").into_bytes(), value(i, VLOG_THRESHOLD + 1 + i), 1),
 			]);
 		}
-		group.push(vec![Op::Set(b"huge".to_vec(), value(11, 3 * SMALL_MEMTABLE), 2)]);
+		// Two mixed batches fit together even with inline values. The remaining
+		// pairs still force a rotation when the larger values become pointers.
+		group.insert(2, vec![Op::Set(b"huge".to_vec(), value(11, 3 * SMALL_MEMTABLE), 2)]);
 		for i in 0..10 {
 			group.push(vec![Op::Set(
 				format!("t{i:02}").into_bytes(),
@@ -1041,12 +1044,15 @@ async fn a_value_log_group_is_sized_after_its_values_are_replaced_by_pointers() 
 				1,
 			)]);
 		}
-		group.push(vec![Op::Delete(b"s03a".to_vec(), 5)]);
+		group.push(vec![Op::Delete(b"s01a".to_vec(), 5)]);
 		let batches = stamped(&tree, &group);
 		tree.core.commit_pipeline.flush_group(&batches, true).await.unwrap();
 		publish_all(&tree);
 
 		let tables = tree.core.inner.level_manifest.read().unwrap().get_all_tables().len();
+		if vlog {
+			assert!(tree.core.inner.immutable_count() > 0, "the pointer group crossed a rotation");
+		}
 		assert_eq!(
 			tables,
 			if vlog {

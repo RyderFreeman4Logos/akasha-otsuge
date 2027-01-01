@@ -42,6 +42,21 @@ pub(crate) struct BatchEntry {
 	pub timestamp: u64,
 }
 
+impl BatchEntry {
+	// Count spare capacity too. The flusher moves the buffers without reallocating.
+	pub(crate) fn retained_bytes(&self) -> u64 {
+		let mut bytes =
+			self.key.capacity() as u64 + self.value.as_ref().map_or(0, Vec::capacity) as u64;
+		if self.kind == InternalKeyKind::RangeDelete {
+			// A second copy of both endpoints, plus the initial four slots or later doubling.
+			bytes += self.key.len() as u64
+				+ self.value.as_ref().map_or(0, Vec::len) as u64
+				+ 4 * std::mem::size_of::<(Key, Value, u64)>() as u64;
+		}
+		bytes
+	}
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct Batch {
 	pub(crate) version: u8,
@@ -222,16 +237,11 @@ impl Batch {
 		self.entries.is_empty()
 	}
 
-	/// Upper bound on the bytes this batch would consume in a memtable's arena.
-	/// Uses artmap's worst-case per-insert cost (see `memtable::max_entry_bytes`),
-	/// so the actual allocation cannot exceed this. Used by `MemTable::add` for atomic
-	/// preflight reservation.
+	/// Reserve the arena nodes and the key and value buffers they retain.
+	/// Both live commits and WAL replay reserve before applying any entries.
 	pub(crate) fn memtable_size_estimate(&self) -> u64 {
-		use crate::memtable::max_entry_bytes;
-		self.entries
-			.iter()
-			.map(|e| max_entry_bytes(e.key.len(), e.value.as_ref().map_or(0, |v| v.len())))
-			.sum()
+		use crate::memtable::arena_entry_bytes;
+		self.entries.iter().map(|e| arena_entry_bytes(e.key.len()) + e.retained_bytes()).sum()
 	}
 
 	/// Get entries for VLog processing

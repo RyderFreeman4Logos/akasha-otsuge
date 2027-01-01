@@ -5,14 +5,15 @@ use std::sync::Arc;
 
 use artmap::arena::{ArenaVersionedArtMap, ArenaVersionedEntryRef, ArenaVersionedRange};
 
-/// Upper bound on what one entry costs a memtable: the worst-case arena bytes
-/// of one insert (as reported by artmap) plus the value length. Keys and
-/// values live on the heap, so the value term is not arena space; it keeps
-/// the estimate proportional to the logical batch size, which is what the
-/// direct-to-L0 cutoff for oversized batches compares against.
+/// Worst-case node allocation, independent of the buffers owned on the heap.
 #[inline]
+pub(crate) const fn arena_entry_bytes(key_len: usize) -> u64 {
+	ArenaVersionedArtMap::<Key, Value>::max_insert_bytes(key_len) as u64
+}
+
+#[cfg(test)]
 pub(crate) const fn max_entry_bytes(key_len: usize, value_len: usize) -> u64 {
-	ArenaVersionedArtMap::<Key, Value>::max_insert_bytes(key_len) as u64 + value_len as u64
+	arena_entry_bytes(key_len) + key_len as u64 + value_len as u64
 }
 
 use crate::batch::Batch;
@@ -102,6 +103,8 @@ impl ImmutableMemtables {
 
 pub(crate) struct MemTable {
 	map: ArenaVersionedArtMap<Key, Value>,
+	// Charge every version conservatively, even when the ART reuses a key.
+	retained: AtomicU64,
 	latest_seq_num: AtomicU64,
 	/// The WAL segment this memtable is tagged with. A batch is applied to a
 	/// memtable only if its WAL record was appended to this segment, verified
@@ -151,6 +154,7 @@ impl MemTable {
 		let map = ArenaVersionedArtMap::with_capacity(arena_capacity);
 		MemTable {
 			map,
+			retained: AtomicU64::new(0),
 			latest_seq_num: AtomicU64::new(0),
 			wal_number: AtomicU64::new(0),
 			min_vlog_file_id: AtomicU32::new(u32::MAX),
@@ -226,7 +230,12 @@ impl MemTable {
 	}
 
 	pub(crate) fn size(&self) -> usize {
-		self.map.arena().size()
+		self.map.arena().size() + self.retained.load(Ordering::Acquire) as usize
+	}
+
+	#[cfg(test)]
+	pub(crate) fn omit_payload_charge_for_estimate_drift(&self) {
+		self.retained.store(0, Ordering::Release);
 	}
 
 	/// Arena capacity in bytes (total, including artmap's 64-byte null region).
@@ -234,7 +243,7 @@ impl MemTable {
 		self.map.arena().capacity()
 	}
 
-	/// Whether `bytes` more fit in the arena next to the `reserved` bytes already
+	/// Whether `bytes` more fit in the budget next to the `reserved` bytes already
 	/// claimed by in-flight inserts.
 	fn fits(&self, bytes: u64, reserved: u64) -> bool {
 		let used = self.size() as u64;
@@ -275,6 +284,11 @@ impl MemTable {
 				)
 				.is_ok()
 			{
+				// A prior reservation can be made and released between the load and CAS.
+				if !self.fits(bytes, current) {
+					self.release_reservation(bytes);
+					return Err(crate::Error::ArenaFull);
+				}
 				return Ok(());
 			}
 		}
@@ -283,6 +297,30 @@ impl MemTable {
 	/// Release `bytes` previously claimed by `try_reserve`.
 	pub(crate) fn release_reservation(&self, bytes: u64) {
 		self.reserved.fetch_sub(bytes, Ordering::AcqRel);
+	}
+
+	// ART reserves the first 64 bytes and rounds capacity down to a multiple of 64.
+	// Its backing allocation also needs up to 64 bytes of alignment padding.
+	pub(crate) fn replay_capacity(nodes: u64) -> Result<usize> {
+		let limit = artmap::arena::MAX_ARENA_SIZE.min(isize::MAX as usize - 64) & !63;
+		if nodes > (limit - 64) as u64 {
+			return Err(crate::Error::ArenaFull);
+		}
+		Ok((nodes as usize + 64).next_multiple_of(64))
+	}
+
+	/// Replay one oversized WAL batch into a private table that is immediately flushed.
+	/// Only ART nodes need space in the arena with 32-bit offsets.
+	pub(crate) fn replay_oversized(batch: &Batch) -> Result<Self> {
+		let nodes: u64 = batch.entries.iter().map(|e| arena_entry_bytes(e.key.len())).sum();
+		if batch.memtable_size_estimate() > usize::MAX as u64 - 64 {
+			return Err(crate::Error::ArenaFull);
+		}
+		let table = Self::new(Self::replay_capacity(nodes)?);
+		table.note_vlog_pointers(batch);
+		let seq = table.apply_batch_to_memtable(batch)?;
+		table.update_latest_sequence_number(seq);
+		Ok(table)
 	}
 
 	/// Applies a batch of operations to the memtable **atomically**.
@@ -328,7 +366,9 @@ impl MemTable {
 		};
 		self.note_vlog_pointers(batch);
 		let start_seq_num = batch.starting_seq_num;
+		let mut retained = 0;
 		for (i, entry) in batch.entries.iter_mut().enumerate() {
+			retained += entry.retained_bytes();
 			let seq_num = start_seq_num + i as u64;
 			if entry.kind == InternalKeyKind::RangeDelete {
 				let end_key = entry.value.clone().unwrap_or_default();
@@ -352,6 +392,7 @@ impl MemTable {
 				return Err(crate::Error::Other("memtable size estimate drift".to_string()));
 			}
 		}
+		self.retained.fetch_add(retained, Ordering::Release);
 		self.update_latest_sequence_number(batch.get_highest_seq_num());
 		Ok(())
 	}
@@ -376,14 +417,15 @@ impl MemTable {
 	}
 
 	/// Applies the batch of operations to the in-memory table (memtable).
-	/// Returns (total_record_size, highest_seq_num_used).
+	/// Returns the highest sequence number used.
 	fn apply_batch_to_memtable(&self, batch: &Batch) -> Result<u64> {
 		// Pre-allocate empty value Bytes for delete operations to avoid repeated
 		// allocations
 		let empty_val = Value::new();
 
-		// Process entries with pre-encoded ValueLocations
+		let mut retained = 0;
 		for (_i, entry, current_seq_num, _timestamp) in batch.entries_with_seq_nums()? {
+			retained += entry.retained_bytes();
 			if entry.kind == InternalKeyKind::RangeDelete {
 				let end_key = entry.value.clone().unwrap_or_default();
 				self.range_deletions.write().push((
@@ -407,10 +449,8 @@ impl MemTable {
 			self.insert_into_memtable(&ikey, &val)?;
 		}
 
-		// Get the highest sequence number used from the batch
-		let highest_seq_num = batch.get_highest_seq_num();
-
-		Ok(highest_seq_num)
+		self.retained.fetch_add(retained, Ordering::Release);
+		Ok(batch.get_highest_seq_num())
 	}
 
 	/// Inserts a key-value pair into the memtable.

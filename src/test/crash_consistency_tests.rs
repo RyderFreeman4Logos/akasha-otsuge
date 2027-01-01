@@ -250,13 +250,9 @@ async fn crash_after_recovery_splits_a_wal_segment_must_not_lose_its_tail() {
 	}
 	crash(tree);
 
-	// Recover with a memtable far too small for that segment, which splits it, and
-	// crash again before the last part (now the active memtable) is flushed.
+	// Recover with a smaller budget, then crash immediately after the split is flushed.
 	let tree = Tree::new(opts_with(16 * 1024)).unwrap();
-	assert!(
-		tree.core.inner.l0_file_count() > 0,
-		"recovery should have flushed part of the split segment"
-	);
+	assert!(tree.core.inner.l0_file_count() > 0, "recovery should have flushed the split segment");
 	crash(tree);
 
 	let tree = Tree::new(opts_with(4 * 1024 * 1024)).unwrap();

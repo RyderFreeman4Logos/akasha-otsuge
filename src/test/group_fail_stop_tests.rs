@@ -37,8 +37,8 @@ use crate::ring::{CommitStage, PipelineHook, UNFENCED_STALE_ROUNDS};
 use crate::wal::CompressionType;
 use crate::{BackgroundErrorReason, Durability, Error, ErrorSeverity, Mode, Options, Result, Tree};
 
-/// A memtable that holds about 21 small commits, so that a group of 30 fills it part-way.
-const SMALL: usize = 4096;
+/// Fit the ten base commits and the ten before a direct write, but not the full group.
+const SMALL: usize = 5 * 1024;
 
 /// How long a scenario may take before it is declared stuck.
 const DEADLINE: Duration = Duration::from_secs(90);

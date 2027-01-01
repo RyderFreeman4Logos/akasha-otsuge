@@ -3,7 +3,7 @@
 //! These tests verify three properties of the preflight reservation:
 //!
 //! 1. **Formula correctness**: `max_entry_bytes(key_len, value_len)` returns artmap's worst-case
-//!    per-insert arena cost (`ArenaVersionedArtMap::max_insert_bytes(key_len)`) plus `value_len`.
+//!    per-insert arena cost plus the retained key and value lengths.
 //! 2. **Upper-bound invariant**: actual arena allocation for any batch is always `≤` the estimate
 //!    computed from `max_entry_bytes`. This is what makes `try_reserve` safe: if a reservation
 //!    succeeds, the subsequent inserts cannot run out of arena space.
@@ -44,9 +44,9 @@ fn max_entry_bytes_basic_inputs() {
 	// Zero-length key and value: just artmap's worst-case insert.
 	assert_eq!(max_entry_bytes(0, 0), insert_overhead(0));
 	// Small entry.
-	assert_eq!(max_entry_bytes(10, 100), insert_overhead(10) + 100);
+	assert_eq!(max_entry_bytes(10, 100), insert_overhead(10) + 10 + 100);
 	// Larger entry.
-	assert_eq!(max_entry_bytes(100, 1000), insert_overhead(100) + 1000);
+	assert_eq!(max_entry_bytes(100, 1000), insert_overhead(100) + 100 + 1000);
 }
 
 #[test]
@@ -122,7 +122,10 @@ fn measure(key_len: usize, value_len: usize, n_entries: usize) -> (u64, usize) {
 		batch.set(key, vec![0u8; value_len], 0).unwrap();
 	}
 	memtable.add(&batch).unwrap();
-	let actual = memtable.size() - initial;
+	let charged = memtable.size() - initial;
+	assert!(charged as u64 <= estimate);
+	// Keep the ART layout checks independent of the payload charge.
+	let actual = charged - (key_len + value_len) * n_entries;
 	(estimate, actual)
 }
 
@@ -198,7 +201,7 @@ fn estimate_is_upper_bound_under_varied_shapes() {
 // range for each record shape. ArenaVersionedArtMap puts inner nodes, leaves
 // and version nodes in the arena, but the key and value bytes (`Vec<u8>`) live
 // on the heap. The estimate is artmap's worst case for one insert (a prefix
-// chain, a split and one grown node of every size) plus the value length, so
+// chain, a split and one grown node of every size) plus key and value lengths, so
 // utilization is low and falls further as values grow.
 //
 // If these ever fail, either the estimator or artmap's node layout has
@@ -437,4 +440,75 @@ fn try_reserve_zero_always_succeeds() {
 	batch.set(vec![0u8; 8], vec![0u8; 4096], 0).unwrap();
 	let _ = memtable.add(&batch); // expected to fail
 	memtable.try_reserve(0).expect("try_reserve(0) failed on full memtable");
+}
+
+#[test]
+fn retained_values_fill_the_table_on_live_writes_and_replay() {
+	for owned in [false, true] {
+		let table = MemTable::new(64 * 1024);
+		for seq in 1..=8 {
+			let mut batch = Batch::new(seq);
+			batch.set(b"k".to_vec(), vec![seq as u8; 8192], 0).unwrap();
+			let needed = batch.memtable_size_estimate();
+			let fits = table.can_fit(needed);
+			let before = table.size();
+			let result = if owned {
+				table.add_owned(&mut batch, needed)
+			} else {
+				table.add(&batch)
+			};
+			if seq == 8 {
+				assert!(matches!(result, Err(Error::ArenaFull)));
+				assert!(!fits);
+				assert_eq!(table.size(), before);
+				assert_eq!(batch.entries[0].key, b"k");
+				assert_eq!(batch.entries[0].value.as_deref(), Some(&[8; 8192][..]));
+			} else {
+				result.unwrap();
+				assert!(fits);
+			}
+		}
+		assert_eq!(table.lsn(), 7);
+		assert!(table.size() >= 7 * 8192);
+		for seq in 1..=7 {
+			assert_eq!(table.get(b"k", Some(seq)).unwrap().1, vec![seq as u8; 8192]);
+		}
+	}
+}
+
+#[test]
+fn oversized_replay_uses_the_last_aligned_arena_block() {
+	let limit = artmap::arena::MAX_ARENA_SIZE.min(isize::MAX as usize - 64) & !63;
+	assert_eq!(MemTable::replay_capacity(limit as u64 - 64).unwrap(), limit);
+	assert!(matches!(MemTable::replay_capacity(limit as u64 - 63), Err(Error::ArenaFull)));
+	assert!(matches!(MemTable::replay_capacity(u64::MAX), Err(Error::ArenaFull)));
+}
+
+#[test]
+fn spare_capacity_counts_but_oversized_replay_only_allocates_nodes() {
+	let mut batch = Batch::new(1);
+	let mut value = Vec::with_capacity(128 * 1024);
+	value.resize(8192, 7);
+	batch.set(b"k".to_vec(), value, 0).unwrap();
+	let table = MemTable::new(64 * 1024);
+	let needed = batch.memtable_size_estimate();
+	assert!(matches!(table.add_owned(&mut batch, needed), Err(Error::ArenaFull)));
+	assert_eq!(batch.entries[0].value.as_ref().unwrap().capacity(), 128 * 1024);
+	let replayed = MemTable::replay_oversized(&batch).unwrap();
+	assert!(replayed.arena_capacity() < 8192);
+	assert_eq!(replayed.get(b"k", None).unwrap().1, vec![7; 8192]);
+}
+
+#[test]
+fn range_tombstones_also_charge_the_endpoint_copies() {
+	let table = MemTable::new(32 * 1024);
+	let mut batch = Batch::new(1);
+	batch
+		.add_record(crate::InternalKeyKind::RangeDelete, b"a".to_vec(), Some(vec![b'z'; 8192]), 0)
+		.unwrap();
+	let needed = batch.memtable_size_estimate();
+	assert!(needed > 2 * 8192);
+	table.add_owned(&mut batch, needed).unwrap();
+	assert!(table.size() > 2 * 8192);
+	assert!(!table.can_fit(needed));
 }

@@ -1389,11 +1389,14 @@ async fn flusher_buffers_never_leak_bytes_between_groups_and_the_segment_is_the_
 // the re-append path
 // ---------------------------------------------------------------------------
 
+// Include retained keys and values so the 34 writes cross exactly one boundary.
+const STRADDLING_MEMTABLE: usize = 6 * 1024;
+
 /// Appends the same group the way the straddling-group test in `wal_rotation_tests` does: a
-/// segment-filling prefill and then 24 commits as one group, which fills the arena part-way
+/// segment-filling prefill and then 24 commits as one group, which fills the memtable part-way
 /// and so is appended once and its tail appended again after the rotation.
 async fn straddling_setup(path: &Path) -> (Arc<Tree>, Vec<(String, Vec<u8>)>, u64) {
-	let tree = Arc::new(Tree::new(opts(path, 4096)).unwrap());
+	let tree = Arc::new(Tree::new(opts(path, STRADDLING_MEMTABLE)).unwrap());
 	stop_background_tasks(&tree).await;
 	let prefill: Vec<(String, Vec<u8>)> =
 		(0..10).map(|i| (format!("pre{i:03}"), payload(i, 100))).collect();
@@ -1510,7 +1513,7 @@ async fn straddling_failure_sweep(inject: Inject) {
 
 		let tree = Arc::try_unwrap(tree).ok().expect("no other owner");
 		crash(tree);
-		let reopened = Tree::new(opts(&live, 4096)).unwrap();
+		let reopened = Tree::new(opts(&live, STRADDLING_MEMTABLE)).unwrap();
 		for (k, v) in &prefill {
 			assert_eq!(get(&reopened, k).as_deref(), Some(v.as_slice()), "{inject:?} {fail_after}");
 		}
@@ -1599,7 +1602,7 @@ async fn immediate_groups_are_fsynced_before_apply_on_every_path() {
 			let mut group = straddling_group();
 			if oversized_in_the_middle {
 				group.truncate(6);
-				group[2].1 = vec![b'O'; 4096 + 600];
+				group[2].1 = vec![b'O'; STRADDLING_MEMTABLE + 600];
 			} else if foreign_rotation {
 				group.truncate(6);
 			}

@@ -445,3 +445,77 @@ async fn test_oversized_recovery_memtable_does_not_become_active() {
 	let val = txn.get(b"oversized_key").unwrap().expect("recovered data must still be readable");
 	assert_eq!(val, big_value);
 }
+
+#[test(tokio::test)]
+async fn split_final_wal_segment_is_flushed_only_once_across_reopens() {
+	let temp_dir = create_temp_directory();
+	let opts = Options {
+		path: temp_dir.path().to_path_buf(),
+		max_memtable_size: 64 * 1024,
+		flush_on_close: false,
+		..Default::default()
+	};
+
+	// Model a segment written before retained values counted against the memtable budget.
+	// Each batch fits on its own, but the eight inline values alone fill the entire budget.
+	let wal_dir = opts.wal_dir();
+	std::fs::create_dir_all(&wal_dir).unwrap();
+	std::fs::create_dir_all(opts.manifest_dir()).unwrap();
+	crate::levels::LevelManifest::new(Arc::new(opts.clone())).unwrap();
+	let segment = {
+		let wal_opts = crate::wal::Options::default();
+		let mut wal = crate::wal::manager::Wal::open(&wal_dir, wal_opts).unwrap();
+		let segment = wal.get_active_log_number();
+		for i in 1..=8u8 {
+			let mut batch = crate::batch::Batch::new(u64::from(i));
+			let value = crate::vlog::ValueLocation::with_inline_value(vec![i; 8192]).encode();
+			batch.set(vec![i], value, 0).unwrap();
+			assert!(batch.memtable_size_estimate() < opts.max_memtable_size as u64);
+			wal.append(&batch.encode().unwrap()).unwrap();
+		}
+		assert_eq!(wal.get_active_log_number(), segment);
+		wal.close().unwrap();
+		segment
+	};
+
+	// Simulate a failed tail flush before opening the tree. Every preceding flush must
+	// keep the segment pinned, and the tail's error must reach the caller.
+	let failed = crate::lsm::Core::replay_wal_with_repair(
+		&wal_dir,
+		segment,
+		"test",
+		opts.wal_recovery_mode,
+		opts.max_memtable_size,
+		|memtable, wal_number, continues| {
+			assert_eq!(wal_number, segment);
+			assert_eq!(continues, memtable.get(&[8], None).is_none());
+			if !continues {
+				return Err(crate::Error::Other("tail flush".into()));
+			}
+			Ok(())
+		},
+	);
+	assert!(matches!(failed, Err(crate::Error::Other(message)) if message == "tail flush"));
+
+	let mut tables = Vec::new();
+	for expected_replays in [8, 0] {
+		let tree = TreeBuilder::with_options(opts.clone()).build().unwrap();
+		{
+			let txn = tree.begin().unwrap();
+			for i in 1..=8u8 {
+				assert_eq!(txn.get(&[i]).unwrap(), Some(vec![i; 8192]));
+			}
+		}
+		assert_eq!(tree.recovery_report().records_replayed, expected_replays);
+		{
+			let manifest = tree.core.inner.level_manifest.read().unwrap();
+			assert!(manifest.get_log_number() > segment);
+			assert_eq!(manifest.get_last_sequence(), 8);
+			let ids: Vec<_> = manifest.levels.get_levels()[0].tables.iter().map(|t| t.id).collect();
+			assert!(ids.len() > 1);
+			tables.push(ids);
+		}
+		tree.close().await.unwrap();
+	}
+	assert_eq!(tables[0], tables[1], "a second recovery must reuse every SST");
+}

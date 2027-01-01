@@ -27,8 +27,8 @@ use crate::error::BackgroundErrorReason;
 use crate::levels::{fail_replacements, ReplaceFailure};
 use crate::{Durability, Error, Mode, Options, Result, Tree};
 
-/// A memtable that holds about 21 small commits.
-const SMALL: usize = 4096;
+/// Keep the ten base rows and the ten preceding the oversized batch in one memtable.
+const SMALL: usize = 5 * 1024;
 
 fn open(path: &Path, max_memtable_size: usize) -> Arc<Tree> {
 	Arc::new(

@@ -103,9 +103,7 @@ pub(crate) fn apply_batch_with_oversized_fallback(
 		Ok(()) => Ok(current_memtable),
 		Err(Error::ArenaFull) => {
 			if current_memtable.is_empty() {
-				let needed = batch.memtable_size_estimate() as usize + 4096;
-				let oversized = Arc::new(MemTable::new(needed));
-				oversized.add(batch)?;
+				let oversized = Arc::new(MemTable::replay_oversized(batch)?);
 				memtables.push((oversized, true, segment_id));
 				return Ok(Arc::new(MemTable::new(arena_size)));
 			}
@@ -119,9 +117,7 @@ pub(crate) fn apply_batch_with_oversized_fallback(
 			match fresh.add(batch) {
 				Ok(()) => Ok(fresh),
 				Err(Error::ArenaFull) => {
-					let needed = batch.memtable_size_estimate() as usize + 4096;
-					let oversized = Arc::new(MemTable::new(needed));
-					oversized.add(batch)?;
+					let oversized = Arc::new(MemTable::replay_oversized(batch)?);
 					memtables.push((oversized, true, segment_id));
 					Ok(Arc::new(MemTable::new(arena_size)))
 				}
