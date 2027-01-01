@@ -265,6 +265,11 @@ can supply that term alone. Groups shared by multiple terms retain read-ahead.
 When an exact text plan has more than 16 tokens, the native reader fetches
 offsets for the requested posting ranges. This avoids loading a full page of
 offsets for scattered terms and can increase the number of small reads.
+For long exact text searches on modern Lance indexes, the reader can
+combine uncached single rows in groups of up to 12, within the store's
+I/O concurrency limit. It reads nearby rows together, then restores query
+positions before it combines terms. Phrase and fuzzy searches keep their
+usual read order.
 
 For a single term, the index cache can hold a complete list of row addresses,
 term frequencies and scoring lengths for an immutable segment. Each row uses

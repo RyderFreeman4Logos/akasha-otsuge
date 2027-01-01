@@ -30,6 +30,14 @@ pub fn status(
     config: &ResolvedConfig,
     lexical: &str,
 ) -> Result<Option<VectorStatus>> {
+    status_with(config, lexical, || storage.latest_read_point())
+}
+
+pub(super) fn status_with(
+    config: &ResolvedConfig,
+    lexical: &str,
+    read: impl FnOnce() -> Result<ReadPoint>,
+) -> Result<Option<VectorStatus>> {
     let Some(profile) = &config.config().retrieval.embedding else {
         return Ok(None);
     };
@@ -52,8 +60,9 @@ pub fn status(
     if lexical != GENERATION {
         generation = hash(&serde_json::to_vec(&(&generation, lexical))?);
     }
-    let progress = storage
-        .current(&key(&generation))?
+    let point = read()?;
+    let progress = point
+        .get(&key(&generation))?
         .map(|r| serde_json::from_str::<VectorStatus>(&r.content))
         .transpose()?;
     let progress = progress.unwrap_or(VectorStatus {
@@ -69,7 +78,7 @@ pub fn status(
         || progress.model_identity != identity
         || progress.dimension != dimension
         || progress.embedding_scopes.as_ref() != scopes.as_ref()
-        || progress.watermark > storage.sequence()?
+        || progress.watermark > point.validated_at_seq
     {
         return Err(error("INDEX_CORRUPT"));
     }
