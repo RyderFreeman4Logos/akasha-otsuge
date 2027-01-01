@@ -135,6 +135,10 @@ ranking and file-cache-cold coverage remain separate checks. Receipts are in
 `merge_query_populations.py VECTOR_QUERIES TEXT_QUERIES NEW_OUTPUT` combines
 completed populations bound to the same corpus manifest. It copies only the
 small query-vector sidecar, verifies its hash and records both metadata hashes.
+The output appears only after both JSON files are complete. A failed copy or
+cooperative termination before publication leaves the destination free for retry.
+After a hard kill, check for a live writer before removing a leftover private
+`.seed-*` directory or lock next to the destination.
 Text queries have no vector offset or fabricated embedding. The full combined
 fixture contains 3,840 queries; its 20 MB sidecar remains outside Git.
 `check_mixed_population.py VECTOR_QUERIES TEXT_QUERIES MIXED_QUERIES OLD_PROBE

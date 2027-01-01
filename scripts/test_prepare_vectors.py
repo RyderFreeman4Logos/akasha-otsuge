@@ -17,12 +17,12 @@ script = Path(__file__).resolve().parents[1] / "spikes/data/prepare_vectors.py"
 spec = importlib.util.spec_from_file_location("prepare_vectors", script)
 vectors = importlib.util.module_from_spec(spec)
 arrow = SimpleNamespace(parquet=SimpleNamespace())
-with patch.dict(sys.modules, {"pyarrow": arrow, "pyarrow.parquet": arrow.parquet}):
-    spec.loader.exec_module(vectors)
+spec.loader.exec_module(vectors)
 
 
 class PrepareVectorsTests(unittest.TestCase):
     def setUp(self):
+        self.enterContext(patch.dict(sys.modules, {"pyarrow": arrow, "pyarrow.parquet": arrow.parquet}))
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.source = root / "input.parquet"
         self.source.write_bytes(b"pinned")

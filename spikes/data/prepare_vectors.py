@@ -3,6 +3,7 @@
 
 import collections
 from contextlib import contextmanager
+import ctypes
 import hashlib
 import json
 import math
@@ -12,8 +13,6 @@ import signal
 import struct
 import sys
 import tempfile
-
-import pyarrow.parquet as parquet
 
 
 @contextmanager
@@ -42,6 +41,37 @@ def defer_termination(*, cli):
         raise
     finally:
         signal.signal(signal.SIGTERM, previous)
+
+
+@contextmanager
+def claim_output(data):
+    # No-replace publication alone would allow two full outputs to be built at once.
+    lock = data.with_name(".seed-" + hashlib.sha256(os.fsencode(data.name)).hexdigest() + ".lock")
+    with lock.open("xb") as owner:
+        try:
+            if os.path.lexists(data):
+                raise FileExistsError(data)
+            yield
+        finally:
+            if os.path.samestat(os.fstat(owner.fileno()), lock.lstat()):
+                lock.unlink()
+
+
+@contextmanager
+def staged_directory(data, *, cli):
+    with defer_termination(cli=cli) as check, claim_output(data):
+        with tempfile.TemporaryDirectory(dir=data.parent, prefix=".seed-") as tmp:
+            check()
+            partial = pathlib.Path(tmp) / data.name
+            yield partial, check
+            check()
+            # Linux RENAME_NOREPLACE also protects an empty directory created during preparation.
+            libc = ctypes.CDLL(None, use_errno=True)
+            if libc.renameat2(-100, os.fsencode(partial), -100, os.fsencode(data), 1):
+                code = ctypes.get_errno()
+                raise OSError(code, os.strerror(code), str(data))
+    # Check after restoring the handler, including signals deferred during cleanup.
+    check()
 
 
 def main():
@@ -85,6 +115,8 @@ def main():
 
 
 def prepare(source, partial, inventory, expected, check=lambda: None):
+    import pyarrow.parquet as parquet
+
     output_hash = hashlib.sha256()
     partitions = collections.Counter()
     seen_content, seen_vectors = set(), set()

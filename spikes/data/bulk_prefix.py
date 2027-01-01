@@ -8,7 +8,6 @@ Check for live writers before manually removing either.
 import argparse
 import collections
 import contextlib
-import ctypes
 import hashlib
 import itertools
 import json
@@ -253,37 +252,6 @@ def audit_native(auditor, data, mode):
     return json.loads(audit.stdout)
 
 
-@contextlib.contextmanager
-def claim_output(data):
-    # No-replace publication alone would allow two full seeds to be built at once.
-    lock = data.with_name(".seed-" + hashlib.sha256(os.fsencode(data.name)).hexdigest() + ".lock")
-    with lock.open("xb") as owner:
-        try:
-            if os.path.lexists(data):
-                raise FileExistsError(data)
-            yield
-        finally:
-            if os.path.samestat(os.fstat(owner.fileno()), lock.lstat()):
-                lock.unlink()
-
-
-@contextlib.contextmanager
-def staged_directory(data):
-    with prepare_vectors.defer_termination(cli=__name__ == "__main__") as check, claim_output(data):
-        with tempfile.TemporaryDirectory(dir=data.parent, prefix=".seed-") as tmp:
-            check()
-            partial = pathlib.Path(tmp) / data.name
-            yield partial, check
-            check()
-            # Linux RENAME_NOREPLACE also protects an empty directory created during preparation.
-            libc = ctypes.CDLL(None, use_errno=True)
-            if libc.renameat2(-100, os.fsencode(partial), -100, os.fsencode(data), 1):
-                code = ctypes.get_errno()
-                raise OSError(code, os.strerror(code), str(data))
-    # Check after restoring the handler, including signals deferred during cleanup.
-    check()
-
-
 def copy_seed(seed, data):
     if os.path.lexists(data):
         raise FileExistsError(data)
@@ -294,7 +262,7 @@ def copy_seed(seed, data):
             info = path.stat()
             required += max(info.st_blocks * 512, (info.st_size + block - 1) // block * block)
     headroom(data.parent, admission_bytes=required)
-    with staged_directory(data) as (partial, check):
+    with prepare_vectors.staged_directory(data, cli=__name__ == "__main__") as (partial, check):
         # Allocate separate extents and evict only this trial's copied files.
         subprocess.run(["cp", "--reflink=never", "-a", seed, partial], check=True)
         for path in partial.rglob("*"):
@@ -445,7 +413,7 @@ def main():
     for path in (args.baseline, args.candidate, args.seeder, args.auditor):
         require(path.is_file() and os.access(path, os.X_OK), f"executable missing: {path}")
     require(sha(args.baseline) != sha(args.candidate), "baseline and candidate binaries are identical")
-    with staged_directory(args.output) as (trial, check):
+    with prepare_vectors.staged_directory(args.output, cli=__name__ == "__main__") as (trial, check):
         trial.mkdir(mode=0o700)
         publish(trial / "admission.json", {"rows": args.rows, "first": args.first, "started_unix_s": time.time(),
                 "binaries": {k: sha(getattr(args, k)) for k in ("baseline", "candidate", "seeder", "auditor")},
