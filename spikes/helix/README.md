@@ -95,6 +95,9 @@ dedicated systemd service cgroup with a finite memory limit and swap disabled.
 The observer records engine RSS/PSS, its own RSS, cgroup usage/events and the
 executed binary hash. Cgroup memory includes file cache; it is reported separately
 from process RSS. The observer terminates only its owned child on failure.
+On SIGTERM it stops the worker, records the native outcome and attempts
+scratch cleanup before releasing its lease. A worker that exits successfully
+while being stopped does not turn an interrupted measurement into a pass.
 
 [Published diagnostic results](../../docs/benchmarks/results/) include the real
 38,462-vector import and its raw memory samples. This first shard is 13,344,347
@@ -147,7 +150,9 @@ admits unique producer/consumer units durably and separates the 8 GiB Python
 preparation limit from the 2 GiB engine limit. Both processes and the complete
 stream hash must succeed. No second 84 GB JSONL file is retained. The controller
 budgets space for authority, two estimated index generations, scratch and
-30 GiB free. Each poll checks the run directory and, once created,
+30 GiB free. The controller checks the new directory's quota before copying
+the probe and checks available space again before database transfer or launch.
+Each poll checks the run directory and, once created,
 the database. Progress reports the smaller quota-aware headroom.
 A failed probe or a shortfall triggers a stop request
 for both import units. The failure record includes any cleanup errors.

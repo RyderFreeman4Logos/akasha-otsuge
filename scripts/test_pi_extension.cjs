@@ -87,6 +87,63 @@ test('native decision passes only the explicit choice and the pinned caller cont
   assert.equal(event.args,undefined);
 });
 
+test('decision continuations use the installed executable and socket without changing retry arguments', async t => {
+  const group = {job_id:'design', question_id:'format', targets:[
+    {role:'expert', memory_id:'first', revision:2, claim:'CSV'},
+    {role:'reviewer', memory_id:'second', revision:3, claim:'CSV'},
+  ]};
+  const single = {action:'correct', memory_id:'second', revision:3, claim:"Keep 'TSV' and $HOME\nverbatim."};
+  const action = {...single, qualifiers:{conditions:['offline only']}, grill_group:group};
+  const receipt = {invocation_id:'turn', patch_id:'patch', memory_id:'second', revision:9};
+  const retry = ['akasha-otsuge','decision','correct','turn','second','--revision','3','--claim',action.claim,
+    '--qualifiers',JSON.stringify(action.qualifiers),'--grill-group',JSON.stringify(group),'--idempotency-key','patch'];
+  const grill = {action:'grillme', project:'reports'};
+  const answers = {job_id:'design', resume_command:['akasha-otsuge','grill','answers','design']};
+  const cases = [
+    [grill, answers, ['resume_command']],
+    [{action:'recall',project:'reports',query:'format'}, {job_id:'search', result:answers,
+      resume_command:['akasha-otsuge','decision','result','search']}, ['resume_command']],
+    [action, {...receipt, sync_pending:true, sync_job_id:'sync',
+      resume_command:['akasha-otsuge','job','show','sync'], replay_command:retry}, ['resume_command','replay_command']],
+    [action, {...receipt, sync_state:'not_queued', resume_command:retry}, ['resume_command']],
+    [single, {...receipt, sync_state:'failed', resume_command:[...retry.slice(0, 9), ...retry.slice(-2)]}, ['resume_command']],
+    [{...single,qualifiers:action.qualifiers},
+      {...receipt, sync_state:'failed', resume_command:[...retry.slice(0, 11), ...retry.slice(-2)]}, ['resume_command']],
+    [{...single,grill_group:group},
+      {...receipt, sync_state:'failed', resume_command:[...retry.slice(0, 9), ...retry.slice(11)]}, ['resume_command']],
+    [action, {...receipt, sync_recovery:'new_index_sync', sync_job_id:'sync',
+      resume_command:['akasha-otsuge','index','sync','--idempotency-key','index-repair/key']}, ['resume_command']],
+    [action, {...receipt, patch_id:'different', resume_command:retry}, []],
+    [action, {...receipt, resume_command:[...retry.slice(0, 9), '--unknown', 'arg', ...retry.slice(-2)]}, []],
+    [grill, {...answers, job_id:'different'}, []],
+    [grill, {job_id:'design', replay_command:answers.resume_command}, []],
+    [grill, {...answers, resume_command:['akasha-otsuge','job','cancel','design']}, []],
+    [grill, {...answers, resume_command:['other','grill','answers','design']}, []],
+    [grill, {...answers, resume_command:'akasha-otsuge grill answers design'}, []],
+    [null, answers, []],
+  ];
+  const f = fixture(t, `if (event.op !== 'register') {
+    const data = ${JSON.stringify(cases.map(([, data]) => data))}[event.call.tool_call_id];
+    console.log(JSON.stringify({schema_version:1,sequence:1,request_id:'native-request',data})); return;
+  }`);
+  const binary = path.join(f.root, "Akasha 'local' CLI");
+  fs.renameSync(f.defaults.akasha_binary, binary);
+  f.defaults.akasha_binary = binary;
+  f.defaults.socket = path.join(f.root, 'private daemon.sock');
+  fs.writeFileSync(f.transcript, 'persisted');
+  registerCaller(f.pi, () => f.agent, f.defaults, {type:'object'}, {type:'object'});
+  for (const [i, [args, data, fields]] of cases.entries()) {
+    const name = args ? 'akasha_decision' : 'akasha_current_turn';
+    const id = String(i);
+    Object.assign(f.branch[0].message.content[0], {id,name,arguments:args ?? {}});
+    const reply = await f.tools[name].execute(id, args ?? {}, undefined, undefined, f.ctx);
+    const expected = {...data};
+    for (const field of fields) expected[field] = [binary, '--socket', f.defaults.socket, ...data[field].slice(1)];
+    assert.deepEqual(JSON.parse(reply.content[0].text), {schema_version:1, data:expected});
+  }
+  assert.equal(f.requests().length, cases.length + 1);
+});
+
 test('current turn uses its native call and sends no research request', async t => {
   const f = fixture(t); fs.writeFileSync(f.transcript, 'persisted');
   registerCaller(f.pi, () => f.agent, f.defaults, {type:'object'});

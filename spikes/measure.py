@@ -7,6 +7,7 @@ import json
 import os
 import pathlib
 import resource
+import signal
 import subprocess
 import sys
 import time
@@ -157,7 +158,17 @@ def main():
     receipt = pathlib.Path(sys.argv[1])
     if receipt.exists():
         raise FileExistsError(receipt)
+
+    # Keep the lease and owner descriptor alive until the worker has been reaped.
+    stopping = False
+
+    def request_stop(_signal, _frame):
+        nonlocal stopping
+        stopping = True
+
     with ExitStack() as run:
+        previous = signal.signal(signal.SIGTERM, request_stop)
+        run.callback(signal.signal, signal.SIGTERM, previous)
         scratch, release = run.enter_context(allocate(receipt, cgroup))
         try:
             required = int(os.environ.get("AKASHA_MEASURE_SCRATCH_MIN_BYTES",
@@ -187,6 +198,8 @@ def main():
                                           "LANCE_SHUFFLE_BATCH_BYTES",
                                           "LANCE_SHUFFLE_MAX_PRELOADED_OFFSETS_BYTES")},
                                       "command": sys.argv[2:]}) + "\n")
+            if stopping:
+                raise SystemExit(record_exit(samples, release, started, result=None, observer_error="SIGTERM"))
             try:
                 child = subprocess.Popen(sys.argv[2:], env=env)
             except OSError as error:
@@ -203,9 +216,9 @@ def main():
                     raise
 
             samples.write(json.dumps(observe(executable_event, child, cgroup)) + "\n")
-            while True:
+            failure = {}
+            while not stopping:
                 sample = observe(read_sample, cgroup, started)
-                failure = {}
                 if required:
                     # The startup envelope includes workspace that the worker is allowed to use.
                     try:
@@ -217,11 +230,14 @@ def main():
                         stop(child)
                 samples.write(json.dumps(sample) + "\n")
                 samples.flush()
-                result = child.poll()
-                if result is not None:
-                    code = record_exit(samples, release, started, result=result, **failure)
-                    raise SystemExit(code if code >= 0 else 128 - code)
+                if child.poll() is not None or stopping:
+                    break
                 time.sleep(1)
+            if stopping:
+                failure["observer_error"] = "SIGTERM"
+                stop(child)
+            code = record_exit(samples, release, started, result=child.poll(), **failure)
+            raise SystemExit(code if code >= 0 else 128 - code)
         finally:
             if child is not None:
                 stop(child)

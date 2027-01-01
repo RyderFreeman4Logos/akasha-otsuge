@@ -56,6 +56,13 @@ def recover_prefix(identity, manifest, documents, needed):
     raise ValueError("durable input prefix does not cover required database headroom")
 
 
+def check_controller_space(run, required, expected):
+    if available_bytes(run) < required:
+        raise ValueError("insufficient import controller headroom")
+    if not os.path.samestat(expected, run.lstat()):
+        raise ValueError("import directory changed during admission")
+
+
 def check_resume_space(database, identity, corpus, prior=None, *, manifest=None):
     # Keep the full index, scratch and overhead budgets. Replay can rewrite
     # content_bytes to zero while the already committed prefix stays in place.
@@ -92,13 +99,14 @@ def check_resume_space(database, identity, corpus, prior=None, *, manifest=None)
     return prefix
 
 
-def adopt_database(run, state, corpus, source=None, *, manifest=None):
+def adopt_database(run, state, corpus, source=None, *, manifest=None, destination=None):
     """Journal the exact prior run before a same-filesystem directory transfer."""
     record = state.get("adoption")
     source = pathlib.Path(record["run"] if record else source).resolve(strict=True)
     if source == run or source.is_relative_to(run) or run.is_relative_to(source):
         raise ValueError("adoption requires separate run directories")
-    if (source / "OWNER").read_text() != OWNER or source.stat().st_dev != run.stat().st_dev:
+    destination = destination or run.lstat()
+    if (source / "OWNER").read_text() != OWNER or source.stat().st_dev != destination.st_dev:
         raise ValueError("adoption requires an owned run on the same filesystem")
     with (source / "controller.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -117,6 +125,9 @@ def adopt_database(run, state, corpus, source=None, *, manifest=None):
         if old.is_dir() and not new.exists():
             state["resume_prefix"] = check_resume_space(old, state["identity"], corpus, previous.get("resume_prefix"),
                                                        manifest=manifest)
+            # Prefix recovery can take hours. Recheck before transferring ownership.
+            plan = state["identity"]["disk_plan"]
+            check_controller_space(run, sum(plan.values()) - plan["authority_bytes"], destination)
         if not record:
             if not old.is_dir() or new.exists():
                 raise ValueError("adoption requires exactly one original database")
@@ -205,10 +216,18 @@ def _run(args, locks):
                 "engine_memory_max": 2 * 1024**3, "runtime_max_seconds": 43200,
                 "disk_plan": plan}
     state_path = run / "state.json"
+    if not args.resume:
+        required = reserved_during_import + 1024**3 if args.adopt_run else sum(plan.values())
+        if available_bytes(run.parent) < required:
+            raise ValueError("insufficient disk for authority, two index generations, scratch and reserve")
+        run.mkdir(mode=0o700)
+    run_fd = os.open(run, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    locks.callback(os.close, run_fd)
+    destination = os.fstat(run_fd)
     if args.resume:
         if (run / "OWNER").read_text() != OWNER or not state_path.is_file():
             raise ValueError("resume requires an owned import run and its state")
-        owner_lock = locks.enter_context((run / "controller.lock").open("a"))
+        owner_lock = locks.enter_context((run / "controller.lock").open("rb"))
         fcntl.flock(owner_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         state = json.loads(state_path.read_text())
         if state["identity"] != identity or digest(run / "probe") != state["binary_sha256"]:
@@ -220,15 +239,21 @@ def _run(args, locks):
                     raise ValueError("completed import artifact changed")
             print(json.dumps(state["result"]))
             return 0
+        check_controller_space(run, reserved_during_import, destination)
         if state.get("adoption") and not state["adoption"]["complete"]:
-            adopt_database(run, state, manifest["corpus"], manifest=manifest_path)
+            adopt_database(run, state, manifest["corpus"], manifest=manifest_path, destination=destination)
         if not (run / "database").exists():
             raise ValueError("no import database to resume; inspect the failed admission")
     else:
-        required = reserved_during_import + 1024**3 if args.adopt_run else sum(plan.values())
-        if available_bytes(run.parent) < required:
-            raise ValueError("insufficient disk for authority, two index generations, scratch and reserve")
-        run.mkdir(mode=0o700)
+        try:
+            check_controller_space(run, required, destination)
+        except Exception as error:
+            try:
+                if os.path.samestat(destination, run.lstat()):
+                    run.rmdir()
+            except OSError as cleanup_error:
+                error.add_note(f"could not remove refused import directory: {cleanup_error}")
+            raise
         owner_lock = locks.enter_context((run / "controller.lock").open("a"))
         fcntl.flock(owner_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         (run / "OWNER").write_text(OWNER)
@@ -239,12 +264,14 @@ def _run(args, locks):
         state = {"identity": identity, "binary_sha256": digest(run / "probe"), "attempts": [],
                  "controller": process_identity(os.getpid()), "phase": "prepared"}
         if args.adopt_run:
-            adopt_database(run, state, manifest["corpus"], args.adopt_run, manifest=manifest_path)
+            adopt_database(run, state, manifest["corpus"], args.adopt_run, manifest=manifest_path, destination=destination)
     database = run / "database"
     database_ready = bool(args.resume or args.adopt_run)
     if database_ready:
         state["resume_prefix"] = check_resume_space(database, identity, manifest["corpus"],
                                                    state.get("resume_prefix"), manifest=manifest_path)
+    # Copying the probe or reconciling the database can change the control volume's headroom.
+    check_controller_space(run, reserved_during_import if database_ready else sum(plan.values()), destination)
     attempt_id = uuid.uuid4().hex
     attempt_dir = run / attempt_id
     attempt_dir.mkdir()

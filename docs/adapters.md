@@ -97,14 +97,21 @@ To recover a current decision after compaction or in a new task, use the same to
   Grill recommendation. Apply an active choice where its scope and conditions
   fit. The result gives exact source IDs, revisions and byte ranges.
 
+Pi includes the installed executable path and `--socket` in decision
+`resume_command` and `replay_command` lists. Pass each element as one
+argument, including paths with spaces and the original JSON on retries.
+
 If compaction prevents binding a native call to a user turn, use CLI recall
 from an authorized shell. Run `akasha-otsuge decision recall QUERY --project PROJECT --idempotency-key NEW_KEY`
 with a fresh key. If the checkout supplies a search scope file, use `--scope scope.json`
 in place of `--project PROJECT` to preserve its branch and session restrictions.
 
-In Codex, run `akasha-otsuge current-turn`, then pass its invocation ID to
+In Codex, run exactly `akasha-otsuge current-turn`, then pass its invocation ID to
 `akasha-otsuge grill start` or `akasha-otsuge decision correct` in the
-regular shell. These commands use the host’s normal permission flow. See the
+regular shell. The startup instructions use `AK` for the executable and
+`--socket` prefix of the installed hook. Use that prefix for ordinary shell
+commands and in place of the first argument of a Grill `resume_command`.
+These commands use the host’s normal permission flow. See the
 [Grill](grill.md) and [Editor](editor.md) guides for arguments and examples.
 
 ## Consult results and continuation

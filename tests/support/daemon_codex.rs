@@ -1800,25 +1800,34 @@ fn codex_session_start_includes_complete_decision_commands() {
     let guidance = reply["hookSpecificOutput"]["additionalContext"]
         .as_str()
         .unwrap();
+    use akasha_otsuge::adapter::codex::hooks::quote;
+    let cli = std::fs::canonicalize(daemon.command().get_program()).unwrap();
+    let prefix = format!(
+        "replace AK with {} --socket {}",
+        quote(cli.to_str().unwrap()),
+        quote(daemon.socket().to_str().unwrap())
+    );
+    assert!(guidance.contains(&prefix));
+    assert!(!guidance.contains("AK current-turn"));
     for command in [
-        "akasha-otsuge current-turn",
-        "akasha-otsuge grill start TURN_ID --project PROJECT --idempotency-key KEY",
+        "run exactly akasha-otsuge current-turn",
+        "AK grill start TURN_ID --project PROJECT --idempotency-key KEY",
         "expert or reviewer as ROLE",
-        "akasha-otsuge grill choose JOB_ID QUESTION_ID ROLE --reason 'WHY' --idempotency-key KEY",
+        "AK grill choose JOB_ID QUESTION_ID ROLE --reason 'WHY' --idempotency-key KEY",
         "For one decision use its ID and current revision",
-        "akasha-otsuge decision correct TURN_ID MEMORY_ID --revision NUMBER --claim 'TEXT' --idempotency-key KEY",
+        "AK decision correct TURN_ID MEMORY_ID --revision NUMBER --claim 'TEXT' --idempotency-key KEY",
         "Only for a whole question listed in correction_groups",
-        "akasha-otsuge grill answers JOB_ID --correction-group QUESTION_ID",
+        "AK grill answers JOB_ID --correction-group QUESTION_ID",
         "Replace MEMORY_ID --revision NUMBER with --grill-group JSON",
         "Pass the full reviewed JSON as one argument, unchanged on retries",
-        "akasha-otsuge decision recall 'QUERY' --project PROJECT --idempotency-key KEY",
-        "Grill start reply's resume_command",
-        "akasha-otsuge job show SYNC_JOB_ID",
+        "AK decision recall 'QUERY' --project PROJECT --idempotency-key KEY",
+        "Grill start reply's resume_command replacing its first argument with the AK prefix",
+        "AK job show SYNC_JOB_ID",
         "not_queued, failed or cancelled sync, retry the exact correction with its original key",
         "sync_recovery=new_index_sync",
-        "akasha-otsuge index sync --idempotency-key NEW_KEY",
+        "AK index sync --idempotency-key NEW_KEY",
         "For recall only, a supplied --scope FILE replaces --project PROJECT.",
-        "akasha-otsuge decision result SEARCH_JOB_ID",
+        "AK decision result SEARCH_JOB_ID",
     ] {
         assert!(guidance.contains(command), "missing {command}");
     }

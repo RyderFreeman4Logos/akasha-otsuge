@@ -63,6 +63,10 @@ mod admission_tests;
 mod tests {
     use super::*;
 
+    thread_local! {
+        pub(super) static PATH_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
     pub(super) struct Fixture(pub(super) PathBuf);
     impl Drop for Fixture {
         fn drop(&mut self) {
@@ -2331,6 +2335,50 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn capture_resolves_paths_off_the_ipc_thread_and_rechecks_each_page() {
+        let (fixture, service, binding) = fixture("capture-path-worker", "").await;
+        let parent = fixture.0.join("source");
+        std::fs::create_dir(&parent).unwrap();
+        let path = parent.join("capture.jsonl");
+        std::fs::write(&path, resume_frame("first") + &resume_frame("second")).unwrap();
+        let before = PATH_LOOKUPS.get();
+        service
+            .submit("capture".into(), binding.clone(), path)
+            .await
+            .unwrap();
+        assert!(service.claim("capture", 0).await.unwrap());
+        let (reached, ready) = tokio::sync::oneshot::channel();
+        let (resume, release) = tokio::sync::oneshot::channel();
+        *service.batch_gate.lock().await = Some(BatchGate {
+            reached,
+            resume: release,
+        });
+        let worker = tokio::spawn(service.clone().execute_job("capture".into()));
+        ready.await.unwrap();
+        std::fs::rename(parent, fixture.0.join("moved")).unwrap();
+        resume.send(()).unwrap();
+        worker.await.unwrap().unwrap();
+        let job = service.job("capture").unwrap().1;
+        assert_eq!(job.state, "failed");
+        assert_eq!(job.error.as_deref(), Some("IO_ERROR"));
+        assert_eq!(job.attempt, 1);
+        let report: ReconcileReport = serde_json::from_value(job.result.unwrap()).unwrap();
+        assert_eq!(report.processed, 1);
+        assert_eq!(
+            report.checkpoint.checkpoint.pending,
+            Some(PendingReason::Backlog)
+        );
+        assert_eq!(
+            Capture::new(&service.storage)
+                .checkpoint(&binding.binding().unwrap())
+                .unwrap(),
+            Some(report.checkpoint)
+        );
+        assert_eq!(PATH_LOOKUPS.get(), before);
+        service.close(Ok(())).await.unwrap();
+    }
+
+    #[tokio::test]
     async fn index_queue_observation_returns_during_an_active_capture_page() {
         use futures::FutureExt;
 
@@ -3085,6 +3133,8 @@ impl Service {
         Ok(())
     }
     pub(super) fn allowed_path(&self, path: &Path) -> Result<PathBuf> {
+        #[cfg(test)]
+        tests::PATH_LOOKUPS.set(tests::PATH_LOOKUPS.get() + 1);
         if !path.is_absolute() {
             return Err(Error("PATH_DENIED"));
         }
@@ -3145,10 +3195,17 @@ impl Service {
                 return Err(Error("INVALID_REQUEST"));
             }
             service.require_local_job(&id)?;
-            let path = path
-                .as_deref()
-                .map(|p| service.allowed_path(p))
-                .transpose()?;
+            // Resolving the transcript and live roots can block the single IPC thread.
+            let path = if let Some(path) = path {
+                let resolver = service.clone();
+                Some(
+                    tokio::task::spawn_blocking(move || resolver.allowed_path(&path))
+                        .await
+                        .map_err(|_| Error("JOB_ERROR"))??,
+                )
+            } else {
+                None
+            };
             if let Some(binding) = &binding {
                 binding.binding()?;
             }
@@ -3970,15 +4027,12 @@ impl Service {
                 job.lease_until_ms = None;
                 return self.save_job(&job, Some(revision), vec![]).await;
             }
-            let checked = self
-                .authorize_job(&job)
-                .and_then(|_| self.allowed_path(job.path.as_deref().ok_or(Error("JOB_CORRUPT"))?));
-            if let Err(error) = checked {
+            if let Err(error) = self.authorize_job(&job) {
                 return self
                     .finish_job(job, revision, "failed", Some(error.0))
                     .await;
             }
-            let storage = self.storage.clone();
+            let service = self.clone();
             let input = job.binding.as_ref().ok_or(Error("JOB_CORRUPT"))?.clone();
             let binding = input.binding()?;
             let path = job.path.clone().ok_or(Error("JOB_CORRUPT"))?;
@@ -3987,11 +4041,15 @@ impl Service {
             #[cfg(test)]
             let gate = self.batch_gate.lock().await.take();
             let result = tokio::task::spawn_blocking(move || {
+                service
+                    .allowed_path(&path)
+                    .map_err(|e| crate::storage::StorageError::new(e.0))?;
+                let storage = &service.storage;
                 storage.check_authority_space()?;
-                let capture = Capture::new(&storage);
+                let capture = Capture::new(storage);
                 let result = if input.host == Some(crate::config::Host::Codex) {
                     runtime.block_on(crate::adapter::codex::reconcile_transcript(
-                        &storage,
+                        storage,
                         &input.source,
                         input.scope.clone(),
                         &path,
@@ -4000,7 +4058,7 @@ impl Service {
                     ))
                 } else if input.host == Some(crate::config::Host::Pi) {
                     runtime.block_on(crate::adapter::pi::reconcile_transcript(
-                        &storage,
+                        storage,
                         &input.source,
                         input.scope.clone(),
                         &path,
@@ -4015,7 +4073,7 @@ impl Service {
                         generation,
                         |line| {
                             crate::adapter::claude::transcript_frame(
-                                &storage,
+                                storage,
                                 &binding,
                                 &input.source,
                                 line,

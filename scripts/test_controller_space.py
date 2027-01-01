@@ -63,11 +63,14 @@ class ControllerSpace(unittest.TestCase):
         progress = json.loads((self.output / 'progress.json').read_text())
         self.assertEqual(progress['free_bytes'], reserve)
 
-    def check_import(self, constrained, last, reason, *, remove_database=False):
+    def import_args(self):
         data = Path(import_corpus.__file__).resolve().parents[1] / 'data'
         hashes = {name: run_case.digest(data / name) for name in ('download.py', 'prepare_corpus.py', 'sources.json')}
         manifest = self.root / 'manifest.json'
         manifest.write_text(json.dumps({'code_sha256': hashes, 'corpus': {'documents': 1}}))
+        return [self.root, manifest, self.output, self.binary, sys.executable]
+
+    def check_import(self, constrained, last, reason, *, remove_database=False):
         reserve = 2 * 45_000_000_000 + run_generation.MIN_RESERVE
         database = self.output / 'database'
 
@@ -89,8 +92,156 @@ class ControllerSpace(unittest.TestCase):
                 return limited()
             return 1 << 50
 
-        args = [self.root, manifest, self.output, self.binary, sys.executable]
-        self.run_controller(import_corpus, args, probe, reason, reserve)
+        self.run_controller(import_corpus, self.import_args(), probe, reason, reserve)
+
+    def interrupted_import(self):
+        self.check_import(self.output, 0, 'disk reservation reached')
+        self.spawn.reset_mock()
+        self.enterContext(patch.object(import_corpus, 'require_stopped'))
+        self.enterContext(patch.object(sys, 'argv', ['controller', *map(str, self.import_args()), '--resume']))
+        return self.output / 'state.json'
+
+    def test_import_new_directory_quota_applies_before_copy_or_adoption(self):
+        self.spawn.side_effect = OSError('unexpected launch')
+        reserve = 2 * 45_000_000_000 + run_generation.MIN_RESERVE
+        for extra, options in [(75_000_000_000, []), (1024**3, ['--adopt-run', 'prior'])]:
+            self.output = self.root / f'run-{extra}'
+
+            def probe(path):
+                return reserve + extra - 1 if path == self.output else 1 << 50
+
+            with (self.subTest(options=options),
+                  patch.object(sys, 'argv', ['controller', *map(str, self.import_args()), *options]),
+                  patch.object(import_corpus, 'available_bytes', side_effect=probe),
+                  patch.object(import_corpus, 'adopt_database') as adopt):
+                with self.assertRaisesRegex(ValueError, 'controller headroom'):
+                    import_corpus.main()
+                self.assertFalse(self.output.exists())
+                adopt.assert_not_called()
+                self.spawn.assert_not_called()
+
+    def test_import_still_needs_authority_space_after_copy(self):
+        reserve = 2 * 45_000_000_000 + run_generation.MIN_RESERVE
+
+        def probe(path):
+            return reserve + 1 if path == self.output and (path / 'probe').exists() else 1 << 50
+
+        self.spawn.side_effect = OSError('unexpected launch')
+        with (patch.object(sys, 'argv', ['controller', *map(str, self.import_args())]),
+              patch.object(import_corpus, 'available_bytes', side_effect=probe),
+              self.assertRaisesRegex(ValueError, 'controller headroom')):
+            import_corpus.main()
+        self.spawn.assert_not_called()
+
+    def test_import_quota_probe_cannot_transfer_ownership_to_a_replacement(self):
+        def probe(path):
+            if path == self.output:
+                path.rename(self.root / f'original-{free}')
+                path.mkdir()
+                return free
+            return 1 << 50
+
+        self.spawn.side_effect = OSError('unexpected launch')
+        for free, reason in ((0, 'controller headroom'), (1 << 50, 'directory changed')):
+            self.output = self.root / f'run-{free}'
+            with (self.subTest(free=free),
+                  patch.object(sys, 'argv', ['controller', *map(str, self.import_args())]),
+                  patch.object(import_corpus, 'available_bytes', side_effect=probe),
+                  self.assertRaisesRegex(ValueError, reason)):
+                import_corpus.main()
+            self.assertEqual(list(self.output.iterdir()), [])
+            self.spawn.assert_not_called()
+
+    def test_import_new_directory_probe_failure_preserves_unexpected_files(self):
+        other = self.output / 'other'
+
+        def probe(path):
+            if path == self.output:
+                other.write_text('keep')
+                raise OSError('quota unavailable')
+            return 1 << 50
+
+        with (patch.object(sys, 'argv', ['controller', *map(str, self.import_args())]),
+              patch.object(import_corpus, 'available_bytes', side_effect=probe),
+              self.assertRaisesRegex(OSError, 'quota unavailable')):
+            import_corpus.main()
+        self.assertEqual(other.read_text(), 'keep')
+        self.spawn.assert_not_called()
+
+    def test_import_resume_checks_control_quota_before_recovering_adoption_or_prefix(self):
+        state_path = self.interrupted_import()
+        state = json.loads(state_path.read_text())
+        for adoption in (None, {'complete': False}):
+            state['adoption'] = adoption
+            state_path.write_text(json.dumps(state))
+            with (self.subTest(adoption=adoption),
+                  patch.object(import_corpus, 'available_bytes', return_value=0) as free,
+                  patch.object(import_corpus, 'adopt_database') as adopt,
+                  patch.object(import_corpus, 'check_resume_space', return_value={}) as prefix):
+                with self.assertRaisesRegex(ValueError, 'controller headroom'):
+                    import_corpus.main()
+                free.assert_called_once_with(self.output)
+                adopt.assert_not_called()
+                prefix.assert_not_called()
+                self.assertEqual(json.loads(state_path.read_text()), state)
+                self.spawn.assert_not_called()
+
+    def test_import_control_quota_can_drop_during_database_check(self):
+        self.check_import_after_database_probe(replace=False)
+
+    def test_import_rejects_replaced_directory_before_transfer_or_launch(self):
+        self.check_import_after_database_probe(replace=True)
+
+    def check_import_after_database_probe(self, *, replace):
+        state_path = self.interrupted_import()
+        saved = state_path.read_bytes()
+        database = self.output / 'database'
+        destination = self.root / 'new'
+        destination.mkdir()
+        prior = json.loads(saved)
+        (database / 'import-progress.json').write_text('{}')
+        for target in (destination, self.output):
+            checked = False
+            moved = self.root / ('old-' + target.name)
+
+            def probe(path):
+                nonlocal checked
+                if path == database:
+                    checked = True
+                if path == target and checked:
+                    if not replace:
+                        return 0
+                    path.rename(moved)
+                    path.mkdir()
+                return 1 << 50
+
+            with self.subTest(target=target), patch.object(import_corpus, 'available_bytes', side_effect=probe):
+                with self.assertRaisesRegex(ValueError, 'directory changed' if replace else 'controller headroom'):
+                    if target == self.output:
+                        import_corpus.main()
+                    else:
+                        import_corpus.adopt_database(target, dict(identity=prior['identity']), {}, self.output)
+                if replace:
+                    self.assertEqual(list(target.iterdir()), [])
+                source = moved if replace and target == self.output else self.output
+                self.assertTrue((source / 'database').is_dir())
+                self.assertEqual((source / 'state.json').read_bytes(), saved)
+                self.spawn.assert_not_called()
+
+    def test_completed_import_rechecks_artifacts_without_space_probe(self):
+        state_path = self.interrupted_import()
+        state = json.loads(state_path.read_text())
+        state['phase'] = 'completed'
+        state['result']['status'] = 'passed'
+        state_path.write_text(json.dumps(state))
+        with patch.object(import_corpus, 'available_bytes', side_effect=AssertionError('unexpected probe')):
+            self.assertEqual(import_corpus.main(), 0)
+            self.assertEqual(json.loads(state_path.read_text()), state)
+            log = self.output / state['attempts'][0]['id'] / 'producer.log'
+            log.write_text('altered')
+            with self.assertRaisesRegex(ValueError, 'completed import artifact changed'):
+                import_corpus.main()
+        self.spawn.assert_not_called()
 
     def test_import_new_database_quota(self):
         self.check_import(self.output / 'database', 0, 'disk reservation reached')
