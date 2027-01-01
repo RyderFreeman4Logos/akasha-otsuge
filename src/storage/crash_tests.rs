@@ -16,6 +16,7 @@ thread_local! {
 
 tokio::task_local! {
     pub(crate) static TRANSACTION_BEGINS: std::cell::Cell<usize>;
+    pub(crate) static OUTBOX_GETS: std::cell::Cell<usize>;
 }
 
 pub(crate) fn checkpoint(phase: &str) {
@@ -1164,6 +1165,66 @@ async fn memory_outbox_keeps_order_and_releases_its_snapshot_before_memory_work(
             store.memory_outbox()(seq).unwrap_err().code,
             "STORAGE_CORRUPT"
         );
+    }
+    store.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn sparse_outbox_prefix_stops_at_memory_boundaries_and_rejects_bad_rows() {
+    let root = std::env::temp_dir().join(format!("akasha-outbox-prefix-{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    let _fixture = OwnedFixture(root.clone());
+    let store = Storage::open(&config(&root)).await.unwrap();
+    let mut tx = store.tree.begin().unwrap();
+    for seq in (5..=63).filter(|&n| n != 14 && n != 39) {
+        let reference = |kind, id: &str| RevisionRef {
+            key: RecordKey {
+                kind,
+                id: id.to_owned(),
+            },
+            commit_seq: seq,
+        };
+        let mut entry = OutboxEntry {
+            commit_seq: seq,
+            revisions: vec![reference(RecordKind::Job, "metadata")],
+        };
+        if seq == 13 {
+            entry.revisions.push(reference(RecordKind::Memory, "z"));
+            entry.revisions.push(reference(RecordKind::Memory, "a"));
+        }
+        if seq == 48 {
+            entry.commit_seq -= 1;
+        }
+        if seq == 57 {
+            entry.revisions[0].commit_seq -= 1;
+        }
+        tx.set(
+            format!("outbox/{seq:020}").as_bytes(),
+            serde_json::to_vec(&entry).unwrap(),
+        )
+        .unwrap();
+    }
+    tx.commit().await.unwrap();
+    drop(tx);
+
+    let scan = |first, last| {
+        let mut read = store.memory_outbox_prefix();
+        for seq in [first, first + 1] {
+            assert_eq!(read(seq, last).unwrap(), (seq, Vec::new()));
+        }
+        read(first + 2, last)
+    };
+    let (through, rows) = scan(5, 31).unwrap();
+    assert_eq!(through, 13);
+    assert_eq!(
+        rows.iter().map(|r| r.key.id.as_str()).collect::<Vec<_>>(),
+        ["z", "a"]
+    );
+    assert_eq!(scan(17, 25).unwrap(), (25, Vec::new()));
+    assert_eq!(scan(17, 63).unwrap(), (32, Vec::new()));
+    assert_eq!(scan(33, 63).unwrap_err().code, "OUTBOX_GAP");
+    for first in [40, 49] {
+        assert_eq!(scan(first, 63).unwrap_err().code, "STORAGE_CORRUPT");
     }
     store.close().await.unwrap();
 }

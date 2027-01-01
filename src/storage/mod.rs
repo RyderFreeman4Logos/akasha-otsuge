@@ -866,27 +866,72 @@ impl Storage {
     }
 
     fn outbox_in(tx: &Transaction, seq: u64) -> Result<Option<OutboxEntry>> {
+        #[cfg(test)]
+        let _ = crash_tests::OUTBOX_GETS.try_with(|n| n.set(n.get() + 1));
         record(tx, format!("outbox/{seq:020}").as_bytes())
     }
 
-    // Scan a committed prefix. Release the snapshot before any Memory work can await.
+    // Point readers can skip sequences when they already have an empty-row proof.
     pub(crate) fn memory_outbox(&self) -> impl FnMut(u64) -> Result<Vec<RevisionRef>> + '_ {
+        let mut read = self.memory_outbox_prefix();
+        move |seq| read(seq, seq).map(|(_, references)| references)
+    }
+
+    // All rows before the returned sequence have no Memory references. Never
+    // carry the native cursor or a snapshot containing Memory across an await.
+    pub(crate) fn memory_outbox_prefix(
+        &self,
+    ) -> impl FnMut(u64, u64) -> Result<(u64, Vec<RevisionRef>)> + '_ {
+        use surrealkv::LSMIterator;
+
         let mut snapshot = None;
-        move |seq| {
-            let tx = match &snapshot {
-                Some(tx) => tx,
-                None => snapshot.insert(self.tree.begin()?),
+        move |mut seq: u64, end: u64| {
+            let (first, tx) = match &snapshot {
+                Some(pair) => pair,
+                None => snapshot.insert((seq, self.tree.begin()?)),
             };
-            let mut entry =
-                Self::outbox_in(tx, seq)?.ok_or_else(|| StorageError::new("OUTBOX_GAP"))?;
-            if entry.commit_seq != seq || entry.revisions.iter().any(|r| r.commit_seq != seq) {
-                return Err(StorageError::new("STORAGE_CORRUPT"));
-            }
-            entry.revisions.retain(|r| r.key.kind == RecordKind::Memory);
-            if !entry.revisions.is_empty() || seq.is_multiple_of(32) {
+            let last = end.min(seq.checked_next_multiple_of(32).unwrap_or(u64::MAX));
+            // Avoid cursor setup on dense evidence/Memory pairs and short tails.
+            let mut cursor = if seq.saturating_sub(*first) >= 2 && last.saturating_sub(seq) >= 3 {
+                let mut rows = tx.range(
+                    format!("outbox/{seq:020}").into_bytes(),
+                    format!("outbox/{last:020}\0").into_bytes(),
+                )?;
+                rows.seek_first()?;
+                Some(rows)
+            } else {
+                None
+            };
+            let references = loop {
+                let mut entry: OutboxEntry = match &cursor {
+                    Some(rows)
+                        if rows.valid()
+                            && rows.key().user_key() == format!("outbox/{seq:020}").as_bytes() =>
+                    {
+                        serde_json::from_slice(&rows.value()?)?
+                    }
+                    _ => {
+                        Self::outbox_in(tx, seq)?.ok_or_else(|| StorageError::new("OUTBOX_GAP"))?
+                    }
+                };
+                if entry.commit_seq != seq || entry.revisions.iter().any(|r| r.commit_seq != seq) {
+                    return Err(StorageError::new("STORAGE_CORRUPT"));
+                }
+                entry.revisions.retain(|r| r.key.kind == RecordKind::Memory);
+                if !entry.revisions.is_empty() || seq >= last {
+                    break entry.revisions;
+                }
+                let Some(rows) = &mut cursor else {
+                    break Vec::new();
+                };
+                rows.next()?;
+                seq += 1;
+            };
+            drop(cursor);
+            if !references.is_empty() || seq.is_multiple_of(32) {
                 snapshot = None;
             }
-            Ok(entry.revisions)
+            Ok((seq, references))
         }
     }
 

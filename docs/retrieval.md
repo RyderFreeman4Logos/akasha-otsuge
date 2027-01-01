@@ -210,6 +210,14 @@ The 4,096-outcome limit still applies to dense ranges. Both limits include
 the rest of the current transaction. The daemon publishes all ranges and
 the watermark in one commit. An interrupted sparse checkpoint can replay up
 to 8,192 sequences. Each range keeps the existing on-disk format.
+
+During bulk lexical sync, two consecutive metadata-only reads allow a bounded
+forward scan. The reader checks every outbox sequence and revision reference
+and stops at the first Memory change. It releases the cursor before processing
+that change. Scans stay within the current 32-entry snapshot and stop before
+the next cancellation check. The vector pass can reuse the existing proof of
+empty sequences. Incremental syncs and search tail checks keep point reads.
+
 The State key `search/completion-range/<generation>/<first>` contains inclusive
 `first` and `last` sequences. Entry `i` of `outcomes_by_outbox_memory_order`
 corresponds to outbox sequence `first + i`. Its values follow that transaction's
