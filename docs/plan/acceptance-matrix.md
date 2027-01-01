@@ -1,6 +1,6 @@
 # MVP-028 逐项验收记录
 
-最近核对日期为 2026-12-09 UTC。初版证据基线为 [a177d6e23568][baseline]。本表按产品契约列出 24 项结果。测试源码给出可运行入口，公开结果链接到报告或回执，各自保留实际运行的提交、环境和限制。[该提交的公开 CI][main-ci] 通过。各版 Linux CI 下载件的成绩列在对应行。正式发行标签、附件校验和及同一发行提交的完整验收和下载复测仍待 [#28][i28]。
+共同候选记录更新至 2027-01-01 UTC。初版证据基线为 [a177d6e23568][baseline]。本表按产品契约列出 24 项结果。测试源码给出可运行入口，公开结果链接到报告或回执，各自保留实际运行的提交、环境和限制。[该提交的公开 CI][main-ci] 通过。各版 Linux CI 下载件的成绩列在对应行。正式发行标签、附件校验和及同一发行提交的完整验收和下载复测仍待 [#28][i28]。
 
 “组件通过”和“局部通过”均按行内所列用例判定。最后一列保留 12 月 2 日下载件 `5415c933` 的实测范围；后续下载件与原库试验的实测范围见下方共同候选记录。真人盲评、原始规模负载以及正式标签的下载重装仍待完成。[历史包][frozen] · [共同下载件 95e746a9][dec4-pkg] · [验收门槛][docs-spec-09-md] · [MVP-028 原始验收][docs-spec-issues-mvp-028-md]
 
@@ -69,9 +69,13 @@ Pi 1.4.0 候选包演练在隔离存储和确定性本地协议响应下串联�
 
 ## 共同候选与历史验收范围
 
+Linux 候选 `31e4e0bd` 的制品 `18353612022` 通过 16 次冷查询。Claude 终端初始化首次失败，补入同一提交的两个只读 Python 文件后，完整复测通过 16 项生命周期检查、16 条宿主路径、16 种调用组合和 9 个指南示例。升级、Linux 演练及两项实际计时测试通过。60 项冻结题中有 27 对可执行，33 对缺少登记输入。Grill 脚本覆盖了纠正与压缩后恢复。上述检查使用本地响应，真实模型用量和真人盲评仍待验证。[制品、哈希及各项结果][dec31-pkg]
+
+该制品在同一块 SSD 上以 100 个客户端分别运行 512 MiB、1 GiB 和 2 GiB 三档，每档 1,800 秒，均未通过。关库后独立核对了全部 34,936 份已确认原文。另有 108 次写入未收到确认，其中 26 次已提交，82 次未找到载荷。512 MiB 档在区间内完成 17,947 次原文写入，低于 18,000 次的下限，写入 P95 为 7.637 秒。突发请求虽已核对，观测器却在外层作用域检查了属于下层的内存限制。三档均缺少完整的同步资源采样，发行仍受阻。[规模、突发及观测缺口][dec31-scale] · [临时文件回收][space-receipts]
+
 `ad3bb9ec` 在修改历史后的原库完成同步并发布两个索引水位。Linux 下载件 `95e746a9` 在原始 50 GB 索引的 16 次冷查询中均把预期修订排在首位。该包还通过了安装回滚、真实时钟与原始数据库迁移。60 项冻结题的离线准入仍为 27 对可执行、33 对因权限拒绝，V02 另缺前序输入。54 份历史答复待真人盲评。[下载件及哈希][dec4-pkg] · [同步][dec4-sync] · [冷查询][dec4-cold] · [安装和时钟][dec4-install] · [迁移][dec4-migration] · [冻结题][dec4-inputs]
 
-随后在同一 50 GB 库、2 GiB 档和两个作业槽上，各用 100 客户端测试一分钟。`b178e51` 和 `bcd3f17` 分别完成 50 和 72 次限时写入，要求为 600 次。写入 P95 分别为 97.27 和 103.72 秒，要求为 5 秒。每版各测一次，保留操作系统文件缓存。排空后逐项核对了两版全部 110 和 132 份写入回执。验收要求在 512 MiB 和 2 GiB 档各跑满 30 分钟。另计划测量 1 GiB 档。[成对试验][dec4-pair] · [发行待办](todo.md)
+随后在同一 50 GB 库、2 GiB 档和两个作业槽上，各用 100 客户端测试一分钟。`b178e51` 和 `bcd3f17` 分别完成 50 和 72 次限时写入，要求为 600 次。写入 P95 分别为 97.27 和 103.72 秒，要求为 5 秒。每版各测一次，保留操作系统文件缓存。排空后逐项核对了两版全部 110 和 132 份写入回执。验收要求在 512 MiB 和 2 GiB 档各跑满 30 分钟。当时另计划测量 1 GiB 档。[成对试验][dec4-pair] · [发行待办](todo.md)
 
 本地构建 `9c70d70` 在原库序号 1,899 上核对了同一组 100 条历史记录。2 GiB 档首次分页为 3,885 页，同进程重复读取均为 97 页。512 MiB 档的一次冷重开遇到 10 秒 IPC 超时。另一个冷进程在相同期限内用 7.224 秒完成。两次结果均保留。[历史分页与重试][dec4-hist]
 
@@ -388,6 +392,9 @@ A5 进程退出前的采样为 500,573 行词法记录和 313,195 个向量。12
 [tail-sync]: https://github.com/RyderFreeman4Logos/akasha-otsuge/issues/197#issuecomment-7392850168
 [tail-proof]: https://github.com/RyderFreeman4Logos/akasha-otsuge/pull/198#issuecomment-7393043443
 [i199]: https://github.com/RyderFreeman4Logos/akasha-otsuge/issues/199
+[dec31-pkg]: https://github.com/RyderFreeman4Logos/akasha-otsuge/issues/182#issuecomment-8264240580
+[dec31-scale]: https://github.com/RyderFreeman4Logos/akasha-otsuge/issues/65#issuecomment-8266255871
+[space-receipts]: https://github.com/RyderFreeman4Logos/akasha-otsuge/issues/221#issuecomment-8268705893
 [dec4-pkg]: https://github.com/RyderFreeman4Logos/akasha-otsuge/issues/182#issuecomment-7395136459
 [dec4-sync]: https://github.com/RyderFreeman4Logos/akasha-otsuge/issues/197#issuecomment-7395125736
 [dec4-cold]: https://github.com/RyderFreeman4Logos/akasha-otsuge/issues/199#issuecomment-7395120948

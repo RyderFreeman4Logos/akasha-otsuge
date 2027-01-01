@@ -454,7 +454,8 @@ async def run(plan_path, config_path, root):
             config_epoch=admission["config_sha256"],
         )
 
-    async def sample(number, group_path=None):
+    async def sample(number, group_path=None, slot_wait_s=None):
+        timing = dict(slot_wait_s=slot_wait_s, status_started=time.monotonic())
         status_error = None
         try:
             status = await ops.request(dict(op="status"), f"{plan['run_id']}/metrics/{number}")
@@ -488,6 +489,7 @@ async def run(plan_path, config_path, root):
                     "code": measurement["error"],
                     "observed_monotonic_s": time.monotonic(),
                 }
+        timing["index_started"] = time.monotonic()
         # The authenticated index observer reads only the bounded active-job index.
         try:
             index = await ops.request(
@@ -499,6 +501,7 @@ async def run(plan_path, config_path, root):
         except (ValueError, TypeError, KeyError, OperationError, TransportError) as error:
             backlog = None
             backlog_error = str(error)[:500]
+        timing["local_started"] = time.monotonic()
         if status is not None:
             native = status["resources"]["cgroup"]
             group = native["daemon_group"]
@@ -518,6 +521,7 @@ async def run(plan_path, config_path, root):
         row = dict(
             event="sample",
             number=number,
+            sample_timing=timing,
             elapsed_s=time.monotonic() - started,
             observed_monotonic_s=time.monotonic(),
             utc=datetime.datetime.now(datetime.timezone.utc).isoformat(),
@@ -589,9 +593,11 @@ async def run(plan_path, config_path, root):
             while not done.is_set():
                 # Include the active write in the bound. Skip windows closed under
                 # backpressure just as for a slow observation.
+                requested = time.monotonic()
                 await writer.slots.acquire()
+                acquired = time.monotonic()
                 number = 0 if number is None else next_sample_tick(
-                    number, time.monotonic() - bounds["started_monotonic_s"]
+                    number, acquired - bounds["started_monotonic_s"]
                 )
                 due = bounds["started_monotonic_s"] + number
                 try:
@@ -600,7 +606,7 @@ async def run(plan_path, config_path, root):
                     pass
                 if done.is_set():
                     break
-                group_path = await sample(number, group_path)
+                group_path = await sample(number, group_path, acquired - requested)
             writer.pending.put_nowait(None)
         if (
             sha(plan_path) != admission["plan_sha256"]

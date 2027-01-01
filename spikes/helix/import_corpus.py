@@ -2,11 +2,11 @@
 """Reproduce a pinned corpus into a resumable import without a second JSONL copy."""
 
 import argparse
+from contextlib import ExitStack
 import fcntl
 import json
 import os
 import pathlib
-import shutil
 import subprocess
 import sys
 import time
@@ -154,10 +154,13 @@ def adopt_database(run, state, corpus, source=None, *, manifest=None):
         publish(run / "state.json", state)
 
 
-def stop(unit, child):
-    if child.poll() is None:
-        subprocess.run(["systemctl", "--user", "stop", unit], check=False, timeout=60)
-        child.wait(timeout=60)
+def stop(unit, child, *, failed=False):
+    # The systemd-run client can exit before its transient unit.
+    if failed or child.poll() is None:
+        try:
+            subprocess.run(["systemctl", "--user", "stop", unit], check=failed, timeout=60)
+        finally:
+            child.wait(timeout=60)
 
 
 def main():
@@ -170,7 +173,11 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--resume", action="store_true")
     mode.add_argument("--adopt-run", type=pathlib.Path, help="explicitly transfer a stopped partial import to this new binary/run")
-    args = parser.parse_args()
+    with ExitStack() as locks:
+        return _run(parser.parse_args(), locks)
+
+
+def _run(args, locks):
     inputs, manifest_path, run = args.input.resolve(strict=True), args.manifest.resolve(strict=True), args.run.resolve()
     # Preserve the venv invocation path; resolving its symlink discards PyArrow.
     data_python = args.python.absolute()
@@ -201,7 +208,7 @@ def main():
     if args.resume:
         if (run / "OWNER").read_text() != OWNER or not state_path.is_file():
             raise ValueError("resume requires an owned import run and its state")
-        owner_lock = (run / "controller.lock").open("a")
+        owner_lock = locks.enter_context((run / "controller.lock").open("a"))
         fcntl.flock(owner_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         state = json.loads(state_path.read_text())
         if state["identity"] != identity or digest(run / "probe") != state["binary_sha256"]:
@@ -222,7 +229,7 @@ def main():
         if available_bytes(run.parent) < required:
             raise ValueError("insufficient disk for authority, two index generations, scratch and reserve")
         run.mkdir(mode=0o700)
-        owner_lock = (run / "controller.lock").open("a")
+        owner_lock = locks.enter_context((run / "controller.lock").open("a"))
         fcntl.flock(owner_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         (run / "OWNER").write_text(OWNER)
         subprocess.run(["cp", "--reflink=auto", "--", args.binary.resolve(strict=True), run / "probe"], check=True)
@@ -233,8 +240,10 @@ def main():
                  "controller": process_identity(os.getpid()), "phase": "prepared"}
         if args.adopt_run:
             adopt_database(run, state, manifest["corpus"], args.adopt_run, manifest=manifest_path)
-    if args.resume or args.adopt_run:
-        state["resume_prefix"] = check_resume_space(run / "database", identity, manifest["corpus"],
+    database = run / "database"
+    database_ready = bool(args.resume or args.adopt_run)
+    if database_ready:
+        state["resume_prefix"] = check_resume_space(database, identity, manifest["corpus"],
                                                    state.get("resume_prefix"), manifest=manifest_path)
     attempt_id = uuid.uuid4().hex
     attempt_dir = run / attempt_id
@@ -248,7 +257,7 @@ def main():
     producer_command = common + ["--unit=" + units[0], "-p", "MemoryMax=8589934592", str(data_python), str(prepare), "stream", str(inputs), str(manifest_path)]
     consumer_command = common + [*scratch_environment(plan["scratch_bytes"] + plan["free_reserve_bytes"]), "--unit=" + units[1], "-p", "MemoryMax=2147483648", "-p", "Environment=AKASHA_SPIKE_PROFILE=high",
                                  sys.executable, str(observer), str(attempt_dir / "memory.jsonl"), str(run / "probe"),
-                                 str(run / "database"), "--resume-load" if args.resume or args.adopt_run else "--load", "/dev/stdin", str(manifest_path)]
+                                 str(database), "--resume-load" if database_ready else "--load", "/dev/stdin", str(manifest_path)]
     attempt.update(producer_command=producer_command, consumer_command=consumer_command)
     publish(state_path, state)
     started = time.monotonic()
@@ -260,10 +269,21 @@ def main():
             consumer = subprocess.Popen(consumer_command, stdin=producer.stdout, stdout=consumer_log, stderr=subprocess.STDOUT)
             producer.stdout.close()
             while True:
-                free = shutil.disk_usage(run).free
+                free = available_bytes(run)
+                # A fresh loader creates the database. Once present, its own
+                # quota must remain observable even if the controller has room.
+                if not database_ready:
+                    try:
+                        database.lstat()
+                    except FileNotFoundError:
+                        pass
+                    else:
+                        database_ready = True
+                if database_ready and free >= reserved_during_import:
+                    free = min(free, available_bytes(database))
                 if free < reserved_during_import:
                     raise RuntimeError("disk reservation reached; stop before consuming next-generation or safety reserve")
-                progress_path = run / "database/import-progress.json"
+                progress_path = database / "import-progress.json"
                 progress = json.loads(progress_path.read_text()) if progress_path.exists() else {"completed": 0, "total": manifest["corpus"]["documents"]}
                 progress.update(controller=process_identity(os.getpid()), elapsed_controller_s=time.monotonic() - started,
                                 free_bytes=free, reserved_bytes=reserved_during_import, active_attempt=attempt_id)
@@ -275,13 +295,13 @@ def main():
                     break
                 time.sleep(2)
         except Exception as error:
-            failure = str(error)
+            failure = str(error) or type(error).__name__
         finally:
             for unit, child in zip(units, [producer, consumer]):
                 if child is not None:
                     try:
-                        stop(unit, child)
-                    except (OSError, subprocess.TimeoutExpired) as error:
+                        stop(unit, child, failed=failure is not None)
+                    except (OSError, subprocess.SubprocessError) as error:
                         failure = f"{failure or 'cleanup failed'}; {unit}: {error}"
     attempt.update(producer_exit=producer.returncode if producer else None, consumer_exit=consumer.returncode if consumer else None,
                    elapsed_seconds=time.monotonic() - started)
