@@ -419,8 +419,10 @@ async fn pending_wal_write_does_not_block_old_snapshot_reads() {
         drop(gate);
         result
     });
-    let next = request("second");
-    let mut submission = Box::pin(store.commit(&next));
+    let mut next = request("second");
+    next.changes
+        .retain(|change| matches!(change.key.kind, RecordKind::Job | RecordKind::State));
+    let mut submission = Box::pin(store.commit_job(next.clone(), false));
     assert!(futures::poll!(&mut submission).is_pending());
     paused.await.unwrap();
     drop(submission);
@@ -458,6 +460,15 @@ async fn pending_wal_write_does_not_block_old_snapshot_reads() {
     let receipt = store.receipt("second").unwrap().unwrap();
     assert_eq!(receipt.commit_seq, first.commit_seq + 1);
     assert_eq!(store.commit(&next).await.unwrap(), receipt);
+    // A detached publication and its replay must leave both heads cold.
+    assert_eq!(store.commit_job(next, false).await.unwrap(), receipt);
+    TRANSACTION_BEGINS.sync_scope(Default::default(), || {
+        for revision in &receipt.revisions {
+            let row = store.current_for_poll(&revision.key).unwrap().unwrap();
+            assert_eq!(row.commit_seq, receipt.commit_seq);
+        }
+        assert_eq!(TRANSACTION_BEGINS.with(std::cell::Cell::get), 2);
+    });
     assert_eq!(marker.metadata().unwrap().len(), 0);
     store.close().await.unwrap();
 }
@@ -875,13 +886,14 @@ fn each_storage_profile_bounds_cached_value_log_readers() {
 fn inline_revision_drops_unused_compression_capacity() {
     let mut change = request("inline").changes.remove(0);
     change.content = "\0".repeat(MAX_RECORD_CONTENT_BYTES);
-    let encoded = change.compressed_revision(42).unwrap();
+    let (encoded, digest) = change.compressed_revision(42).unwrap();
     assert!(encoded.len() <= VLOG_THRESHOLD);
     assert!((encoded.len() + 10..=2 * encoded.len()).contains(&encoded.capacity()));
     let stored: Revision = serde_json::from_slice(&decompress_revision(&encoded).unwrap()).unwrap();
     assert_eq!(stored.key, change.key);
     assert_eq!(stored.content, change.content);
     assert_eq!(stored.commit_seq, 42);
+    assert_eq!(stored.content_sha256, digest);
     assert_eq!(stored.content_sha256, hash(change.content.as_bytes()));
 }
 

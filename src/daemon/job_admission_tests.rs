@@ -29,6 +29,69 @@ async fn submit_search(service: &Arc<Service>, scope: &Scope, id: &str) {
 }
 
 #[tokio::test]
+async fn capture_transitions_reuse_only_published_job_and_active_heads() {
+    use crate::storage::crash_tests::TRANSACTION_BEGINS;
+
+    let (root, service, binding) =
+        fixture("published-heads", "[runtime]\nmax_concurrent_jobs=1").await;
+    let id = "capture";
+    let path = root.0.join("capture.jsonl");
+    let frame = json!({"schema_version":1,"event":{
+        "event_id":id,"source_version":"1","runtime_instance":"test","branch":"main",
+        "parent":null,"fork_cutoff":null,"event_time_ms":null,"observed_time_ms":1,
+        "visibility":"tool","kind":{"kind":"execution"},"text":"x".repeat(4096)
+    },"raw_hex":"78".repeat(4096)});
+    std::fs::write(&path, format!("{frame}\n")).unwrap();
+    let storage = &service.storage;
+    let poll = |state: &str| {
+        let rows = TRANSACTION_BEGINS.sync_scope(Default::default(), || {
+            let rows = [job_key(id), active_key()]
+                .map(|key| storage.current_for_poll(&key).unwrap().unwrap());
+            assert_eq!(TRANSACTION_BEGINS.with(std::cell::Cell::get), 0, "{state}");
+            rows
+        });
+        for row in &rows {
+            assert_eq!(storage.current(&row.key).unwrap().as_ref(), Some(row));
+        }
+        assert_eq!(Service::decode_job(id, &rows[0]).unwrap().state, state);
+        rows
+    };
+    let before = storage.sequence().unwrap();
+    service.submit(id.into(), binding, path).await.unwrap();
+    let [queued, active] = poll("queued");
+    assert!(service.claim(id, 0).await.unwrap());
+    let [running, unchanged] = poll("running");
+    assert_eq!(unchanged, active);
+    service.clone().execute_job(id.into()).await.unwrap();
+    let [done, empty] = poll("succeeded");
+    assert_eq!(empty.content, "[]");
+    assert_eq!(done.commit_seq, before + 8);
+    for row in [&queued, &active, &running] {
+        assert_eq!(
+            storage.at(&row.key, row.commit_seq).unwrap().as_ref(),
+            Some(row)
+        );
+    }
+
+    // Replaying the original storage request must not republish either old head.
+    service
+        .save_job(
+            &Service::decode_job(id, &queued).unwrap(),
+            None,
+            vec![Change {
+                key: active.key,
+                expected_revision: active.previous,
+                content: active.content,
+            }],
+        )
+        .await
+        .unwrap();
+    assert_eq!(storage.sequence().unwrap(), done.commit_seq);
+    assert_eq!(poll("succeeded"), [done, empty]);
+    storage.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn admission_reuses_queued_heads_until_claim() {
     let (root, service, binding) = fixture("hot-queue", "[runtime]\nmax_queued_jobs=1").await;
     let submit = |id: &str| service.submit(id.into(), binding.clone(), root.0.join(id));

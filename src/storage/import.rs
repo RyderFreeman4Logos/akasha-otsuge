@@ -600,10 +600,8 @@ impl Storage {
                     return Err(invalid());
                 }
             } else {
-                tx.set(
-                    change.key.revision(seq).as_bytes(),
-                    change.compressed_revision(seq)?,
-                )?;
+                let (encoded, _) = change.compressed_revision(seq)?;
+                tx.set(change.key.revision(seq).as_bytes(), encoded)?;
             }
         }
         if !resumed {

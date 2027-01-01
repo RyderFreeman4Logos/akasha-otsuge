@@ -15,7 +15,7 @@ pub(crate) struct ReadState {
     heads: BTreeMap<RecordKey, Revision>,
     empty_state_heads: Vec<RecordKey>,
     empty_head_range: Option<(RecordKey, RecordKey)>,
-    invalidations: u64,
+    pub(super) invalidations: u64,
     #[cfg(test)]
     head_hits: usize,
     #[cfg(test)]
@@ -52,11 +52,11 @@ impl ReadState {
 
     fn charge(row: &Revision) -> usize {
         // Include both copies of the key, the digest and tree/allocator overhead.
-        512 + 2 * row.key.id.len() + row.content.len()
+        512 + row.key.id.len() + row.key.id.capacity() + row.content.capacity()
     }
 
-    fn remember(&mut self, row: &Revision, cap: usize) {
-        let charge = Self::charge(row);
+    fn remember(&mut self, row: Revision, cap: usize) {
+        let charge = Self::charge(&row);
         if charge > cap {
             return;
         }
@@ -64,12 +64,12 @@ impl ReadState {
             self.heads.clear();
             self.bytes = 0;
         }
-        self.heads.insert(row.key.clone(), row.clone());
+        self.heads.insert(row.key.clone(), row);
         self.bytes += charge;
     }
 
-    fn remember_poll(&mut self, row: &Revision, cap: usize, before: u64) {
-        // Another poll may have filled this key while the writer lease was released.
+    fn remember_poll(&mut self, row: Revision, cap: usize, before: u64) {
+        // Another writer or poll may have won while publication or a cold read was finishing.
         if before != u64::MAX && before == self.invalidations && !self.heads.contains_key(&row.key)
         {
             self.remember(row, cap);
@@ -159,7 +159,7 @@ impl CurrentRead<'_> {
             return Ok(None);
         };
         let cap = super::head_cache_mib(self.store.budget_mib()) * super::MIB;
-        self.state.remember(&row, cap);
+        self.state.remember(row.clone(), cap);
         Ok(Some(row))
     }
 
@@ -466,18 +466,20 @@ impl Storage {
         let point = self.latest_read_point()?;
         check(&point)?;
         let row = point.get(key)?;
-        if let Some(before) = before {
-            self.cache_poll(row.as_ref(), before);
+        if let Some(before) = before
+            && row.is_some()
+        {
+            self.cache_poll(row.iter().cloned(), before);
         }
         Ok(row)
     }
 
-    fn cache_poll(&self, row: Option<&Revision>, before: u64) {
-        if let Some(row) = row
-            && let Some((_lease, mut state)) = self.try_poll_state()
-        {
+    pub(super) fn cache_poll(&self, rows: impl Iterator<Item = Revision>, before: u64) {
+        if let Some((_lease, mut state)) = self.try_poll_state() {
             let cap = super::head_cache_mib(self.budget_mib()) * super::MIB;
-            state.remember_poll(row, cap, before);
+            for row in rows {
+                state.remember_poll(row, cap, before);
+            }
         }
     }
 
@@ -537,8 +539,8 @@ impl Storage {
             && let Some((_lease, mut state)) = self.try_poll_state()
         {
             state.remember_empty_state(key, before);
-        } else {
-            self.cache_poll(row.as_ref(), before);
+        } else if row.is_some() {
+            self.cache_poll(row.iter().cloned(), before);
         }
         Ok(row)
     }
@@ -830,12 +832,12 @@ mod tests {
             content_sha256: "0".repeat(64),
         };
         let cap = ReadState::charge(&row);
-        state.remember(&row, cap);
+        state.remember(row.clone(), cap);
         row.key.id = "long".into();
-        state.remember(&row, cap);
+        state.remember(row.clone(), cap);
         assert_eq!(state.heads.keys().next().unwrap().id, "a");
         row.key.id = "b".into();
-        state.remember(&row, cap);
+        state.remember(row.clone(), cap);
         assert_eq!(state.heads.len(), 1);
         assert_eq!(state.bytes, cap);
         assert!(
@@ -847,20 +849,26 @@ mod tests {
         assert!(state.heads.is_empty());
         assert_eq!(state.bytes, 0);
 
+        // A moved job buffer may have considerably more capacity than its text.
+        let mut spare = row.clone();
+        spare.content.reserve(cap);
+        state.remember_poll(spare, cap, state.invalidations);
+        assert!(state.heads.is_empty());
+
         let before = state.invalidations;
         state.invalidate(&row.key);
-        state.remember_poll(&row, cap, before);
+        state.remember_poll(row.clone(), cap, before);
         assert!(
             state.heads.is_empty(),
             "a stale cold read repopulated the cache"
         );
-        state.remember_poll(&row, cap * 2, state.invalidations);
-        state.remember_poll(&row, cap * 2, state.invalidations);
+        state.remember_poll(row.clone(), cap * 2, state.invalidations);
+        state.remember_poll(row.clone(), cap * 2, state.invalidations);
         assert_eq!(state.bytes, cap);
         state.invalidations = u64::MAX;
         state.invalidate(&row.key);
         assert_eq!(state.invalidations, u64::MAX);
-        state.remember_poll(&row, cap, u64::MAX);
+        state.remember_poll(row, cap, u64::MAX);
         assert!(state.heads.is_empty());
     }
 

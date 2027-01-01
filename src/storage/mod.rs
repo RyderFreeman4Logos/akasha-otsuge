@@ -95,6 +95,7 @@ pub struct CommitReceipt {
 
 pub(crate) enum CommitPlan {
     Write(CommitRequest),
+    WriteJob(CommitRequest),
     Reuse(CommitReceipt),
 }
 
@@ -267,7 +268,8 @@ pub(crate) fn hash(bytes: &[u8]) -> String {
 }
 
 impl Change {
-    fn compressed_revision(&self, seq: u64) -> Result<Vec<u8>> {
+    fn compressed_revision(&self, seq: u64) -> Result<(Vec<u8>, String)> {
+        let content_sha256 = hash(self.content.as_bytes());
         // Format 2 readers accept both objects and sequences. Keep Revision and
         // RecordKey field order fixed for these on-disk sequences.
         let bytes = serde_json::to_vec(&(
@@ -275,7 +277,7 @@ impl Change {
             seq,
             self.expected_revision,
             &self.content,
-            hash(self.content.as_bytes()),
+            &content_sha256,
         ))?;
         let mut encoded = zstd::bulk::compress(&bytes, 1)?;
         // Inline values keep this allocation until flush. Leave space for the
@@ -283,7 +285,7 @@ impl Change {
         if encoded.len() <= VLOG_THRESHOLD && encoded.capacity() > 2 * encoded.len() {
             encoded.shrink_to(encoded.len() + 10);
         }
-        Ok(encoded)
+        Ok((encoded, content_sha256))
     }
 }
 
@@ -518,13 +520,26 @@ impl Storage {
         .await
     }
 
-    /// Persist admitted job transitions and notification delivery receipts under disk pressure.
+    /// Persist notification delivery receipts under disk pressure.
     pub(crate) async fn commit_with_reserved_space(
         &self,
         request: CommitRequest,
     ) -> Result<CommitReceipt> {
         self.commit_admitted(|_, _| Ok(CommitPlan::Write(request)), true, None)
             .await
+    }
+
+    pub(crate) async fn commit_job(
+        &self,
+        request: CommitRequest,
+        use_reserved_space: bool,
+    ) -> Result<CommitReceipt> {
+        self.commit_admitted(
+            |_, _| Ok(CommitPlan::WriteJob(request)),
+            use_reserved_space,
+            None,
+        )
+        .await
     }
 
     async fn commit_admitted(
@@ -549,8 +564,10 @@ impl Storage {
         } else {
             None
         };
-        let request = match prepare(&mut state, point.as_ref())? {
-            CommitPlan::Write(request) => request,
+        let mut job_heads = Vec::new();
+        let (request, cache) = match prepare(&mut state, point.as_ref())? {
+            CommitPlan::Write(request) => (request, None),
+            CommitPlan::WriteJob(request) => (request, Some(&mut job_heads)),
             CommitPlan::Reuse(receipt) => return Ok(receipt),
         };
         request.validate()?;
@@ -572,13 +589,18 @@ impl Storage {
             &mut pending,
             use_reserved_space,
             vacant_key.as_deref(),
+            cache,
         )?;
         if let Some((last, _)) = pending {
             for revision in &receipt.revisions {
                 state.invalidate(&revision.key);
             }
+            let before = state.invalidations;
             drop(state);
             self.publish(tx, last, writer).await?;
+            if !job_heads.is_empty() {
+                self.cache_poll(job_heads.into_iter(), before);
+            }
         }
         Ok(receipt)
     }
@@ -638,7 +660,8 @@ impl Storage {
             };
             request.validate()?;
             let before = pending;
-            let receipt = self.stage(&mut tx, request, &mut pending, false, Some(&head_key))?;
+            let receipt =
+                self.stage(&mut tx, request, &mut pending, false, Some(&head_key), None)?;
             if pending == before {
                 // An immutable head cannot disappear while its receipt survives.
                 return Err(StorageError::new("INVALID_EVIDENCE_RECEIPT"));
@@ -663,6 +686,7 @@ impl Storage {
         use_reserved_space: bool,
         // Exact receipt or evidence head already read for update in this transaction.
         vacant_key: Option<&str>,
+        mut job_heads: Option<&mut Vec<Revision>>,
     ) -> Result<CommitReceipt> {
         request.changes.sort_by(|a, b| a.key.cmp(&b.key));
         let (request_hash, bytes) = {
@@ -692,13 +716,14 @@ impl Storage {
             .checked_add(1)
             .filter(|seq| *seq <= i64::MAX as u64)
             .ok_or_else(|| StorageError::new("SEQUENCE_EXHAUSTED"))?;
-        let mut revisions = Vec::with_capacity(request.changes.len());
+        let count = request.changes.len();
+        let mut revisions = Vec::with_capacity(count);
         tx.set_durability(Durability::Immediate);
         #[cfg(test)]
         crash_tests::checkpoint("before-stage");
-        for change in &request.changes {
+        for change in request.changes {
             let head_key = change.key.head();
-            let previous = if request.changes.len() == 1
+            let previous = if count == 1
                 && change.key.kind == RecordKind::Evidence
                 && vacant_key == Some(head_key.as_str())
             {
@@ -712,10 +737,8 @@ impl Storage {
             if change.key.kind == RecordKind::Evidence && previous != 0 {
                 return Err(StorageError::new("IMMUTABLE_EVIDENCE"));
             }
-            tx.set(
-                change.key.revision(seq).as_bytes(),
-                change.compressed_revision(seq)?,
-            )?;
+            let (encoded, content_sha256) = change.compressed_revision(seq)?;
+            tx.set(change.key.revision(seq).as_bytes(), encoded)?;
             #[cfg(test)]
             crash_tests::checkpoint("partial-stage");
             tx.set_at(head_key.as_bytes(), seq.to_be_bytes().as_slice(), seq + 1)?;
@@ -723,6 +746,18 @@ impl Storage {
                 key: change.key.clone(),
                 commit_seq: seq,
             });
+            // A corrupt future head can pass CAS but would fail read_revision.
+            if let Some(rows) = &mut job_heads
+                && previous < seq
+            {
+                rows.push(Revision {
+                    key: change.key,
+                    commit_seq: seq,
+                    previous: change.expected_revision,
+                    content: change.content,
+                    content_sha256,
+                });
+            }
         }
         let receipt = CommitReceipt {
             request_id: request.request_id,
