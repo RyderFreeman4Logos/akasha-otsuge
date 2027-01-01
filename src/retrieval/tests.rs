@@ -748,10 +748,21 @@ async fn bulk_crash_replays_appends_and_publishes_sparse_ranges_atomically() {
     assert!(store.current(&range(1)).unwrap().is_none());
     assert!(store.current(&range(2049)).unwrap().is_none());
     let mode = &mut SyncMode::for_backlog(target, false, &|| Ok(()));
-    let (progress, window) = index
-        .sync_window(&store, target, 1, mode, &|| Ok(()))
-        .await
-        .unwrap();
+    use crate::storage::crash_tests::OUTBOX_GETS;
+    let (progress, window) = OUTBOX_GETS
+        .scope(Default::default(), async {
+            let result = index
+                .sync_window(&store, target, 1, mode, &|| Ok(()))
+                .await
+                .unwrap();
+            let gets = OUTBOX_GETS.with(std::cell::Cell::get);
+            assert!(
+                gets <= 256,
+                "{gets} point reads for a sparse 2,050-entry window"
+            );
+            result
+        })
+        .await;
     let window = window.unwrap();
     assert!(window.matches(&store, target, 0, target));
     assert_eq!(window.empty.count_set_bits(), target as usize - 2);

@@ -1275,13 +1275,29 @@ impl Index {
         let (end, mut completions) = mode.window(before, target);
         let mut changed = false;
         let mut pending = NativeBatch::new(self.owner.budget_mib);
-        let mut memory_outbox = storage.memory_outbox();
+        let mut memory_outbox = storage.memory_outbox_prefix();
+        let mut page = (before, Vec::new());
         for seq in before + 1..=end {
-            if (seq - before).is_multiple_of(32) {
+            let offset = (seq - before) % 32;
+            if offset == 0 {
                 mode.check()?;
             }
+            if seq > page.0 {
+                // The check itself can cancel, and this same row can close the ledger.
+                let last = if mode.bulk() && offset != 0 {
+                    end.min(seq.saturating_add(31 - offset))
+                } else {
+                    seq
+                };
+                page = memory_outbox(seq, last)?;
+            }
             let mut records = Vec::new();
-            for reference in &memory_outbox(seq)? {
+            let references = if seq == page.0 {
+                page.1.as_slice()
+            } else {
+                &[]
+            };
+            for reference in references {
                 let key = hash(reference.key.id.as_bytes());
                 let memory = storage
                     .serialized_read(|| {
@@ -1341,7 +1357,7 @@ impl Index {
             }
             // Sparse windows may otherwise scan thousands of entries without awaiting.
             if mode.bulk() && seq.is_multiple_of(32) && seq < end {
-                memory_outbox = storage.memory_outbox();
+                memory_outbox = storage.memory_outbox_prefix();
                 tokio::task::yield_now().await;
             }
         }
