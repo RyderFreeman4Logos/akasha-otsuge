@@ -3,6 +3,13 @@
 
 use super::*;
 
+// A window belongs to one partition and one query. Only cache loaders join it.
+#[derive(Default)]
+pub(super) struct PostingBatch {
+    pending: Mutex<Vec<u32>>,
+    rows: OnceCell<(Vec<u32>, RecordBatch)>,
+}
+
 pub(super) struct PostingFileMetadata {
     schema: lance_core::datatypes::Schema,
     num_rows: usize,
@@ -581,13 +588,25 @@ impl PostingListReader {
         .await
     }
 
-    #[instrument(name = "posting_list", level = "debug", skip(self, metrics))]
     pub(in super::super) async fn posting_list_with_policy(
         &self,
         token_id: u32,
         is_phrase_query: bool,
         metrics: &dyn MetricsCollector,
         read_policy: PostingReadPolicy,
+    ) -> Result<PostingList> {
+        self.posting_list_for_batch(token_id, is_phrase_query, metrics, read_policy, None)
+            .await
+    }
+
+    #[instrument(name = "posting_list", level = "debug", skip(self, metrics, batch))]
+    pub(super) async fn posting_list_for_batch(
+        &self,
+        token_id: u32,
+        is_phrase_query: bool,
+        metrics: &dyn MetricsCollector,
+        read_policy: PostingReadPolicy,
+        batch: Option<&PostingBatch>,
     ) -> Result<PostingList> {
         let mut posting = match self.group_range_for_token(token_id) {
             // Grouped path (issue #7040): one cache entry covers rows
@@ -616,8 +635,14 @@ impl PostingListReader {
                         PostingReadPolicy::ReadAhead => (start, end),
                         PostingReadPolicy::CacheAwareExact => (token_id, exact_end),
                     };
-                    self.load_cached_posting_group(token_id, selected_start, selected_end, metrics)
-                        .await?
+                    self.load_cached_posting_group(
+                        token_id,
+                        selected_start,
+                        selected_end,
+                        metrics,
+                        batch,
+                    )
+                    .await?
                 }
             }
             // Fallback for layouts that cannot use row-based groups: one cache
@@ -670,16 +695,13 @@ impl PostingListReader {
         start: u32,
         end: u32,
         metrics: &dyn MetricsCollector,
+        batch: Option<&PostingBatch>,
     ) -> Result<PostingList> {
         let result = self
             .index_cache
             .get_or_insert_with_key_hit(
                 posting_list_group_cache_key(start, end, self.has_impacts),
-                || async move {
-                    metrics.record_part_load();
-                    info!(target: TRACE_IO_EVENTS, r#type=IO_TYPE_LOAD_SCALAR_PART, index_type="inverted", part_id=start);
-                    self.load_posting_list_group(start, end).await
-                },
+                || self.load_posting_list_group(start, end, metrics, batch),
             )
             .await;
         match &result {
@@ -807,17 +829,61 @@ impl PostingListReader {
     /// Read rows `[start, end)` into one compact Arrow-backed cache value.
     /// Positions are excluded; phrase queries load them on demand via
     /// [`Self::read_positions`].
-    async fn load_posting_list_group(&self, start: u32, end: u32) -> Result<PostingListGroup> {
+    async fn load_posting_list_group(
+        &self,
+        start: u32,
+        end: u32,
+        metrics: &dyn MetricsCollector,
+        batch: Option<&PostingBatch>,
+    ) -> Result<PostingListGroup> {
         let mut columns = vec![POSTING_COL, MAX_SCORE_COL, LENGTH_COL];
         if self.has_impacts {
             columns.push(IMPACT_COL);
         }
-        let batch = self
-            .reader
-            .get()
-            .await?
-            .read_range(start as usize..end as usize, Some(&columns))
-            .await?;
+        metrics.record_part_load();
+        info!(target: TRACE_IO_EVENTS, r#type=IO_TYPE_LOAD_SCALAR_PART, index_type="inverted", part_id=start);
+        let load = async |ids: &[u32]| -> Result<RecordBatch> {
+            let reader = self.reader.get().await?;
+            if ids.len() <= 1 {
+                return reader
+                    .read_range(start as usize..end as usize, Some(&columns))
+                    .await;
+            }
+            let ranges = ids
+                .iter()
+                .map(|&id| id as usize..id as usize + 1)
+                .collect::<Vec<_>>();
+            metrics.record_batch_read();
+            let rows = reader.read_ranges(&ranges, Some(&columns)).await?;
+            if rows.num_rows() != ids.len() {
+                return Err(Error::index("incomplete posting batch".to_owned()));
+            }
+            Ok(rows)
+        };
+        let batch = if let Some(window) = batch {
+            debug_assert_eq!(end - start, 1);
+            window.pending.lock().await.push(start);
+            let (ids, rows) = window
+                .rows
+                .get_or_try_init(|| async {
+                    // Let the other misses register. Waiting for all callers would deadlock
+                    // if another query owns one of the same in-flight cache entries.
+                    tokio::task::yield_now().await;
+                    let mut ids = window.pending.lock().await.clone();
+                    ids.sort_unstable();
+                    ids.dedup();
+                    let rows = load(&ids).await?;
+                    Ok::<_, Error>((ids, rows))
+                })
+                .await?;
+            match ids.binary_search(&start) {
+                Ok(slot) => rows.slice(slot, 1),
+                // A cache lookup may finish after the batch started.
+                Err(_) => load(&[]).await?,
+            }
+        } else {
+            load(&[]).await?
+        };
         PostingListGroup::new_packed_with_block_size(
             batch.shrink_to_fit()?,
             self.posting_tail_codec,

@@ -763,15 +763,14 @@ async fn test_into_builder_chunks_postings_by_list_children(
     assert_eq!(actual[NUM_DOCS - 1], (256, 2, vec![0, 10]));
 }
 
-#[tokio::test]
-async fn cache_aware_exact_reads_one_posting_before_bounded_parallel_reads() -> Result<()> {
+async fn distinct_postings_store(size: u64) -> Result<Arc<LanceIndexStore>> {
     let inner = Arc::new(LanceIndexStore::new(
         ObjectStore::memory().into(),
         "postings".into(),
         Arc::new(LanceCache::no_cache()),
     ));
     let mut source = InnerBuilder::new(0, false, TokenSetFormat::Fst);
-    for id in 0..8 {
+    for id in 0..size {
         source.tokens.get_or_add(&format!("t{id}"));
         let doc = source.docs.append(id, 1);
         let mut posting = PostingListBuilder::new(false);
@@ -779,6 +778,104 @@ async fn cache_aware_exact_reads_one_posting_before_bounded_parallel_reads() -> 
         source.posting_lists.push(posting);
     }
     source.write(inner.as_ref()).await?;
+    Ok(inner)
+}
+
+#[tokio::test]
+async fn cache_aware_exact_batches_scattered_singletons_in_query_order() -> Result<()> {
+    let cache = LanceCache::with_backend(Arc::new(QuickCacheBackend::with_capacity(1 << 20)));
+    let mut part = InvertedPartition::load(
+        distinct_postings_store(10).await?,
+        0,
+        None,
+        &cache,
+        TokenSetFormat::Fst,
+    )
+    .await?;
+    Arc::get_mut(&mut part.inverted_list).unwrap().grouping =
+        PostingGrouping::SyntheticFixed { group_size: 2 };
+
+    let mut words: Vec<_> = ["t6", "missing", "t2", "t0", "t6", "t4", "t9", "t8"]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    words.resize(17, "missing".into());
+    // The full group t8/t9 and the singleton t0 meet at position 2.
+    let mut positions = vec![5, 0, 3, 2, 8, 1, 2, 7];
+    positions.extend(9..18);
+    let tokens = Tokens::with_positions(words, positions, DocType::Text);
+    let scorer = MemBM25Scorer::new(10, 10, (0..10).map(|id| (format!("t{id}"), 1)).collect());
+    let params = FtsSearchParams::new();
+    let reference = part
+        .load_posting_lists(
+            &tokens,
+            &params,
+            Operator::Or,
+            &scorer,
+            &NoOpMetricsCollector,
+            false,
+        )
+        .await?
+        .postings;
+    assert_eq!(reference.len(), 6);
+
+    for prewarm in [false, true] {
+        cache.clear().await;
+        if prewarm {
+            // Fetch t6 via its neighbour's full group, and t2 as a singleton.
+            part.inverted_list
+                .posting_list(7, false, &NoOpMetricsCollector)
+                .await?;
+            part.inverted_list
+                .posting_list_with_policy(
+                    2,
+                    false,
+                    &NoOpMetricsCollector,
+                    PostingReadPolicy::CacheAwareExact,
+                )
+                .await?;
+        }
+        // The second t6 shares the first lookup. A partial prewarm leaves t0 and t4 cold.
+        let misses = [true, !prewarm, true, !prewarm, false];
+        let batches = misses
+            .chunks(part.store.io_parallelism().max(1))
+            .filter(|chunk| chunk.iter().filter(|&&cold| cold).count() > 1)
+            .count();
+        for (expected_loads, expected_batches) in [(if prewarm { 3 } else { 5 }, batches), (0, 0)] {
+            let metrics = LocalMetricsCollector::default();
+            let loaded = part
+                .load_posting_lists_with_policy(
+                    &tokens,
+                    &params,
+                    Operator::Or,
+                    &scorer,
+                    &metrics,
+                    PostingLoadOptions::cache_aware_exact(false),
+                )
+                .await?;
+            assert_eq!(loaded.postings.len(), reference.len());
+            for (actual, expected) in loaded.postings.iter().zip(&reference) {
+                assert_eq!(actual.term_index(), expected.term_index());
+                assert_eq!(actual.token(), expected.token());
+                assert_eq!(actual.current_doc_id(), expected.current_doc_id());
+            }
+            assert_eq!(
+                metrics.parts_loaded.load(Ordering::Relaxed),
+                expected_loads,
+                "prewarm={prewarm}"
+            );
+            assert_eq!(metrics.batch_reads(), expected_batches, "prewarm={prewarm}");
+            if prewarm {
+                assert!(metrics.index_cache_hits() >= 2);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn cache_aware_exact_reads_one_posting_before_bounded_parallel_reads() -> Result<()> {
+    let inner = distinct_postings_store(8).await?;
 
     for (count, io_parallelism, fail_token) in [(3, 3, None), (4, 2, None), (3, 3, Some(0))] {
         let control = Arc::new(ControlledPostingReads::new(8));

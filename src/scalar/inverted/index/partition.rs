@@ -1444,58 +1444,86 @@ impl InvertedPartition {
 
         let io_parallelism = self.store.io_parallelism();
         let token_count = token_ids.len();
-        let mut reads = token_ids
-            .into_iter()
-            .map(|(token_id, token_index, position)| {
-                let read_policy = effective_posting_read_policy(
-                    self.inverted_list.as_ref(),
-                    requested_read_policy,
-                    &group_demand_counts,
-                    token_id,
-                );
-                async move {
-                    let posting = match read_policy {
-                        PostingReadPolicy::ReadAhead => {
-                            self.inverted_list
-                                .posting_list(token_id, is_phrase_query, metrics)
-                                .await?
-                        }
-                        PostingReadPolicy::CacheAwareExact => {
-                            self.inverted_list
-                                .posting_list_with_policy(
-                                    token_id,
-                                    is_phrase_query,
-                                    metrics,
-                                    read_policy,
-                                )
-                                .await?
-                        }
-                    };
-
-                    Result::Ok((token_id, token_index, position, posting))
+        let policy_for = |token_id| {
+            effective_posting_read_policy(
+                self.inverted_list.as_ref(),
+                requested_read_policy,
+                &group_demand_counts,
+                token_id,
+            )
+        };
+        let read = async |(token_id, token_index, position), batch: Option<&PostingBatch>| {
+            let policy = policy_for(token_id);
+            let posting = match policy {
+                PostingReadPolicy::ReadAhead => {
+                    self.inverted_list
+                        .posting_list(token_id, is_phrase_query, metrics)
+                        .await?
                 }
-            });
+                PostingReadPolicy::CacheAwareExact => {
+                    self.inverted_list
+                        .posting_list_for_batch(token_id, is_phrase_query, metrics, policy, batch)
+                        .await?
+                }
+            };
+            Result::Ok((token_id, token_index, position, posting))
+        };
         // A cold decoder otherwise fetches the same page metadata for each concurrent read.
         let prime = requested_read_policy == PostingReadPolicy::CacheAwareExact
             && token_count >= 3
             && super::detached::long_text(tokens);
-        let loaded_postings = if !prime && token_count <= io_parallelism {
-            futures::future::try_join_all(reads).await?
-        } else {
+        let loaded_postings = if prime
+            && io_parallelism > 1
+            && group_demand_counts
+                .values()
+                .filter(|&&n| n == 1)
+                .nth(1)
+                .is_some()
+            && !is_phrase_query
+            && !uses_fuzzy_expansion(params.fuzziness)
+            && !self.inverted_list.is_legacy_layout()
+            && self.store.as_any().is::<LanceIndexStore>()
+        {
+            // Read nearby singletons together before grouped reads compete for cold page metadata.
+            let (mut exact, grouped): (Vec<_>, Vec<_>) = token_ids
+                .into_iter()
+                .partition(|&(id, _, _)| policy_for(id) == PostingReadPolicy::CacheAwareExact);
+            exact.sort_unstable_by_key(|&(id, _, _)| id);
             let mut postings = Vec::with_capacity(token_count);
-            if prime && let Some(first) = reads.next() {
-                postings.push(first.await?);
+            for chunk in exact
+                .chunks(io_parallelism.min(12))
+                .chain(grouped.chunks(io_parallelism))
+            {
+                let batch = PostingBatch::default();
+                postings.extend(
+                    futures::future::try_join_all(
+                        chunk.iter().copied().map(|id| read(id, Some(&batch))),
+                    )
+                    .await?,
+                );
             }
-            if token_count <= io_parallelism {
-                // Keep small joins fail-fast even if an earlier read is pending.
-                postings.extend(futures::future::try_join_all(reads).await?);
-            } else {
-                let mut rest = stream::iter(reads).buffered(io_parallelism);
-                while let Some(posting) = rest.try_next().await? {
-                    postings.push(posting);
-                }
-            }
+            postings.sort_unstable_by_key(|&(id, _, position, _)| (position, id));
             postings
+        } else {
+            let mut reads = token_ids.into_iter().map(|id| read(id, None));
+            if !prime && token_count <= io_parallelism {
+                futures::future::try_join_all(reads).await?
+            } else {
+                let mut postings = Vec::with_capacity(token_count);
+                if prime && let Some(first) = reads.next() {
+                    postings.push(first.await?);
+                }
+                if token_count <= io_parallelism {
+                    // Keep small joins fail-fast even if an earlier read is pending.
+                    postings.extend(futures::future::try_join_all(reads).await?);
+                } else {
+                    let mut rest = stream::iter(reads).buffered(io_parallelism);
+                    while let Some(posting) = rest.try_next().await? {
+                        postings.push(posting);
+                    }
+                }
+                postings
+            }
         };
 
         let needs_union = loaded_postings
