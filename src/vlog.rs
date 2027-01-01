@@ -1064,7 +1064,7 @@ pub(crate) struct VLog {
 	files_map: RwLock<HashMap<u32, Arc<VLogFile>>>,
 
 	/// Cached open file handles for reading
-	pub(crate) file_handles: RwLock<HashMap<u32, Arc<OpenFile>>>,
+	pub(crate) file_handles: RwLock<quick_cache::unsync::Cache<u32, Arc<OpenFile>>>,
 
 	/// Replaced, under the `file_handles` lock, by every [`reload`](Self::reload): a handle that
 	/// was opened before it belongs to a file that was replaced, and is not cached. It is drawn
@@ -1157,7 +1157,11 @@ impl VLog {
 			appended: Pending::default(),
 			created: Pending::default(),
 			files_map: RwLock::new(HashMap::new()),
-			file_handles: RwLock::new(HashMap::new()),
+			file_handles: RwLock::new(quick_cache::unsync::Cache::with_weighter(
+				opts.vlog_read_handle_capacity.min(64),
+				opts.vlog_read_handle_capacity as u64,
+				quick_cache::UnitWeighter,
+			)),
 			generation: AtomicU64::new(crate::cache::next_instance_id()),
 			opts,
 			#[cfg(test)]
@@ -1168,7 +1172,6 @@ impl VLog {
 			group_floor: AtomicU32::new(u32::MAX),
 		};
 
-		// PRE-FILL ALL EXISTING FILE HANDLES ON STARTUP
 		vlog.prefill_file_handles()?;
 
 		Ok(vlog)
@@ -1242,7 +1245,7 @@ impl VLog {
 		Ok(())
 	}
 
-	/// Pre-fills the file_handles cache with all existing VLog files
+	/// Validate all existing files and warm the read cache up to its capacity.
 	fn prefill_file_handles(&self) -> Result<()> {
 		let Some(newest) = self.load_files()? else {
 			return Ok(());
@@ -1284,7 +1287,7 @@ impl VLog {
 		Ok(())
 	}
 
-	/// Opens and validates every file in the log's directory, registers it in `file_handles` and
+	/// Opens and validates every file in the log's directory, registers it in
 	/// `files_map`, and returns the one with the highest id. A directory that does not exist
 	/// holds none.
 	///
@@ -1631,15 +1634,17 @@ impl VLog {
 			cipher,
 		});
 
+		// GC or restore may have removed or replaced the file while it was being opened.
+		let files = self.files_map.read();
 		let mut handles = self.file_handles.write();
-		// The file may have been replaced while it was opened: the caller reads what it opened,
-		// and it is not kept for the file that has this id now.
-		if self.generation.load(Ordering::SeqCst) != generation {
+		if self.generation.load(Ordering::SeqCst) != generation || !files.contains_key(&file_id) {
 			return Ok(handle);
 		}
-		// Another thread might have inserted it while we were opening the file
-		let entry = handles.entry(file_id).or_insert_with(|| Arc::clone(&handle));
-		Ok(Arc::clone(entry))
+		if let Some(other) = handles.get(&file_id) {
+			return Ok(Arc::clone(other));
+		}
+		handles.insert(file_id, Arc::clone(&handle));
+		Ok(handle)
 	}
 
 	/// Retrieves a value using a ValuePointer

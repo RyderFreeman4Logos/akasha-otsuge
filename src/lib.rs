@@ -242,6 +242,8 @@ pub struct Options {
 
 	// VLog configuration
 	pub vlog_max_file_size: u64,
+	/// Maximum retained value-log read handles. Active readers and writers own their handles.
+	pub vlog_read_handle_capacity: usize,
 	pub vlog_checksum_verification: VLogChecksumLevel,
 	/// If true, disables `VLog` creation entirely
 	pub enable_vlog: bool,
@@ -354,6 +356,7 @@ impl Default for Options {
 			max_memtable_size: 100 * 1024 * 1024,  // 100 MB
 			index_partition_size: 16384,           // 16KB
 			vlog_max_file_size: 256 * 1024 * 1024, // 256MB
+			vlog_read_handle_capacity: usize::MAX,
 			vlog_checksum_verification: VLogChecksumLevel::Disabled,
 			enable_vlog: false,
 			vlog_value_threshold: 1024, // 1KB default
@@ -539,6 +542,12 @@ impl Options {
 
 	pub const fn with_vlog_max_file_size(mut self, value: u64) -> Self {
 		self.vlog_max_file_size = value;
+		self
+	}
+
+	/// Bound idle read handles without changing file validation or garbage collection.
+	pub const fn with_vlog_read_handle_capacity(mut self, capacity: usize) -> Self {
+		self.vlog_read_handle_capacity = capacity;
 		self
 	}
 

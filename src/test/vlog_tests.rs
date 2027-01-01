@@ -1919,3 +1919,61 @@ fn a_plaintext_file_is_set_aside_only_for_the_start_of_its_own_header() {
 		assert_eq!(std::fs::read(opts.vlog_file_path(file_id)).unwrap(), bytes, "{what}");
 	}
 }
+
+#[test]
+fn bounded_vlog_read_handles_keep_evicted_files_readable_and_collectible() {
+	const CAPACITY: usize = 2;
+	let opts = Options::default()
+		.with_vlog_max_file_size(256)
+		.with_vlog_checksum_verification(VLogChecksumLevel::Full)
+		.with_vlog_read_handle_capacity(CAPACITY);
+	let (vlog, _dir, opts) = create_test_vlog(Some(opts));
+	let mut entries = Vec::new();
+	for i in 0..6u8 {
+		let value = value_of(i, 300);
+		let pointer = vlog.append(&[i], &value).unwrap();
+		assert_eq!(pointer.file_id, u32::from(i) + 1);
+		entries.push((pointer, value));
+	}
+	vlog.close().unwrap();
+	drop(vlog);
+
+	let read = |log: &VLog, i: usize| {
+		// A cached value would bypass the file handle lookup entirely.
+		log.opts.block_cache.clear();
+		let (pointer, value) = &entries[i];
+		assert_eq!(&log.get(pointer).unwrap(), value);
+		assert!(log.file_handles.read().len() <= CAPACITY);
+	};
+	let vlog = VLog::new(Arc::clone(&opts)).unwrap();
+	assert_eq!(vlog.file_handles.read().len(), CAPACITY);
+	for i in (0..entries.len()).chain((0..entries.len()).rev()) {
+		read(&vlog, i);
+	}
+
+	// Cleanup must still track files whose read handles have been evicted.
+	let floor = entries[3].0.file_id;
+	let pin = vlog.pin_files();
+	vlog.cleanup_obsolete_files(floor).unwrap();
+	assert_eq!(names_in(&opts.vlog_dir()).len(), entries.len());
+	drop(pin);
+	vlog.cleanup_obsolete_files(floor).unwrap();
+	for (pointer, _) in &entries {
+		assert_eq!(vlog.vlog_file_path(pointer.file_id).exists(), pointer.file_id >= floor);
+	}
+	vlog.opts.block_cache.clear();
+	assert!(vlog.get(&entries[0].0).is_err());
+	vlog.close().unwrap();
+	drop(vlog);
+
+	for capacity in [CAPACITY, 0] {
+		let opts = (*opts).clone().with_vlog_read_handle_capacity(capacity);
+		let reopened = VLog::new(Arc::new(opts)).unwrap();
+		assert_eq!(reopened.file_handles.read().len(), capacity);
+		for i in 3..entries.len() {
+			read(&reopened, i);
+			assert!(reopened.file_handles.read().len() <= capacity);
+		}
+		reopened.close().unwrap();
+	}
+}
