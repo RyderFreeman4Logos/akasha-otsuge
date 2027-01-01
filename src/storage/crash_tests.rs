@@ -575,6 +575,17 @@ fn published_sequence_clears_intent_before_reads_and_receipt_reuse() {
         }
         assert_eq!(poll(), first.commit_seq);
         assert_eq!(store.head_hits().await, 0);
+
+        let head = store.current_for_poll(&job.key).unwrap().unwrap();
+        let matches = || store.cached_poll_matches(&job.key, head.commit_seq, &head.content_sha256);
+        assert!(matches());
+        let writer = store.writer.lock().await;
+        assert!(!matches());
+        store.tree.arm_commit(4).unwrap();
+        drop(writer);
+        assert!(!matches());
+        store.tree.finish_commit().unwrap();
+        assert!(matches());
         assert_eq!(store.commit(&request("next")).await.unwrap().commit_seq, 4);
         store.close().await.unwrap();
     });

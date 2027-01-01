@@ -1938,6 +1938,19 @@ mod tests {
         // Each existing model was decoded once across all admission scans.
         assert_eq!(service.admission.lock().await.summary_decodes, 8);
         assert_eq!(service.job("model-8").err().unwrap().0, "JOB_NOT_FOUND");
+        // First confirm that reading each cached revision copies the complete payload.
+        let before = service.storage.job_bytes_cloned().await;
+        for n in 0..8 {
+            service.job_revision(&format!("model-{n}")).unwrap();
+        }
+        let copied = service.storage.job_bytes_cloned().await;
+        assert_eq!(copied - before, bytes);
+        // The same full queue still rejects a ninth job without copying those inputs.
+        assert!(matches!(
+            service.submit_model("model-8".into(), plan.clone()).await,
+            Err(Error("RESOURCE_BUSY"))
+        ));
+        assert_eq!(service.storage.job_bytes_cloned().await - copied, 0);
         assert_eq!(
             service
                 .submit_retrieval("small".into(), crate::retrieval::Request::Sync)
@@ -1965,6 +1978,11 @@ mod tests {
         let mut restored = service.job_revision("model-2").unwrap();
         restored.content = "{}".into();
         restored.content_sha256 = hash(restored.content.as_bytes());
+        assert!(!service.storage.cached_poll_matches(
+            &restored.key,
+            restored.commit_seq,
+            &restored.content_sha256
+        ));
         assert!(
             service
                 .admission
@@ -2799,6 +2817,7 @@ pub(super) struct JobAdmission {
 }
 
 struct AdmissionSummary {
+    key: RecordKey,
     commit_seq: u64,
     content_sha256: String,
     kind: QueueKind,
@@ -2807,6 +2826,18 @@ struct AdmissionSummary {
 }
 
 impl JobAdmission {
+    fn take_cached_summary(
+        &mut self,
+        id: &str,
+        storage: &Storage,
+    ) -> Option<(String, AdmissionSummary)> {
+        let cached = self.summaries.get(id)?;
+        if !storage.cached_poll_matches(&cached.key, cached.commit_seq, &cached.content_sha256) {
+            return None;
+        }
+        self.summaries.remove_entry(id)
+    }
+
     fn take_summary(
         &mut self,
         id: &str,
@@ -2824,6 +2855,7 @@ impl JobAdmission {
         }
         let job = Service::decode_job(id, &revision)?;
         let summary = AdmissionSummary {
+            key: revision.key,
             commit_seq: revision.commit_seq,
             content_sha256: revision.content_sha256,
             kind: job.queue_kind(),
@@ -3376,8 +3408,13 @@ impl Service {
             let mut rebuild_admitted = false;
             let mut sync_admitted = false;
             for id in &ids {
-                let revision = poll(&job_key(id))?.ok_or(Error("JOB_NOT_FOUND"))?;
-                let (key, summary) = admission.take_summary(id, revision)?;
+                let (key, summary) = match admission.take_cached_summary(id, &service.storage) {
+                    Some(entry) => entry,
+                    None => {
+                        let revision = poll(&job_key(id))?.ok_or(Error("JOB_NOT_FOUND"))?;
+                        admission.take_summary(id, revision)?
+                    }
+                };
                 sync_admitted |= matches!(summary.kind, QueueKind::Sync);
                 rebuild_admitted |= matches!(summary.kind, QueueKind::Rebuild);
                 queued += usize::from(summary.queued);

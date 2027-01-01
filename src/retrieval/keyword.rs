@@ -105,6 +105,31 @@ fn add_corpus(global: &mut MemBM25Scorer, total_tokens: u64, num_docs: usize) ->
     Ok(())
 }
 
+struct EmptyScopeKey(String);
+
+impl CacheKey for EmptyScopeKey {
+    type ValueType = EmptyScopeSegments;
+
+    fn key(&self) -> std::borrow::Cow<'_, str> {
+        self.0.as_str().into()
+    }
+
+    fn type_name() -> &'static str {
+        "AkashaEmptyScopeSegmentsV1"
+    }
+}
+
+struct EmptyScopeSegments {
+    store: std::sync::Weak<ObjectStore>,
+    segments: Box<[u128]>,
+}
+
+impl DeepSizeOf for EmptyScopeSegments {
+    fn deep_size_of_children(&self, _: &mut Context) -> usize {
+        size_of::<ObjectStore>() + 2 * size_of::<usize>() + size_of_val(&*self.segments)
+    }
+}
+
 struct ScopeRows(Arc<RowAddrMask>);
 
 impl ScopeRows {
@@ -135,16 +160,14 @@ impl PreFilter for ScopeRows {
     }
 }
 
-fn extend_scope(allowed: &mut RowAddrTreeMap, result: SearchResult) -> bool {
+fn scope_rows(result: SearchResult) -> Option<RowAddrTreeMap> {
     let SearchResult::Exact(rows) = result else {
-        return false;
+        return None;
     };
-    // Consume each segment's TRUE rows and move new fragment bitmaps into the union.
     let RowAddrMask::AllowList(set) = NullableRowAddrMask::AllowList(rows).drop_nulls() else {
-        return false;
+        return None;
     };
-    allowed.extend([set]);
-    true
+    Some(set)
 }
 
 // The normal native scanner reconciles ambiguous, historic and overlay-backed indices.
@@ -394,7 +417,39 @@ pub(super) async fn segmented_page(
     };
     let equals = SargableQuery::Equals(scope.to_owned().into());
     let mut allowed = RowAddrTreeMap::new();
+    // Only immutable B-tree segments with no TRUE rows can skip a scope lookup.
+    let scope_binding = if scope_indices.len() <= 128
+        && scope_indices.len() * size_of::<u128>()
+            <= search_cache.capacity_bytes().unwrap_or(0) / 32
+        && !dataset.manifest().uses_stable_row_ids()
+        && scope_indices.iter().all(|s| s.base_id.is_none())
+    {
+        Some((
+            EmptyScopeKey(format!("{}:{scope}", dataset.indices_dir())),
+            Arc::downgrade(&dataset.object_store(None).await.map_err(index_error)?),
+        ))
+    } else {
+        None
+    };
+    let previous_empty = match &scope_binding {
+        Some((key, store)) => search_cache
+            .get_with_key(key)
+            .await
+            .filter(|v| v.store.ptr_eq(store)),
+        None => None,
+    };
+    let mut empty = Vec::new();
     for segment in scope_indices {
+        let id = segment.uuid.as_u128();
+        if previous_empty
+            .as_ref()
+            .is_some_and(|v| v.segments.contains(&id))
+        {
+            empty.push(id);
+            continue;
+        }
+        #[cfg(test)]
+        let _ = super::tests::SCOPE_LOOKUPS.try_with(|n| n.set(n.get() + 1));
         let index = open_scalar_index(&dataset, "scope", &segment, &NoOpMetricsCollector)
             .await
             .map_err(index_error)?;
@@ -402,9 +457,29 @@ pub(super) async fn segmented_page(
             .search(&equals, &NoOpMetricsCollector)
             .await
             .map_err(index_error)?;
-        if !extend_scope(&mut allowed, result) {
+        let Some(set) = scope_rows(result) else {
             return Ok(None);
+        };
+        if set.is_empty() && scope_binding.is_some() {
+            empty.push(id);
         }
+        allowed.extend([set]);
+    }
+    if let Some((key, store)) = scope_binding
+        && !empty.is_empty()
+        && previous_empty
+            .as_ref()
+            .is_none_or(|v| *v.segments != *empty)
+    {
+        search_cache
+            .insert_with_key(
+                &key,
+                Arc::new(EmptyScopeSegments {
+                    store,
+                    segments: empty.into_boxed_slice(),
+                }),
+            )
+            .await;
     }
     // The flat FTS input checks its scope directly. Only fill holes in the scope
     // mask for fragments whose postings will actually be searched.
@@ -864,13 +939,10 @@ fn scope_union_drops_nulls_before_merging_each_segment() {
         SearchResult::exact(rows(&[1 << 32])),
     ] {
         expected |= result.row_addrs().true_rows();
-        assert!(extend_scope(&mut allowed, result));
+        allowed.extend([scope_rows(result).unwrap()]);
         assert_eq!(allowed, expected);
     }
-    assert!(!extend_scope(
-        &mut allowed,
-        SearchResult::at_most(rows(&[5]))
-    ));
+    assert!(scope_rows(SearchResult::at_most(rows(&[5]))).is_none());
     assert_eq!(allowed, expected);
 }
 

@@ -18,12 +18,14 @@ pub(crate) struct ReadState {
     invalidations: u64,
     #[cfg(test)]
     head_hits: usize,
+    #[cfg(test)]
+    job_bytes_cloned: usize,
     bytes: usize,
     times: BTreeMap<u64, u64>,
 }
 
 impl ReadState {
-    fn cached_head(&mut self, key: &RecordKey, seq: Option<u64>) -> Option<Revision> {
+    fn cached_head_ref(&mut self, key: &RecordKey, seq: Option<u64>) -> Option<&Revision> {
         let row = self.heads.get(key)?;
         if seq.is_some_and(|seq| seq != row.commit_seq) {
             return None;
@@ -32,7 +34,16 @@ impl ReadState {
         {
             self.head_hits += 1;
         }
-        Some(row.clone())
+        Some(row)
+    }
+
+    fn cached_head(&mut self, key: &RecordKey, seq: Option<u64>) -> Option<Revision> {
+        let row = self.cached_head_ref(key, seq)?.clone();
+        #[cfg(test)]
+        if key.kind == RecordKind::Job {
+            self.job_bytes_cloned += row.content.len();
+        }
+        Some(row)
     }
 
     pub(crate) fn cached_revision(&mut self, key: &RecordKey, seq: u64) -> Option<Revision> {
@@ -398,6 +409,11 @@ impl Storage {
         self.read_state.lock().await.head_hits
     }
 
+    #[cfg(test)]
+    pub(crate) async fn job_bytes_cloned(&self) -> usize {
+        self.read_state.lock().await.job_bytes_cloned
+    }
+
     fn try_poll_state(&self) -> Option<(MutexGuard<'_, ()>, MutexGuard<'_, ReadState>)> {
         let lease = self.writer.try_lock().ok()?;
         let state = self.read_state.try_lock().ok()?;
@@ -453,6 +469,16 @@ impl Storage {
             let cap = super::head_cache_mib(self.budget_mib()) * super::MIB;
             state.remember_poll(row, cap, before);
         }
+    }
+
+    // Only an idle writer permits comparing the current head without a snapshot.
+    pub(crate) fn cached_poll_matches(&self, key: &RecordKey, seq: u64, digest: &str) -> bool {
+        let Some((_lease, mut state)) = self.try_poll_state() else {
+            return false;
+        };
+        state
+            .cached_head_ref(key, Some(seq))
+            .is_some_and(|row| row.content_sha256 == digest)
     }
 
     /// Poll a bounded group of heads whose updates the caller excludes for this scan.
