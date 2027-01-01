@@ -58,8 +58,9 @@ async function ensureRegistration($, state, seen = new Set()) {
 
 export function register(on) {
   on('session.start', async ($, e, next) => {
-    await $.tool.register({name:'decision', description:'Use recall with project and query for current decisions. Use grillme for an unattended Grill (optional project and question as query). Use correct with a full claim and either memory_id plus revision or a complete grill_group from grill answers. In qualifiers, supply only conditions or assumptions lists to replace. Call directly in this user turn without current_turn.',
-      inputSchema:{type:'object',required:['action'],properties:{action:{enum:['recall','grillme','correct']},project:{type:'string'},query:{type:'string'},memory_id:{type:'string'},revision:{type:'integer',minimum:1},claim:{type:'string'},
+    await $.tool.register({name:'decision', description:'Call directly without current_turn. Use recall with project and query. For unattended Grill, call grillme (optional project and query). In this turn use its invocation_id as grill_invocation for answers and choose. Compare answers, then choose with question_id, role and reason. Use correct with a full claim and either memory_id plus revision or a complete grill_group. In qualifiers supply only conditions or assumptions lists to replace.',
+      inputSchema:{type:'object',required:['action'],properties:{action:{enum:['recall','grillme','answers','choose','correct']},project:{type:'string'},query:{type:'string'},memory_id:{type:'string'},revision:{type:'integer',minimum:1},claim:{type:'string'},
+        grill_invocation:{type:'string'},question_id:{type:'string'},role:{enum:['expert','reviewer']},reason:{type:'string'},
         grill_group:{type:'object',required:['job_id','question_id','targets'],properties:{job_id:{type:'string'},question_id:{type:'string'},
           targets:{type:'array',minItems:2,maxItems:3,items:{type:'object',required:['role','memory_id','revision','claim'],
             properties:{role:{type:'string'},memory_id:{type:'string'},revision:{type:'integer',minimum:1},claim:{type:'string'}},additionalProperties:false}}},additionalProperties:false},
@@ -116,7 +117,7 @@ export function register(on) {
     if (cwd !== caller.cwd) return {deny: 'BINDING_UNAVAILABLE'};
     await ensureRegistration($, caller);
     if (root !== generation) return {deny: 'BINDING_UNAVAILABLE'};
-    const action=op === 'decision' ? Object.fromEntries(['action','project','query','memory_id','revision','claim','qualifiers','grill_group'].filter(key=>Object.hasOwn(e,key)).map(key=>[key,e[key]])) : undefined;
+    const action=op === 'decision' ? Object.fromEntries(['action','project','query','grill_invocation','question_id','role','reason','memory_id','revision','claim','qualifiers','grill_group'].filter(key=>Object.hasOwn(e,key)).map(key=>[key,e[key]])) : undefined;
     const result = await send($, {op, ...(action ? {action} : {}), ...(op === 'consult' ? {args:{hint:e.hint ?? null}} : {}), call:{
       registration:caller.registration, session_id:caller.session, agent_id:caller.agent || null,
       turn_id:caller.turn, tool_call_id:e.tool_use_id, cursor:caller.cursor, tip:caller.tip}});

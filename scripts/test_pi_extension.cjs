@@ -98,9 +98,14 @@ test('decision continuations use the installed executable and socket without cha
   const retry = ['akasha-otsuge','decision','correct','turn','second','--revision','3','--claim',action.claim,
     '--qualifiers',JSON.stringify(action.qualifiers),'--grill-group',JSON.stringify(group),'--idempotency-key','patch'];
   const grill = {action:'grillme', project:'reports'};
+  const read = {action:'answers', grill_invocation:'current-turn/decision/grill'};
+  const choose = {action:'choose', grill_invocation:read.grill_invocation, question_id:'format', role:'expert', reason:action.claim};
   const answers = {job_id:'design', resume_command:['akasha-otsuge','grill','answers','design']};
   const cases = [
-    [grill, answers, ['resume_command']],
+    [grill, {...answers, invocation_id:read.grill_invocation, resume_action:read}, ['resume_command']],
+    [read, answers, ['resume_command']],
+    [read, {...answers, job_id:'different'}, []],
+    [choose, answers, []],
     [{action:'recall',project:'reports',query:'format'}, {job_id:'search', result:answers,
       resume_command:['akasha-otsuge','decision','result','search']}, ['resume_command']],
     [action, {...receipt, sync_pending:true, sync_job_id:'sync',
@@ -141,7 +146,7 @@ test('decision continuations use the installed executable and socket without cha
     for (const field of fields) expected[field] = [binary, '--socket', f.defaults.socket, ...data[field].slice(1)];
     assert.deepEqual(JSON.parse(reply.content[0].text), {schema_version:1, data:expected});
   }
-  assert.equal(f.requests().length, cases.length + 1);
+  assert.deepEqual(f.requests().slice(1).map(event => event.action), cases.map(([args]) => args ?? undefined));
 });
 
 test('current turn uses its native call and sends no research request', async t => {

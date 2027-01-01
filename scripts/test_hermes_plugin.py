@@ -215,6 +215,21 @@ class HermesPlugin(unittest.TestCase):
         self.assertEqual(event['action'],action)
         self.assertEqual(event['call']['tool_call_id'],'call-a')
 
+    def test_grill_followups_preserve_the_bound_arguments(self):
+        tool = self.ctx.tools['akasha_decision']
+        fields = tool['schema']['parameters']['properties']
+        self.assertEqual(fields['role']['enum'], ['expert', 'reviewer'])
+        read = {'action': 'answers', 'grill_invocation': 'current-turn/decision/grill'}
+        choose = dict(read, action='choose', question_id='format', role='reviewer', reason='Use TSV.')
+        for action in (read, choose):
+            self.assertIn(action['action'], fields['action']['enum'])
+            self.assertLessEqual(action.keys(), fields.keys())
+            self.assertIsNone(self.bind(tool_name='akasha_decision', args=action))
+            result = tool['handler'](action, session_id='session-a', task_id='task-a')
+            self.assertIn('data', json.loads(result))
+            self.assertEqual(self.server.requests[-1]['command']['event']['action'], action)
+        self.assertEqual(self.bind(tool_name='akasha_decision', args=dict(read, job_id='other'))['action'], 'block')
+
     def test_current_turn_consumes_its_own_hook_once_without_research(self):
         self.assertIsNone(self.bind(tool_name='akasha_current_turn',args={}))
         self.assertEqual(self.server.requests, [])

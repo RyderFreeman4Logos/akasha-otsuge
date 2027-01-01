@@ -263,6 +263,15 @@ pub enum CallerDecision {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         query: Option<String>,
     },
+    Answers {
+        grill_invocation: String,
+    },
+    Choose {
+        grill_invocation: String,
+        question_id: String,
+        role: String,
+        reason: String,
+    },
     Correct(#[serde(deserialize_with = "native_correction")] DecisionCorrection),
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

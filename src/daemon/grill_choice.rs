@@ -16,13 +16,53 @@ fn choice_id(plan: &Plan, question: &Question) -> Result<String> {
     ))
 }
 
+fn native_answers(mut data: Value, id: &str, start: &str) -> Result<Value> {
+    // Leave room in both the host reply and the next tool call's 64 KiB history window.
+    if serde_json::to_vec(&data)?.len() > 16 * 1024 {
+        return Ok(
+            json!({"job_id":id,"state":data["state"],"output_limited":true,
+                "resume_command":["akasha-otsuge","grill","answers",id]}),
+        );
+    }
+    if matches!(data["state"].as_str(), Some("queued" | "running")) {
+        data["resume_action"] = json!({"action":"answers","grill_invocation":start});
+    }
+    Ok(data)
+}
+
 impl Service {
+    pub(in crate::daemon) async fn native_grill_answers(
+        &self,
+        invocation: &str,
+        start: &str,
+    ) -> Result<Value> {
+        let id = crate::adapter::CallerDecision::key(start);
+        let caller = Some((invocation, start));
+        let mut read = ipc::wait_job(Duration::from_secs(2), || async {
+            Ok(json!({"data": self.grill_answers_for(&id, caller).await?}))
+        })
+        .await?;
+        let data = if read["error"]["code"] == "WAIT_TIMEOUT" {
+            self.grill_answers_for(&id, caller).await?
+        } else {
+            read["data"].take()
+        };
+        native_answers(data, &id, start)
+    }
+
     pub(in crate::daemon) async fn grill_answers(&self, id: &str) -> Result<Value> {
+        self.grill_answers_for(id, None).await
+    }
+
+    async fn grill_answers_for(&self, id: &str, caller: Option<(&str, &str)>) -> Result<Value> {
         let _guard = self.admission.lock().await;
         let (revision, job) = self.job(id)?;
         self.require_local_job(id)?;
         self.authorize_job(&job)?;
         let plan = job.grill_plan.as_ref().ok_or(Error("INVALID_REQUEST"))?;
+        if let Some((invocation, start)) = caller {
+            self.check_grill_turn(invocation, start, plan).await?;
+        }
         let mut result = json!({"job_id":id,"state":job.state,"error":job.error});
         if let Some(parent) = &plan.resume_from {
             result["parent_job_id"] = json!(parent);
@@ -279,11 +319,16 @@ impl Service {
         id: String,
     ) -> Result<Value> {
         let service = self.clone();
-        self.operation(async move { service.record_grill_choice(choice, id).await })
+        self.operation(async move { service.record_grill_choice(choice, id, None).await })
             .await
     }
 
-    async fn record_grill_choice(&self, choice: Choice, id: String) -> Result<Value> {
+    pub(in crate::daemon) async fn record_grill_choice(
+        &self,
+        choice: Choice,
+        id: String,
+        caller: Option<(&str, &str)>,
+    ) -> Result<Value> {
         let _guard = self.admission.lock().await;
         if !ipc::identifier(&id) || choice.reason.trim().is_empty() || choice.reason.len() > 4096 {
             return Err(Error("INVALID_REQUEST"));
@@ -297,6 +342,9 @@ impl Service {
         self.require_local_job(&choice.job_id)?;
         self.authorize_job(&job)?;
         let plan = job.grill_plan.as_ref().ok_or(Error("INVALID_REQUEST"))?;
+        if let Some((invocation, start)) = caller {
+            self.check_grill_turn(invocation, start, plan).await?;
+        }
         if job.state != "succeeded" {
             return Err(Error("GRILL_NOT_COMPLETE"));
         }
@@ -309,7 +357,13 @@ impl Service {
         let domain = Domain::new(&self.storage);
         // A resumed discussion inherits its original scope, question graph and inputs.
         let memory_id = choice_id(plan, question)?;
-        let binding = format!("grill-choice/{}", hash(&serde_json::to_vec(&choice)?));
+        let binding = match caller {
+            Some((invocation, _)) => format!(
+                "grill-choice/{}",
+                hash(&serde_json::to_vec(&(invocation, &choice))?)
+            ),
+            None => format!("grill-choice/{}", hash(&serde_json::to_vec(&choice)?)),
+        };
         if let Some(receipt) = self.storage.receipt(&id)? {
             let saved = domain
                 .revision(&memory_id, receipt.commit_seq)?
@@ -373,7 +427,12 @@ impl Service {
             plan.scope.clone(),
             Origin::AutoGrill,
             Generator {
-                runner: "external-cli".into(),
+                runner: if caller.is_some() {
+                    "native-decision"
+                } else {
+                    "external-cli"
+                }
+                .into(),
                 model: "unspecified".into(),
                 prompt_version: "grill-choice-v1".into(),
             },
@@ -429,4 +488,21 @@ fn current_target(
         revision: active.revision.commit_seq,
         claim: active.record.draft.claim,
     }))
+}
+
+#[test]
+fn native_answers_resume_the_same_grill_without_sending_a_partial_report() {
+    let pending = native_answers(json!({"state":"running"}), "job", "start").unwrap();
+    assert_eq!(
+        pending["resume_action"],
+        json!({"action":"answers","grill_invocation":"start"})
+    );
+    let large = json!({"state":"succeeded","expert":"x".repeat(16384)});
+    assert_eq!(
+        native_answers(large, "job", "start").unwrap(),
+        json!({
+            "job_id":"job","state":"succeeded","output_limited":true,
+            "resume_command":["akasha-otsuge","grill","answers","job"]
+        })
+    );
 }
