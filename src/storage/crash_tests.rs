@@ -626,6 +626,10 @@ fn import_runtime_boundary_rejects_invalid_metadata() {
             assert!(
                 matches!(store.import_identity(), Err(error) if error.code == "INVALID_ARCHIVE")
             );
+            assert!(matches!(
+                store.locally_created(&request("job").changes[3].key),
+                Err(error) if error.code == "INVALID_ARCHIVE"
+            ));
         }
         store.close().await.unwrap();
     });
@@ -1001,6 +1005,12 @@ async fn compact_online_receipts_coexist_with_imported_objects() {
     let mut local = request("b");
     local.policy_revision = None;
     let second = store.commit(&local).await.unwrap();
+    for (job, created) in [(&original, false), (&local, true)] {
+        TRANSACTION_BEGINS.sync_scope(Default::default(), || {
+            assert_eq!(store.locally_created(&job.changes[3].key).unwrap(), created);
+            assert_eq!(TRANSACTION_BEGINS.with(std::cell::Cell::get), 1);
+        });
+    }
     assert_eq!(raw(&store, "receipt/b")[0], b'[');
     assert_eq!(store.commit(&original).await.unwrap(), first);
     assert_eq!(store.commit(&local).await.unwrap(), second);

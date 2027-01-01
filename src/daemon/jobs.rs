@@ -2178,13 +2178,15 @@ mod tests {
             .await
             .unwrap();
         let queued = service.storage.sequence().unwrap();
+        service.active().unwrap();
         let bytes = service
             .storage
-            .current(&job_key(id))
+            .current_for_poll(&job_key(id))
             .unwrap()
             .unwrap()
             .content
             .len();
+        let hits = service.storage.head_hits().await;
         use crate::storage::crash_tests::TRANSACTION_BEGINS;
         TRANSACTION_BEGINS.sync_scope(Default::default(), || {
             let (_, active) = crate::retrieval::Index::status_report(
@@ -2203,8 +2205,14 @@ mod tests {
             );
             assert_eq!(TRANSACTION_BEGINS.with(std::cell::Cell::get), 1);
         });
+        assert_eq!(service.storage.head_hits().await, hits + 2);
         assert!(service.claim(id, 0).await.unwrap());
         let running = service.storage.sequence().unwrap();
+        assert_eq!(service.job(id).unwrap().1.state, "running");
+        assert_eq!(
+            service.queue_observation(Some(queued)).unwrap()["queued"],
+            1
+        );
         service.cancel_job(id.into()).await.unwrap();
         service.clone().execute_job(id.into()).await.unwrap();
         let cancelled = service.storage.sequence().unwrap();
@@ -3503,17 +3511,13 @@ impl Service {
             state: &'a str,
         }
 
-        let point = match at {
-            Some(seq) => self.storage.read_point(seq)?,
-            None => self.storage.latest_read_point()?,
-        };
-        let at = at.unwrap_or(point.validated_at_seq);
-        let (_, ids) = Self::decode_active(point.get(&active_key())?)?;
+        let (at, get) = self.storage.poll_heads_at(at)?;
+        let (_, ids) = Self::decode_active(get(&active_key())?)?;
         let mut queued = 0;
         let mut queued_bytes = 0;
         let mut running = 0;
         for id in ids {
-            let row = point.get(&job_key(&id))?.ok_or(Error("JOB_CORRUPT"))?;
+            let row = get(&job_key(&id))?.ok_or(Error("JOB_CORRUPT"))?;
             let job: State = serde_json::from_str(&row.content)?;
             if job.id != id {
                 return Err(Error("JOB_CORRUPT"));

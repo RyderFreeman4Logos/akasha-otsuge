@@ -1126,9 +1126,26 @@ fn vector_sync_does_not_send_superseded_text_buffered_behind_another_scope() {
         assert!(Instant::now() < deadline, "first embedding never arrived");
         std::thread::sleep(Duration::from_millis(10));
     }
+    let active_epoch = || {
+        let status = daemon.cli(&["index", "status", "--build-epoch"]);
+        assert_eq!(status["data"]["building"], true, "{status}");
+        status["data"]["build_epoch"].as_u64().unwrap()
+    };
+    let epoch = active_epoch();
+    assert_eq!(epoch % 2, 1);
     let applied = submit(&daemon, "replace-text", &edit);
-    endpoint.resume();
     assert!(applied["data"]["commit_seq"].is_u64(), "{applied}");
+    let committed = applied["data"]["commit_seq"].as_u64().unwrap();
+    assert!(committed > seq);
+    let shown = daemon.cli(&["memory", "show", "edited", "--at", &committed.to_string()]);
+    assert_eq!(shown["data"]["read_seq"], committed);
+    assert_eq!(shown["data"]["data"]["state"], "active");
+    let memory = &shown["data"]["data"]["revision"]["memory"];
+    assert_eq!(memory["revision"]["key"]["id"], "edited");
+    assert_eq!(memory["revision"]["commit_seq"], committed);
+    assert_eq!(memory["record"]["draft"], edit["changes"][0]["draft"]);
+    assert_eq!(active_epoch(), epoch);
+    endpoint.resume();
     let original = finished(&daemon, "before-correction");
     assert_eq!(original["state"], "succeeded", "{original}");
     daemon.cli(&["index", "sync", "--idempotency-key", "after-correction"]);
