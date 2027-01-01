@@ -720,9 +720,17 @@ async fn bulk_crash_replays_appends_and_publishes_sparse_ranges_atomically() {
     assert!(store.current(&range(1)).unwrap().is_none());
     assert!(store.current(&range(2049)).unwrap().is_none());
     let checks = std::sync::atomic::AtomicUsize::new(0);
+    let ran = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let check = || {
-        if checks.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 64 {
-            return Err(error("LEASE_LOST"));
+        use std::sync::atomic::Ordering::Relaxed;
+        match checks.fetch_add(1, Relaxed) {
+            0 => {
+                let ran = ran.clone();
+                tokio::spawn(async move { ran.store(true, Relaxed) });
+            }
+            8 => assert!(ran.load(Relaxed), "sparse scan starved the IPC thread"),
+            64 => return Err(error("LEASE_LOST")),
+            _ => {}
         }
         Ok(())
     };

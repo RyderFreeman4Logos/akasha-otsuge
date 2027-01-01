@@ -393,6 +393,11 @@ impl VectorIndex {
             if completions.record(&progress.generation, seq, records)? {
                 break;
             }
+            // Sparse windows may otherwise scan thousands of entries without awaiting.
+            if mode.bulk() && seq.is_multiple_of(32) && seq < end {
+                memory_outbox = storage.memory_outbox();
+                tokio::task::yield_now().await;
+            }
         }
         drop(memory_outbox);
         self.flush_embedding_rows(
