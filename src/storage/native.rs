@@ -77,17 +77,41 @@ impl PinnedTree {
     }
 
     pub(super) fn begin(&self) -> Result<Transaction> {
+        Ok(self.begin_checked()?.0)
+    }
+
+    pub(super) fn begin_with_sequence(&self) -> Result<(Transaction, u64)> {
+        let (tx, observed) = self.begin_checked()?;
+        let visible = match observed {
+            Some(seq) => seq,
+            None => sequence(tx.get(SEQUENCE)?)?,
+        };
+        Ok((tx, visible))
+    }
+
+    fn begin_checked(&self) -> Result<(Transaction, Option<u64>)> {
         #[cfg(test)]
         let _ = super::crash_tests::TRANSACTION_BEGINS.try_with(|n| n.set(n.get() + 1));
         let tx = self.tree.begin()?;
-        let mut pending = self.pending_wal.lock().unwrap();
-        // The native snapshot can publish before the commit future returns.
-        if let Some(seq) = pending.sequence
-            && sequence(tx.get(SEQUENCE)?)? >= seq
-        {
-            pending.clear()?;
+        // A slow snapshot read must not hold up the writer or other readers.
+        let pending = self.pending_wal.lock().unwrap().sequence;
+        let Some(seq) = pending else {
+            return Ok((tx, None));
+        };
+        #[cfg(test)]
+        if let Some(pause) = super::crash_tests::BEFORE_WAL_SEQUENCE_READ.take() {
+            pause();
         }
-        Ok(tx)
+        // The native snapshot can publish before the commit future returns.
+        let visible = sequence(tx.get(SEQUENCE)?)?;
+        if visible >= seq {
+            // Once this sequence is visible, any later writer must arm a higher one.
+            let mut pending = self.pending_wal.lock().unwrap();
+            if pending.sequence == Some(seq) {
+                pending.clear()?;
+            }
+        }
+        Ok((tx, Some(visible)))
     }
 
     pub(super) fn arm_commit(&self, seq: u64) -> Result<()> {

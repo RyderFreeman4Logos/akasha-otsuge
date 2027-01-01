@@ -18,12 +18,20 @@ range. Reopening rebuilds the list from the existing table metadata.
 
 Immediate commits sync the write-ahead log. They sync the value log first
 when it has outstanding writes, including writes from earlier groups.
-[Engine changes](https://github.com/RyderFreeman4Logos/akasha-otsuge/compare/76b0cde949584ab6961ca20d1398d71715226a4a...2f8f82008ec1f2bdbe0d22d7fa9d58bbcafb1763)
+[Engine changes](https://github.com/RyderFreeman4Logos/akasha-otsuge/compare/2f8f82008ec1f2bdbe0d22d7fa9d58bbcafb1763...ab449414f63c7701e2aae6c9395ccfe6371ea14b)
+
+The memtable budget includes the buffers retained by keys and values across
+batches. Large inline values can now trigger earlier flushes. Highly compressible
+inline revisions release spare space before the engine takes ownership.
+If a WAL segment spans multiple recovered memtables,
+recovery flushes the entire segment to avoid rewriting its prefix on each open.
+This can increase SST writes on the first reopen. Several recovered tables can
+coexist during replay, so the per-table budget does not bound total process memory.
 
 The native files and format-2 marker are unchanged. New recall receipts record
 the exact writer revision pinned in Cargo.lock. This build also replays receipts
-from `76b0cde`, `6c9ce30`, `164e86c`, `4338a79`, `44b0e6c`, `1f8ed2f` and `a543ffc`.
-Those builds reject receipts written by this revision.
+from `2f8f820`, `76b0cde`, `6c9ce30`, `164e86c`, `4338a79`, `44b0e6c`,
+`1f8ed2f` and `a543ffc`. Those builds reject receipts written by this revision.
 Keep a pre-upgrade checkpoint for a complete application rollback.
 
 LanceDB stores the derived indexes.
@@ -35,9 +43,17 @@ store. Legacy SQLite is neither a writable backend nor a daemon state store.
 
 `storage::Storage` is a library consumed by the following product modules.
 `open(&ResolvedConfig)` uses `paths.data_dir/authority`, containing `format.json`
-and the native `kv/` directory. Configuration owns the resource profile. Budgets
-below 2048 MiB use 8/32/8 MiB memtable/cache/SST settings; larger budgets use
-64/128/64 MiB. Both use a two-memtable stall threshold, 8 KiB value-log
+and the native `kv/` directory. The memory budget sets the storage profile.
+
+| Daemon budget (MiB) | Memtable (MiB) | Read cache (MiB) | Target SST (MiB) |
+| --- | ---: | ---: | ---: |
+| Below 512 | 8 | 32 | 8 |
+| 512–2047 | 16 | 32 | 8 |
+| 2048 | 64 | 128 | 64 |
+
+The default profile batches more writes before flushing to reduce repeated
+level merges. Each active or queued memtable can retain more memory.
+All profiles use a two-memtable stall threshold, 8 KiB value-log
 threshold, 16 MiB value-log segments, full value-log checksums, Zstd compression,
 unlimited native version retention and absolute-consistency WAL recovery.
 The [storage ADR][source-storage-decision] records the original 256-byte cutoff.

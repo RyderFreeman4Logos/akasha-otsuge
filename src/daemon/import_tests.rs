@@ -389,6 +389,19 @@ async fn imported_job_identity_cannot_be_rearmed_by_a_local_revision() {
         service.claim("archived-job", 0).await.unwrap_err().0,
         "IMPORTED_RUNTIME_AUTHORITY"
     );
+    for (id, expected) in [
+        ("archived-job", "IMPORTED_RUNTIME_AUTHORITY"),
+        ("fresh-job", "PATH_DENIED"),
+    ] {
+        assert_eq!(
+            service
+                .submit(id.into(), binding.clone(), "relative.jsonl".into())
+                .await
+                .unwrap_err()
+                .0,
+            expected
+        );
+    }
     let path = target.join("new.jsonl");
     std::fs::write(&path, b"").unwrap();
     assert_eq!(

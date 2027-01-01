@@ -10,6 +10,8 @@ pub(crate) mod native_open;
 
 thread_local! {
     pub(crate) static AUTHORITY_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static BEFORE_WAL_SEQUENCE_READ: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::Cell::new(None) };
 }
 
 tokio::task_local! {
@@ -395,6 +397,63 @@ async fn pending_wal_write_does_not_block_old_snapshot_reads() {
     store.close().await.unwrap();
 }
 
+#[tokio::test]
+async fn slow_wal_observer_does_not_block_publication_or_clear_the_next_intent() {
+    let root = std::env::temp_dir().join(format!("akasha-wal-observer-{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    let _fixture = OwnedFixture(root.clone());
+    let store = Arc::new(Storage::open(&config(&root)).await.unwrap());
+    let marker = root.join("data/authority/.pending-wal");
+
+    // Stop between native publication and the writer clearing its first intent.
+    let writer = store.writer.lock().await;
+    let mut tx = store.tree.begin().unwrap();
+    tx.set_durability(Durability::Immediate);
+    tx.replace(SEQUENCE, &1u64.to_be_bytes()).unwrap();
+    store.tree.arm_commit(1).unwrap();
+    tx.commit().await.unwrap();
+
+    let reader = store.clone();
+    let (entered, paused) = tokio::sync::oneshot::channel();
+    let (resume, release) = std::sync::mpsc::channel();
+    let timeout = Duration::from_secs(5);
+    let observer = tokio::task::spawn_blocking(move || {
+        BEFORE_WAL_SEQUENCE_READ.set(Some(Box::new(move || {
+            entered.send(()).unwrap();
+            // Release even if the writer is stuck on the caller's single runtime thread.
+            let _ = release.recv_timeout(timeout);
+        })));
+        reader.latest_read_point().unwrap().validated_at_seq
+    });
+    tokio::time::timeout(timeout, paused)
+        .await
+        .unwrap()
+        .unwrap();
+    store.tree.finish_commit().unwrap();
+    drop(writer);
+    assert_eq!(
+        store.commit(&request("second")).await.unwrap().commit_seq,
+        2
+    );
+
+    // A second reader must see the new snapshot while the old read is still paused.
+    let writer = store.writer.lock().await;
+    store.tree.arm_commit(3).unwrap();
+    assert_eq!(store.sequence().unwrap(), 2);
+    resume
+        .send(())
+        .expect("WAL observer blocked the writer or another reader");
+    assert_eq!(observer.await.unwrap(), 1);
+    assert_eq!(marker.metadata().unwrap().len(), 64);
+    assert_eq!(
+        store.tree.ready_for_commit().unwrap_err().code,
+        "COMMIT_RESULT_UNKNOWN"
+    );
+    store.tree.finish_commit().unwrap();
+    drop(writer);
+    store.close().await.unwrap();
+}
+
 #[test]
 fn published_sequence_clears_intent_before_reads_and_receipt_reuse() {
     let root = std::env::temp_dir().join(format!("akasha-published-wal-{}", std::process::id()));
@@ -719,6 +778,28 @@ fn commit_replaces_legacy_counter_history_and_preserves_active_readers() {
         assert_eq!(store.commit(&original).await.unwrap(), first);
         store.close().await.unwrap();
     });
+}
+
+#[test]
+fn default_budget_batches_more_writes_without_growing_the_cache_or_ssts() {
+    assert_eq!(tree_sizes_mib(511), (8, 32, 8));
+    assert_eq!(tree_sizes_mib(512), (16, 32, 8));
+    assert_eq!(tree_sizes_mib(2047), (16, 32, 8));
+    assert_eq!(tree_sizes_mib(2048), (64, 128, 64));
+}
+
+#[test]
+fn inline_revision_drops_unused_compression_capacity() {
+    let mut change = request("inline").changes.remove(0);
+    change.content = "\0".repeat(MAX_RECORD_CONTENT_BYTES);
+    let encoded = change.compressed_revision(42).unwrap();
+    assert!(encoded.len() <= VLOG_THRESHOLD);
+    assert!((encoded.len() + 10..=2 * encoded.len()).contains(&encoded.capacity()));
+    let stored: Revision = serde_json::from_slice(&decompress_revision(&encoded).unwrap()).unwrap();
+    assert_eq!(stored.key, change.key);
+    assert_eq!(stored.content, change.content);
+    assert_eq!(stored.commit_seq, 42);
+    assert_eq!(stored.content_sha256, hash(change.content.as_bytes()));
 }
 
 #[test]
