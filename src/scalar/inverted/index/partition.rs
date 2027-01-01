@@ -1443,7 +1443,7 @@ impl InvertedPartition {
 
         let io_parallelism = self.store.io_parallelism();
         let token_count = token_ids.len();
-        let reads = token_ids
+        let mut reads = token_ids
             .into_iter()
             .map(|(token_id, token_index, position)| {
                 let read_policy = effective_posting_read_policy(
@@ -1474,16 +1474,27 @@ impl InvertedPartition {
                     Result::Ok((token_id, token_index, position, posting))
                 }
             });
-        // A leaf usually reads a handful of postings; joining them directly
-        // avoids a stream task allocation per read. Larger expansions keep the
-        // store's read concurrency bound.
-        let loaded_postings = if token_count <= io_parallelism {
+        // A cold decoder otherwise fetches the same page metadata for each concurrent read.
+        let prime = requested_read_policy == PostingReadPolicy::CacheAwareExact
+            && token_count >= 3
+            && super::detached::long_text(tokens);
+        let loaded_postings = if !prime && token_count <= io_parallelism {
             futures::future::try_join_all(reads).await?
         } else {
-            stream::iter(reads)
-                .buffered(io_parallelism)
-                .try_collect::<Vec<_>>()
-                .await?
+            let mut postings = Vec::with_capacity(token_count);
+            if prime && let Some(first) = reads.next() {
+                postings.push(first.await?);
+            }
+            if token_count <= io_parallelism {
+                // Keep small joins fail-fast even if an earlier read is pending.
+                postings.extend(futures::future::try_join_all(reads).await?);
+            } else {
+                let mut rest = stream::iter(reads).buffered(io_parallelism);
+                while let Some(posting) = rest.try_next().await? {
+                    postings.push(posting);
+                }
+            }
+            postings
         };
 
         let needs_union = loaded_postings

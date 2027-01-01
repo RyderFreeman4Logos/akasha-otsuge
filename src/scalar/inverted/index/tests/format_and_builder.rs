@@ -85,11 +85,12 @@ impl IndexReader for ControlledPostingReader {
         range: std::ops::Range<usize>,
         projection: Option<&[&str]>,
     ) -> Result<RecordBatch> {
-        let is_singleton_position_read = range.end == range.start + 1
+        let is_singleton_posting_read = range.end == range.start + 1
             && projection.is_some_and(|columns| {
-                columns.contains(&POSTING_COL) && columns.contains(&POSITION_COL)
+                columns.contains(&POSTING_COL)
+                    && (columns.contains(&POSITION_COL) || columns.contains(&IMPACT_COL))
             });
-        if !is_singleton_position_read {
+        if !is_singleton_posting_read {
             return self.inner.read_range(range, projection).await;
         }
 
@@ -760,6 +761,94 @@ async fn test_into_builder_chunks_postings_by_list_children(
     assert_eq!(actual.len(), NUM_DOCS);
     assert_eq!(actual[0], (0, 2, vec![0, 10]));
     assert_eq!(actual[NUM_DOCS - 1], (256, 2, vec![0, 10]));
+}
+
+#[tokio::test]
+async fn cache_aware_exact_reads_one_posting_before_bounded_parallel_reads() -> Result<()> {
+    let inner = Arc::new(LanceIndexStore::new(
+        ObjectStore::memory().into(),
+        "postings".into(),
+        Arc::new(LanceCache::no_cache()),
+    ));
+    let mut source = InnerBuilder::new(0, false, TokenSetFormat::Fst);
+    for id in 0..8 {
+        source.tokens.get_or_add(&format!("t{id}"));
+        let doc = source.docs.append(id, 1);
+        let mut posting = PostingListBuilder::new(false);
+        posting.add(doc, PositionRecorder::Count(1));
+        source.posting_lists.push(posting);
+    }
+    source.write(inner.as_ref()).await?;
+
+    for (count, io_parallelism, fail_token) in [(3, 3, None), (4, 2, None), (3, 3, Some(0))] {
+        let control = Arc::new(ControlledPostingReads::new(8));
+        let store = Arc::new(ControlledMergeStore {
+            inner: inner.clone(),
+            posting_file: posting_file_path(0),
+            io_parallelism,
+            control: control.clone(),
+            fail_token,
+        });
+        let mut part =
+            InvertedPartition::load(store, 0, None, &LanceCache::no_cache(), TokenSetFormat::Fst)
+                .await?;
+        Arc::get_mut(&mut part.inverted_list).unwrap().grouping =
+            PostingGrouping::SyntheticFixed { group_size: 2 };
+        let ids = &[6u64, 2, 0, 4][..count];
+        let mut words: Vec<_> = ids.iter().map(|id| format!("t{id}")).collect();
+        let dfs = words.iter().cloned().map(|word| (word, 1)).collect();
+        let scorer = MemBM25Scorer::new(8, 8, dfs);
+        words.resize(17, "missing".into());
+        let tokens = Tokens::new(words, DocType::Text);
+        let params = FtsSearchParams::new();
+        let load = part.load_posting_lists_with_policy(
+            &tokens,
+            &params,
+            Operator::Or,
+            &scorer,
+            &NoOpMetricsCollector,
+            PostingLoadOptions::cache_aware_exact(false),
+        );
+        let release = async {
+            control.wait_for_started(1).await;
+            assert_eq!(control.started.load(Ordering::SeqCst), 1);
+            control.release_and_wait(6, 1).await;
+            control.wait_for_started(3).await;
+            assert_eq!(control.active.load(Ordering::SeqCst), 2);
+            // Complete the next two reads in reverse query order.
+            control.release_and_wait(0, 2).await;
+            if fail_token.is_some() {
+                // An earlier pending read must not hide the small join's I/O error.
+                return;
+            }
+            control.release_and_wait(2, 3).await;
+            if count == 4 {
+                control.release_and_wait(4, 4).await;
+            }
+        };
+        // Poll the loader to suspension before inspecting any closed gates.
+        let load = tokio::time::timeout(std::time::Duration::from_secs(5), load);
+        let (loaded, ()) = tokio::join!(biased; load, release);
+        let result = loaded.expect("posting reads stalled");
+        if fail_token.is_some() {
+            let err = result.expect_err("expected a posting read error");
+            assert!(matches!(err, Error::IO { .. }));
+            assert!(
+                err.to_string()
+                    .contains("injected singleton posting read failure for token 0")
+            );
+            continue;
+        }
+        let postings = result?.postings;
+        assert_eq!(control.max_active.load(Ordering::SeqCst), 2);
+        assert_eq!(postings.len(), count);
+        for (pos, (posting, &id)) in postings.iter().zip(ids).enumerate() {
+            assert_eq!(posting.term_index(), pos as u32);
+            assert_eq!(posting.token(), tokens.get_token(pos));
+            assert_eq!(posting.current_doc_id(), Some(id));
+        }
+    }
+    Ok(())
 }
 
 #[tokio::test]
