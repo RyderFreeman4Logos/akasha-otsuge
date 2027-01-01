@@ -222,6 +222,13 @@ def structural(task, publication, has_receipt):
     }
 
 
+def frozen_revision(item):
+    # True and 1.0 compare equal to 1 in Python dictionary keys.
+    revision = item.get("revision")
+    require(type(revision) is int and revision > 0, "invalid frozen revision")
+    return revision
+
+
 def direct_reads(task, reads):
     required = {
         (m["memory_id"], m["revision"]): m for m in task["oracle"]["required_items"]
@@ -230,7 +237,7 @@ def direct_reads(task, reads):
     found, mismatches = set(), set()
     for read in reads:
         for item in read["response"]["items"]:
-            key = (item["id"], item["revision"])
+            key = (item["id"], frozen_revision(item))
             found.add(key)
             ref = required.get(key)
             if ref and (

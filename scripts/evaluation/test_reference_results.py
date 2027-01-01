@@ -537,6 +537,27 @@ class PublicResults(unittest.TestCase):
             self.assertEqual(clean[arm]["noncritical_items"]["frozen_denominator"], 36)
             self.assertNotIn("A01", clean[arm]["critical_not_satisfied"])
             self.assertEqual(clean[arm]["invariant_failures"], [])
+        for revision in (True, 1.0):
+            reads = [{"response": {"items": [{**direct, "revision": revision}]}}]
+            with (
+                self.subTest(report=revision),
+                self.assertRaisesRegex(ValueError, "revision"),
+            ):
+                direct_reads(task, reads)
+            with (
+                self.subTest(receipt=revision),
+                self.assertRaisesRegex(ValueError, "revision"),
+            ):
+                returned_item_failures(task, "direct", {"reads": reads})
+            for field in ("factual_memory_uses", "credited_items", "satisfies"):
+                invalid = copy.deepcopy(review)
+                parent = invalid["propositions"][0] if field == "satisfies" else invalid
+                parent[field][0]["revision"] = revision
+                with (
+                    self.subTest(field=field, revision=revision),
+                    self.assertRaisesRegex(ValueError, "revision"),
+                ):
+                    score_pair(direct, consult, invalid)
         for change in (
             {"authority": "human_confirmed"},
             {"scope": {}},
