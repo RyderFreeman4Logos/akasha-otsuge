@@ -118,6 +118,7 @@ impl ReadState {
 pub(crate) struct CurrentRead<'a> {
     store: &'a Storage,
     state: &'a mut ReadState,
+    live: Option<super::RevisionSnapshot>,
     latest: Option<ReadPoint>,
 }
 
@@ -125,7 +126,7 @@ impl CurrentRead<'_> {
     pub(crate) fn latest(&mut self) -> Result<&ReadPoint> {
         Ok(match &mut self.latest {
             Some(point) => point,
-            slot @ None => slot.insert(self.store.latest_read_point()?),
+            slot @ None => slot.insert(self.store.begin_read_point(None, self.live.take())?),
         })
     }
 
@@ -133,8 +134,17 @@ impl CurrentRead<'_> {
         self.cached_head(key, |read, key| read.latest()?.get(key))
     }
 
-    pub(crate) fn live_head(&mut self, key: &RecordKey) -> Result<Option<Revision>> {
-        self.cached_head(key, |read, key| read.store.current(key))
+    pub(crate) fn live_head(
+        &mut self,
+        key: &RecordKey,
+    ) -> Result<(Option<Revision>, &super::RevisionSnapshot)> {
+        let snapshot = self.store.revision_snapshot()?;
+        let row = self.cached_head(key, |_, key| snapshot.current(key))?;
+        Ok((row, self.live.insert(snapshot)))
+    }
+
+    pub(crate) fn state_point(&mut self, at: u64) -> Result<ReadPoint> {
+        self.store.begin_read_point(Some(at), self.live.take())
     }
 
     fn cached_head(
@@ -435,7 +445,7 @@ impl Storage {
         &self,
         at: Option<u64>,
     ) -> Result<(u64, impl Fn(&RecordKey) -> HeadResult + '_)> {
-        let point = self.begin_read_point(at)?;
+        let point = self.begin_read_point(at, None)?;
         Ok((point.at, move |key: &RecordKey| {
             check_id(&key.id)?;
             self.poll_revision(&point.tx, key, point.head_seq(key)?)
@@ -544,6 +554,7 @@ impl Storage {
         read(CurrentRead {
             store: self,
             state: &mut state,
+            live: None,
             latest: None,
         })
     }
@@ -671,18 +682,28 @@ impl Storage {
     }
 
     pub(crate) fn read_point(&self, at: u64) -> Result<ReadPoint> {
-        self.begin_read_point(Some(at))
+        self.begin_read_point(Some(at), None)
     }
 
     pub(crate) fn latest_read_point(&self) -> Result<ReadPoint> {
-        self.begin_read_point(None)
+        self.begin_read_point(None, None)
     }
 
-    fn begin_read_point(&self, at: Option<u64>) -> Result<ReadPoint> {
+    fn begin_read_point(
+        &self,
+        at: Option<u64>,
+        live: Option<super::RevisionSnapshot>,
+    ) -> Result<ReadPoint> {
         if at.is_some_and(|seq| seq > i64::MAX as u64) {
             return Err(StorageError::new("INVALID_READ_POINT"));
         }
-        let (tx, validated_at_seq) = self.tree.begin_with_sequence()?;
+        // Validate the requested point only after checking the live grant.
+        let (tx, validated_at_seq) = if let Some(snapshot) = live {
+            let seq = snapshot.sequence()?;
+            (snapshot.0, seq)
+        } else {
+            self.tree.begin_with_sequence()?
+        };
         ReadPoint::new(tx, validated_at_seq, at)
     }
 }
@@ -762,15 +783,27 @@ impl ReadPoint {
         Storage::current_in(&self.tx, key, self.head_seq(key)?)
     }
 
+    pub(crate) fn get_at(&self, key: &RecordKey, at: u64) -> Result<Option<Revision>> {
+        check_id(&key.id)?;
+        if at > self.at {
+            return Err(StorageError::new("INVALID_READ_POINT"));
+        }
+        Storage::current_in(&self.tx, key, self.head_seq_at(key, at)?)
+    }
+
     fn head_seq(&self, key: &RecordKey) -> Result<u64> {
+        self.head_seq_at(key, self.at)
+    }
+
+    fn head_seq_at(&self, key: &RecordKey, at: u64) -> Result<u64> {
         let head = key.head();
         // The sequence and the head must come from the same transaction.
-        let seq = number(if self.at == self.validated_at_seq {
+        let seq = number(if at == self.validated_at_seq {
             self.tx.get(head.as_bytes())?
         } else {
-            self.tx.get_at(head.as_bytes(), self.at + 1)?
+            self.tx.get_at(head.as_bytes(), at + 1)?
         })?;
-        if seq > self.at {
+        if seq > at {
             return Err(StorageError::new("STORAGE_CORRUPT"));
         }
         Ok(seq)

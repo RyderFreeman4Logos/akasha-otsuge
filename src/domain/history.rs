@@ -239,15 +239,19 @@ impl Domain<'_> {
         #[cfg(test)]
         let _ = GRANT_READS.try_with(|n| n.set(n.get() + 1));
         let key = grant_key(&context.principal);
-        let (row, snapshot) = match read {
-            Some(read) => (read.live_head(&key)?, None),
-            None => self.storage.poll_with_snapshot(&key)?,
-        };
-        let revision = row.ok_or_else(|| error("READ_DENIED"))?;
-        // When a writer is busy, check the import boundary in the grant's own snapshot.
-        let snapshot = match snapshot {
-            Some(read) => read,
-            None => self.storage.revision_snapshot()?,
+        let denied = || error("READ_DENIED");
+        let owned;
+        let (revision, snapshot) = if let Some(read) = read {
+            let (row, snapshot) = read.live_head(&key)?;
+            (row.ok_or_else(denied)?, snapshot)
+        } else {
+            let (row, snapshot) = self.storage.poll_with_snapshot(&key)?;
+            let revision = row.ok_or_else(denied)?;
+            owned = match snapshot {
+                Some(read) => read,
+                None => self.storage.revision_snapshot()?,
+            };
+            (revision, &owned)
         };
         if !snapshot.locally_written(revision.commit_seq)? {
             return Err(error("READ_DENIED"));
@@ -430,13 +434,18 @@ impl Domain<'_> {
         let current = permission.check_memory(current)?;
         let validated = read.latest()?.validated_at_seq;
         let read_seq = at.unwrap_or(validated);
-        let adopted = match at {
-            Some(point) => self.adopted_at(memory, point, current)?,
-            None => read
-                .current(&adoption_key(memory))?
-                .map(|state| self.resolve_adoption(state, memory, current))
-                .transpose()?,
+        let key = adoption_key(memory);
+        let state = match at {
+            Some(point) => read.latest()?.get_at(&key, point)?,
+            None => read.current(&key)?,
         };
+        let adopted = state
+            .map(|state| {
+                self.resolve_adoption_with(state, memory, current, |key, seq| {
+                    read.latest()?.revision(key, seq)
+                })
+            })
+            .transpose()?;
         let data = match adopted {
             None => MemoryState::Absent,
             Some(memory) => {
@@ -563,7 +572,7 @@ impl Domain<'_> {
                 // Reuse only the live revision under the writer lease, never a permission.
                 self.read_permission_with(context, Some(&mut read))?
                     .check(Some(scope))?;
-                let point = self.storage.read_point(at)?;
+                let point = read.state_point(at)?;
                 let (empty, members, rules) = read.state_ranges();
                 let prefix = scope_prefix(scope)?;
                 let start = RecordKey {
