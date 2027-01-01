@@ -18,7 +18,7 @@ range. Reopening rebuilds the list from the existing table metadata.
 
 Immediate commits sync the write-ahead log. They sync the value log first
 when it has outstanding writes, including writes from earlier groups.
-[Engine changes](https://github.com/RyderFreeman4Logos/akasha-otsuge/compare/2f8f82008ec1f2bdbe0d22d7fa9d58bbcafb1763...ab449414f63c7701e2aae6c9395ccfe6371ea14b)
+[Engine changes](https://github.com/RyderFreeman4Logos/akasha-otsuge/compare/ab449414f63c7701e2aae6c9395ccfe6371ea14b...dfb2c3189a09cdfdf59121f16771e910fa94dad2)
 
 The memtable budget includes the buffers retained by keys and values across
 batches. Large inline values can now trigger earlier flushes. Highly compressible
@@ -30,7 +30,7 @@ coexist during replay, so the per-table budget does not bound total process memo
 
 The native files and format-2 marker are unchanged. New recall receipts record
 the exact writer revision pinned in Cargo.lock. This build also replays receipts
-from `2f8f820`, `76b0cde`, `6c9ce30`, `164e86c`, `4338a79`, `44b0e6c`,
+from `ab44941`, `2f8f820`, `76b0cde`, `6c9ce30`, `164e86c`, `4338a79`, `44b0e6c`,
 `1f8ed2f` and `a543ffc`. Those builds reject receipts written by this revision.
 Keep a pre-upgrade checkpoint for a complete application rollback.
 
@@ -59,6 +59,12 @@ unlimited native version retention and absolute-consistency WAL recovery.
 The [storage ADR][source-storage-decision] records the original 256-byte cutoff.
 The new cutoff keeps more small values in compressed SSTs after the memtable
 flushes. Existing value-log records remain readable without a migration.
+
+Each tree validates all value-log segments on open and caches up to 512
+read handles. Reading an evicted segment may require reopening it. Active
+reads, writers and SST files can use additional descriptors. Check the
+[daemon's open-file limit](linux-install.md#open-file-limits-for-large-stores)
+when sizing a large store.
 
 On a 33,063-memory lexical index, closed authority files used 276.1 MB at
 8 KiB and 293.3 MB at 256 bytes. Across two runs per setting, warm historical

@@ -433,11 +433,15 @@ impl Storage {
     }
 
     fn open_tree(config: &ResolvedConfig, root: &import_publish::Root) -> Result<Arc<PinnedTree>> {
-        let budget = config.config().runtime.memory_budget_mib;
+        let options = Self::tree_options(config.config().runtime.memory_budget_mib)
+            .with_path(root.path().join("kv"));
+        PinnedTree::open(options, root)
+    }
+
+    fn tree_options(budget: u32) -> Options {
         let (memtable, cache, sst) = tree_sizes_mib(budget);
         let reserved = head_cache_mib(budget) + 1;
-        let options = Options::new()
-            .with_path(root.path().join("kv"))
+        Options::new()
             .with_max_memtable_size(memtable * MIB)
             // Reserve part of the same read budget for validated heads and commit clocks.
             .with_block_cache_capacity(((cache - reserved) * MIB) as u64)
@@ -446,12 +450,12 @@ impl Storage {
             .with_enable_vlog(true)
             .with_vlog_value_threshold(VLOG_THRESHOLD)
             .with_vlog_max_file_size((16 * MIB) as u64)
+            .with_vlog_read_handle_capacity(512)
             .with_vlog_checksum_verification(VLogChecksumLevel::Full)
             .with_memtable_stall_threshold(2)
             .with_versioning(true, 0)
             .with_wal_recovery_mode(WalRecoveryMode::AbsoluteConsistency)
-            .with_flush_on_close(false);
-        PinnedTree::open(options, root)
+            .with_flush_on_close(false)
     }
 
     pub async fn commit(&self, request: &CommitRequest) -> Result<CommitReceipt> {

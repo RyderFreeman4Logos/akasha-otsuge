@@ -17,7 +17,7 @@ sha2 = "0.11.1"
 crc32fast = "1.5.3"
 rustix = { version = "1.1.6", features = ["process", "fs", "net"] }
 # SurrealKV 1.0.0 with upstream #519 and a dedicated level merge worker.
-surrealkv = { git = "https://github.com/RyderFreeman4Logos/akasha-otsuge.git", rev = "ab449414f63c7701e2aae6c9395ccfe6371ea14b" }
+surrealkv = { git = "https://github.com/RyderFreeman4Logos/akasha-otsuge.git", rev = "dfb2c3189a09cdfdf59121f16771e910fa94dad2" }
 tokio = { version = "1.54.1", features = ["rt", "sync", "time", "net", "io-util", "signal", "macros", "process"] }
 toml = "1.1.8"
 url = { version = "2.5.8", features = ["serde"] }
@@ -47,7 +47,7 @@ tokio = { version = "1.54.1", features = ["macros", "rt", "test-util"] }
 # Count complete manifests without cloning file metadata for index statistics.
 lance = { git = "https://github.com/RyderFreeman4Logos/akasha-otsuge.git", rev = "c21d2e096f52041a684bf026175ab46e4a2c44d8" }
 # Lance 13.0.0 with verified dictionary pages and bounded exact-term BM25 plans.
-lance-index = { git = "https://github.com/RyderFreeman4Logos/akasha-otsuge.git", rev = "6214a252b26b4c84ae8197d6153a169543deeb22" }
+lance-index = { git = "https://github.com/RyderFreeman4Logos/akasha-otsuge.git", rev = "f245e0cbb7b8c5eedfec907c4db816301bbd0741" }
 
 [workspace]
 members = ["."]
