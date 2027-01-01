@@ -880,19 +880,20 @@ impl InvertedPartition {
         index_cache: &LanceCache,
         token_set_format: TokenSetFormat,
         tokens: TokenSet,
-        single_term: bool,
+        sparse_postings: bool,
         reuse_docs_reader: bool,
     ) -> Result<Self> {
         let name = posting_file_path(id);
-        let invert_list_file =
-            if single_term && let Some(native) = store.as_any().downcast_ref::<LanceIndexStore>() {
-                native
-                    .open_native_file(&name, NativeRead::SinglePosting)
-                    .await?
-                    .0
-            } else {
-                store.open_index_file(&name).await?
-            };
+        let invert_list_file = if sparse_postings
+            && let Some(native) = store.as_any().downcast_ref::<LanceIndexStore>()
+        {
+            native
+                .open_native_file(&name, NativeRead::SparsePostings)
+                .await?
+                .0
+        } else {
+            store.open_index_file(&name).await?
+        };
         let mut inverted_list = PostingListReader::try_new(invert_list_file, index_cache).await?;
         let docs_path = doc_file_path(id);
         let docs_reader = store.open_index_file(&docs_path).await?;

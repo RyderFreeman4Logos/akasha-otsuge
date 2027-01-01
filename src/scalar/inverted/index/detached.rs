@@ -311,8 +311,9 @@ impl InvertedIndex {
 }
 
 impl DetachedExactSearch {
-    pub(super) fn single_posting(&self) -> bool {
-        self.tokens.len() == 1 && self.tokens.get_token(0).len() <= 256
+    pub(super) fn sparse_postings(&self) -> bool {
+        // Scattered long-query reads can evict whole repetition indexes before reuse.
+        (self.tokens.len() == 1 && self.tokens.get_token(0).len() <= 256) || long_text(&self.tokens)
     }
 
     pub(super) fn reuse_docs_reader(&self, single_partition: bool, ordinal: usize) -> bool {

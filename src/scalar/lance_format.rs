@@ -66,7 +66,7 @@ impl CacheKey for IndexFileMetadataKey<'_> {
 pub(crate) enum NativeRead {
     Standard,
     InspectFst,
-    SinglePosting,
+    SparsePostings,
 }
 
 /// An index store that serializes scalar indices using the lance format
@@ -163,8 +163,8 @@ impl LanceIndexStore {
             .open_file_with_priority(&path, self.io_priority, &cached_size)
             .await?;
         let mut options = FileReaderOptions::default();
-        if matches!(mode, NativeRead::SinglePosting) {
-            // Read two offsets instead of retaining the whole page's repetition index.
+        if matches!(mode, NativeRead::SparsePostings) {
+            // Fetch only the requested offsets without retaining a page of repetition metadata.
             options.decoder_config.cache_repetition_index = false;
         }
         let metadata_key = IndexFileMetadataKey { path: &path };
@@ -967,7 +967,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn single_posting_and_normal_reads_share_metadata() -> Result<()> {
+    async fn sparse_posting_and_normal_reads_share_metadata() -> Result<()> {
         use lance_encoding::constants::{
             STRUCTURAL_ENCODING_FULLZIP, STRUCTURAL_ENCODING_META_KEY,
         };
@@ -997,7 +997,7 @@ mod tests {
                 .enumerate()
             {
                 let mode = if sparse {
-                    NativeRead::SinglePosting
+                    NativeRead::SparsePostings
                 } else {
                     NativeRead::Standard
                 };
@@ -1008,9 +1008,9 @@ mod tests {
                     assert_eq!(before.bytes_read, opened.bytes_read);
                 }
                 assert!(layout.is_none());
-                for start in [0, 8911, 16383] {
-                    let got = reader.read_range(start..start + 1, None).await?;
-                    assert_eq!(got, expected.slice(start, 1));
+                for range in [0..1, 8911..8912, 16383..16384, 8190..8222] {
+                    let got = reader.read_range(range.clone(), None).await?;
+                    assert_eq!(got, expected.slice(range.start, range.len()));
                 }
                 if turn == 0 {
                     cold[usize::from(sparse)] =
@@ -1024,7 +1024,7 @@ mod tests {
         {
             assert!(
                 cold[1] < cold[0],
-                "normal and single posting read bytes {cold:?}"
+                "normal and sparse posting read bytes {cold:?}"
             );
         }
         Ok(())

@@ -2148,9 +2148,18 @@ async fn detached_exact_search_caps_long_text_readers_in_metadata_order() {
         let tokens = Arc::new(Tokens::new(vec!["alpha".into(); count], kind));
         let plan = index.detach_exact_search(tokens, 1 << 20).unwrap();
         assert!(!plan.reuse_docs_reader(false, 0));
+        assert!(!plan.sparse_postings());
     }
+    let tokens = Arc::new(Tokens::new(vec!["alpha".into()], DocType::Text));
+    assert!(
+        index
+            .detach_exact_search(tokens, 1 << 20)
+            .unwrap()
+            .sparse_postings()
+    );
     let tokens = Arc::new(Tokens::new(vec!["alpha".into(); 17], DocType::Text));
     let plan = index.detach_exact_search(tokens, 1 << 20).unwrap();
+    assert!(plan.sparse_postings());
     let search = InvertedIndex::load_for_search(store.clone(), None, &cache, Some(&plan), None)
         .await
         .unwrap();
