@@ -335,6 +335,57 @@ fn killed_transactions_recover_whole_batches_and_retry_exactly_once() {
 }
 
 #[tokio::test]
+async fn empty_head_poll_rechecks_busy_reads_and_new_members() -> Result<()> {
+    let root = std::env::temp_dir().join(format!("akasha-empty-poll-{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    let _fixture = OwnedFixture(root.clone());
+    let store = Storage::open(&config(&root)).await?;
+    let key = |id: &str| RecordKey {
+        kind: RecordKind::State,
+        id: id.into(),
+    };
+    let (start, end) = (key("a"), key("g"));
+    let poll = |after: Option<&str>, begins| {
+        TRANSACTION_BEGINS.sync_scope(Default::default(), || {
+            let rows = store.poll_head_keys(&start, &end, after, 32).unwrap();
+            assert_eq!(TRANSACTION_BEGINS.with(std::cell::Cell::get), begins);
+            rows
+        })
+    };
+
+    {
+        let _writer = store.writer.lock().await;
+        assert!(poll(None, 1).is_empty());
+    }
+    assert!(poll(None, 1).is_empty());
+    assert!(poll(None, 0).is_empty());
+    {
+        let _writer = store.writer.lock().await;
+        assert!(poll(None, 1).is_empty());
+    }
+    assert!(poll(Some("c"), 1).is_empty());
+    assert_eq!(
+        store
+            .poll_head_keys(&start, &end, None, 0)
+            .unwrap_err()
+            .code,
+        "INVALID_PAGE"
+    );
+    // An unresolved WAL intent must bypass even a previously verified empty range.
+    store.tree.arm_commit(1)?;
+    assert!(poll(None, 1).is_empty());
+    store.tree.finish_commit()?;
+    store.commit(&request("g")).await?;
+    assert!(poll(None, 0).is_empty());
+    store.commit(&request("a")).await?;
+    assert!(poll(Some("c"), 1).is_empty());
+    assert_eq!(poll(None, 1), [key("a")]);
+    store.commit(&request("d")).await?;
+    assert_eq!(poll(None, 1), [key("a"), key("d")]);
+    store.close().await
+}
+
+#[tokio::test]
 async fn pending_wal_write_does_not_block_old_snapshot_reads() {
     let root = std::env::temp_dir().join(format!("akasha-arm-wal-{}", std::process::id()));
     std::fs::create_dir(&root).unwrap();

@@ -109,8 +109,9 @@ class SnapshotTests(unittest.TestCase):
         (self.store / "authority/kv").mkdir(parents=True)
         (self.store / "authority/kv/LOCK").touch()
         (self.store / "data").write_text("original")
-        self.args = SimpleNamespace(app=self.root / "app", candidate=self.root / "candidate",
+        self.args = SimpleNamespace(app=self.root / "bin/app", candidate=self.root / "candidate",
                                     config=self.root / "config", profile=None)
+        self.args.app.parent.mkdir()
         self.args.app.write_text("old")
         self.args.candidate.write_text("new")
         self.args.config.write_text("settings")
@@ -166,6 +167,30 @@ class SnapshotTests(unittest.TestCase):
             return write(path, text, *args, **kwargs)
 
         self.assert_retry_after(patch.object(Path, "write_text", interrupted))
+
+    def test_upgrade_rechecks_install_space_after_copy_before_publication(self):
+        def copy(source, target):
+            shutil.copytree(source, target)
+            space.side_effect = lambda path: (8 << 20) + 1 if path == self.args.app.parent else 64 << 20
+
+        before = self.contents()
+        with patch.object(upgrade, "available_bytes", return_value=64 << 20) as space, \
+                patch.object(upgrade, "copy_store", copy), self.assertRaisesRegex(SystemExit, "Not enough space"):
+            upgrade.upgrade(self.args, self.backup)
+        self.assertFalse(self.backup.exists())
+        self.assertEqual(self.contents(), before)
+        upgrade.upgrade(self.args, self.backup)
+        self.assert_snapshot()
+
+    def test_space_lost_after_publication_keeps_complete_snapshot(self):
+        def free(path):
+            return (8 << 20) + 1 if path == self.args.app.parent and self.backup.exists() else 64 << 20
+
+        with patch.object(upgrade, "available_bytes", side_effect=free), \
+                self.assertRaisesRegex(SystemExit, "Not enough space"):
+            upgrade.upgrade(self.args, self.backup)
+        self.assert_snapshot()
+        self.assertEqual(self.args.app.read_text(), "old")
 
     def test_install_failure_keeps_complete_snapshot(self):
         with patch.object(upgrade, "install", side_effect=OSError("interrupted")), \

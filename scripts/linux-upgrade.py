@@ -186,6 +186,7 @@ def upgrade(args, backup):
                             config_present=present, profile=args.profile)
             (staged / "snapshot.json").write_text(json.dumps(manifest) + "\n")
             headroom(staged)
+            headroom(app.parent, candidate.stat().st_size)
             publish(staged, backup, exchange=False)
             headroom(app.parent, candidate.stat().st_size)
             install(candidate, app)
