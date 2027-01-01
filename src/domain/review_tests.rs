@@ -141,6 +141,10 @@ async fn state_pages_reuse_the_live_grant_head_and_recheck_local_authority() {
             panic!("unexpected memory")
         })
     };
+    let check_busy = || {
+        store.serialized_read(|| Ok(domain.permission(&reader, Some(&scope)).map_err(|e| e.code)))
+    };
+    assert_eq!(check_busy().await.unwrap(), Err("READ_DENIED"));
     for _ in 0..2 {
         assert_eq!(state(imported).await.unwrap_err().code, "READ_DENIED");
         assert_eq!(get().await.unwrap_err().code, "READ_DENIED");
@@ -151,6 +155,7 @@ async fn state_pages_reuse_the_live_grant_head_and_recheck_local_authority() {
         .await
         .unwrap()
         .commit_seq;
+    assert_eq!(check_busy().await.unwrap(), Ok(local));
     let page = state(imported).await.unwrap();
     assert_eq!((page.read_seq, page.validated_at_seq), (imported, local));
     let hits = store.head_hits().await;
@@ -180,6 +185,7 @@ async fn state_pages_reuse_the_live_grant_head_and_recheck_local_authority() {
         .set_read_grant("revoke", "operator", None, Some(local), 1)
         .await
         .unwrap();
+    assert_eq!(check_busy().await.unwrap(), Err("READ_DENIED"));
     assert_eq!(state(imported).await.unwrap_err().code, "READ_DENIED");
     assert_eq!(state(u64::MAX).await.unwrap_err().code, "READ_DENIED");
     assert_eq!(get().await.unwrap_err().code, "READ_DENIED");

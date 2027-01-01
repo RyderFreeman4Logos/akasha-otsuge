@@ -1608,6 +1608,7 @@ mod tests {
 
     #[tokio::test]
     async fn committed_job_status_remains_readable_during_admission_and_checks_the_live_grant() {
+        use crate::storage::crash_tests::TRANSACTION_BEGINS;
         use futures::FutureExt;
 
         let (fixture, service, binding) = fixture("job-observation", "").await;
@@ -1625,11 +1626,15 @@ mod tests {
         service
             .storage
             .serialized_read(|| {
-                let job = poll()
-                    .now_or_never()
-                    .expect("poll waited for writer")
-                    .unwrap();
-                assert_eq!(job["state"], "running");
+                TRANSACTION_BEGINS.sync_scope(Default::default(), || {
+                    let job = poll()
+                        .now_or_never()
+                        .expect("poll waited for writer")
+                        .unwrap();
+                    assert_eq!(job["state"], "running");
+                    // Read the job first, then the live grant and import boundary together.
+                    assert_eq!(TRANSACTION_BEGINS.with(std::cell::Cell::get), 2);
+                });
                 Ok(())
             })
             .await

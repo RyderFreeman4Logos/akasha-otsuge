@@ -126,6 +126,10 @@ impl Input {
 }
 
 impl super::RevisionSnapshot {
+    pub(crate) fn locally_written(&self, revision: u64) -> Result<bool> {
+        Ok(revision > self.import_identity()?.map_or(0, |i| i.commit_seq))
+    }
+
     pub(crate) fn import_identity(&self) -> Result<Option<ImportIdentity>> {
         Ok(self.import_boundary()?.map(|(identity, _)| identity))
     }
@@ -149,7 +153,7 @@ impl Storage {
     }
 
     pub(crate) fn locally_written(&self, revision: u64) -> Result<bool> {
-        Ok(revision > self.import_identity()?.map_or(0, |i| i.commit_seq))
+        self.revision_snapshot()?.locally_written(revision)
     }
 
     pub(crate) fn locally_created(&self, key: &super::RecordKey) -> Result<bool> {
