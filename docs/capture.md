@@ -63,8 +63,10 @@ Publication and explicit checkpoint advances check their receipt in the write
 transaction before preparing changes. A retry at the same boundary reuses the
 original receipt even if the configuration generation has changed.
 
-Checkpoint reads can reuse a verified revision in the bounded storage head
-cache. Writers invalidate changed keys before publication. While a writer
+For each published file event, reconciliation checks the event and its
+checkpoint in one native snapshot. It still checks for a prior event before
+staging evidence. Checkpoint reads can reuse a verified revision in the bounded
+storage head cache. Writers invalidate changed keys before publication. While a writer
 holds the lease or a WAL intent awaits reconciliation, a poll reads the head
 from a native snapshot. It can reuse a cached revision only if the key and
 commit sequence match. Otherwise it reads the revision from the same snapshot.

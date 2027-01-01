@@ -332,16 +332,16 @@ impl Capture<'_> {
                 checkpoint: next_checkpoint.clone(),
             };
             let result = if let Some((event, payload)) = frame {
-                self.ingest_validated(binding, event, payload, &ingress, Some(&advance), config)
+                self.publish_validated(binding, event, payload, &ingress, Some(&advance), config)
                     .await
-                    .map(|_| ())
+                    .map(Some)
             } else {
                 self.advance_checkpoint(binding, &advance, config)
                     .await
-                    .map(|_| ())
+                    .map(|_| None)
             };
-            match result {
-                Ok(_) => {}
+            let published = match result {
+                Ok(reference) => reference,
                 Err(e)
                     if matches!(
                         e.code,
@@ -352,9 +352,9 @@ impl Capture<'_> {
                     break;
                 }
                 Err(e) => return Err(e),
-            }
+            };
             let committed = self
-                .checkpoint(binding)?
+                .checkpoint_after(binding, published.as_ref())?
                 .filter(|v| v.checkpoint == next_checkpoint)
                 .ok_or_else(|| error("REVISION_CONFLICT"))?;
             report.processed += 1;

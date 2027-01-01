@@ -407,6 +407,26 @@ async fn invalid_frames_missing_files_and_offline_backfill_never_claim_complete(
     let end = c.reconcile_jsonl(&b, &path, 64, 1).await.unwrap();
     assert_eq!(end.processed, 1);
     assert_eq!(end.checkpoint.checkpoint.pending, None);
+    let other = CaptureBinding::from_source(
+        identity(),
+        Scope {
+            user: "other".into(),
+            ..scope()
+        },
+        "offline",
+        CoverageLevel::AvailablePayloads,
+    )
+    .unwrap();
+    let before = store.sequence().unwrap();
+    assert_eq!(
+        c.reconcile_jsonl(&other, &path, 1, 2)
+            .await
+            .unwrap_err()
+            .code,
+        "SCOPE_DENIED"
+    );
+    assert!(c.checkpoint(&other).unwrap().is_none());
+    assert_eq!(store.sequence().unwrap(), before);
     let backfill = binding("offline");
     let replay = c.reconcile_jsonl(&backfill, &path, 64, 2).await.unwrap();
     assert_eq!((replay.processed, replay.deduplicated), (2, 2));

@@ -356,6 +356,23 @@ async fn pending_wal_write_does_not_block_old_snapshot_reads() {
     assert!(store.writer.try_lock().is_err());
     assert_eq!(store.sequence().unwrap(), first.commit_seq);
     assert_eq!(store.receipt("first").unwrap().unwrap(), first);
+    let key = &first.revisions[0].key;
+    let row = store
+        .poll_after_check(key, |point| {
+            assert!(point.get(&next.changes[0].key)?.is_none());
+            Ok(())
+        })
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.commit_seq, first.commit_seq);
+    assert!(
+        store
+            .read_state
+            .lock()
+            .await
+            .cached_revision(key, row.commit_seq)
+            .is_none()
+    );
     assert!(futures::poll!(std::pin::pin!(store.close())).is_pending());
     assert!(futures::poll!(std::pin::pin!(store.commit(&next))).is_pending());
     let backup = root.join("backup");
@@ -448,16 +465,16 @@ fn legacy_opener_invalidates_an_interrupted_writer_before_acknowledging_data() {
         store.close().await.unwrap();
     });
     kill_at(&root, "before-commit", "storage::crash_tests::crash_child");
-    let (old_segment, _) = interrupted::latest(&authority).unwrap();
+    let (old_segment, _, _) = interrupted::latest(&authority).unwrap();
     runtime().block_on(async {
         // Both format-2 engines rotate before serving any reads or writes.
         // Open the native tree directly, leaving the prior intent in place.
         let admission = layout::Admission::acquire(&root.join("data"), false).unwrap();
         let (dir, _) = layout::open_root(&admission).unwrap();
         let tree = Storage::open_tree(&config, &dir).unwrap();
-        let (segment, wal) = interrupted::latest(&authority).unwrap();
+        let (segment, wal, meta) = interrupted::latest(&authority).unwrap();
         assert!(segment > old_segment);
-        let before = wal.metadata().unwrap().len();
+        let before = meta.len();
         let mut tx = tree.begin().unwrap();
         tx.set_durability(Durability::Immediate);
         tx.set(b"legacy-data", &[0x33; 1024]).unwrap();
@@ -490,8 +507,8 @@ fn killed_writer_recovers_only_its_unfinished_wal_append() {
     });
     kill_at(&root, "before-commit", "storage::crash_tests::crash_child");
     // Reproduce the observed 3,876-byte Full record missing 1,409 bytes.
-    let (_, wal) = interrupted::latest(&authority).unwrap();
-    let before = wal.metadata().unwrap().len();
+    let (segment, wal, meta) = interrupted::latest(&authority).unwrap();
+    let before = meta.len();
     let mut short = vec![0x52; 7 + 3876 - 1409];
     short[4..6].copy_from_slice(&3876_u16.to_be_bytes());
     short[6] = 1;
@@ -500,6 +517,11 @@ fn killed_writer_recovers_only_its_unfinished_wal_append() {
     let crc = crc32fast::hash(&short[6..]);
     short[..4].copy_from_slice(&crc.to_be_bytes());
     wal.write_all_at(&short, before).unwrap();
+    let (current, _, grown) = interrupted::latest(&authority).unwrap();
+    assert_eq!(
+        (current, grown.len()),
+        (segment, before + short.len() as u64)
+    );
     runtime().block_on(async {
         assert!(Storage::open(&config).await.is_err());
     });
@@ -1337,14 +1359,14 @@ async fn check_frame_transactions(kind: crate::capture::EventKind) {
                 .unwrap();
             assert_eq!((report.processed, report.deduplicated), (1, 0));
             assert_eq!(report.checkpoint.checkpoint.pending, None);
-            // Two event reads, two checkpoint reads and three writes including publication reads.
-            assert_eq!(TRANSACTION_BEGINS.with(std::cell::Cell::get), 7);
+            // Two preflight reads, three writes and one event/checkpoint confirmation.
+            assert_eq!(TRANSACTION_BEGINS.with(std::cell::Cell::get), 6);
             assert_eq!(store.head_hits().await, 1);
             assert_eq!(
                 Capture::new(&store).checkpoint(&binding).unwrap().unwrap(),
                 report.checkpoint
             );
-            assert_eq!(TRANSACTION_BEGINS.with(std::cell::Cell::get), 8);
+            assert_eq!(TRANSACTION_BEGINS.with(std::cell::Cell::get), 7);
         })
         .await;
     store.close().await.unwrap();

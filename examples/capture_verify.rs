@@ -32,7 +32,13 @@ fn hash(bytes: &[u8]) -> String {
         .collect()
 }
 
-async fn verify(data: &Path, mut input: impl BufRead, mut output: impl Write) -> Result<u64> {
+async fn verify(
+    data: &Path,
+    probe: bool,
+    mut input: impl BufRead,
+    mut output: impl Write,
+) -> Result<u64> {
+    let limit = if probe { 60 } else { 100_000 };
     let config = resolve(
         "",
         None,
@@ -56,7 +62,7 @@ async fn verify(data: &Path, mut input: impl BufRead, mut output: impl Write) ->
             (&mut input).take(16 * 1024 + 1).read_until(b'\n', &mut line)
                 .map_err(|_| "ORACLE_INPUT_IO")?;
             if line.is_empty() { break; }
-            if line.len() > 16 * 1024 || line.last() != Some(&b'\n') || count >= 100_000 {
+            if line.len() > 16 * 1024 || line.last() != Some(&b'\n') || count >= limit {
                 return Err("INVALID_ORACLE_FRAME");
             }
             let row: Expected = serde_json::from_slice(&line).map_err(|_| "INVALID_ORACLE_FRAME")?;
@@ -69,29 +75,39 @@ async fn verify(data: &Path, mut input: impl BufRead, mut output: impl Write) ->
             if !seen.insert(identity.clone()) { return Err("DUPLICATE_ORACLE_EVENT"); }
             let binding = CaptureBinding::from_source(row.source, row.scope.clone(), &row.stream, CoverageLevel::AvailablePayloads)
                 .map_err(|e| e.code)?;
-            let event = capture.event(&binding, &reference, at).map_err(|e| e.code)?
-                .ok_or("CAPTURE_EVENT_MISSING")?;
-            if event.event.scope != row.scope || event.event.coverage != CoverageLevel::AvailablePayloads
-                || event.event.raw_bytes != 4096 || event.event.text_bytes != 4096 {
-                return Err("CAPTURE_ORACLE_METADATA_MISMATCH");
-            }
-            let raw = capture.raw(&event).map_err(|e| e.code)?;
-            let text = capture.text(&event).map_err(|e| e.code)?;
-            if hash(&raw) != row.raw_sha256 || hash(text.as_bytes()) != row.text_sha256 {
-                return Err("CAPTURE_ORACLE_BYTES_MISMATCH");
-            }
-            let receipt = store.receipt(&event.event.publication_request_id).map_err(|e| e.code)?
-                .ok_or("CAPTURE_PUBLICATION_MISSING")?;
-            if receipt.commit_seq != event.revision { return Err("CAPTURE_PUBLICATION_MISMATCH"); }
-            let refs = receipt.revisions.iter().filter(|r| r.key.kind == RecordKind::Evidence).collect::<Vec<_>>();
-            if refs.len() != 1 || refs[0].commit_seq != event.revision { return Err("CAPTURE_PUBLICATION_MISMATCH"); }
-            let stored = store.revision(&refs[0].key, event.revision).map_err(|e| e.code)?
-                .ok_or("CAPTURE_PUBLICATION_MISSING")?;
-            let published: EventRecord = serde_json::from_str(&stored.content).map_err(|_| "CAPTURE_PUBLICATION_MISMATCH")?;
-            if stored.previous.is_some() || published != event.event { return Err("CAPTURE_EVENT_REWRITTEN"); }
+            let revision = if let Some(event) = capture.event(&binding, &reference, at).map_err(|e| e.code)? {
+                if event.event.scope != row.scope || event.event.coverage != CoverageLevel::AvailablePayloads
+                    || event.event.raw_bytes != 4096 || event.event.text_bytes != 4096 {
+                    return Err("CAPTURE_ORACLE_METADATA_MISMATCH");
+                }
+                let raw = capture.raw(&event).map_err(|e| e.code)?;
+                let text = capture.text(&event).map_err(|e| e.code)?;
+                if hash(&raw) != row.raw_sha256 || hash(text.as_bytes()) != row.text_sha256 {
+                    return Err("CAPTURE_ORACLE_BYTES_MISMATCH");
+                }
+                let receipt = store.receipt(&event.event.publication_request_id).map_err(|e| e.code)?
+                    .ok_or("CAPTURE_PUBLICATION_MISSING")?;
+                if receipt.commit_seq != event.revision { return Err("CAPTURE_PUBLICATION_MISMATCH"); }
+                let refs = receipt.revisions.iter().filter(|r| r.key.kind == RecordKind::Evidence).collect::<Vec<_>>();
+                if refs.len() != 1 || refs[0].commit_seq != event.revision { return Err("CAPTURE_PUBLICATION_MISMATCH"); }
+                let stored = store.revision(&refs[0].key, event.revision).map_err(|e| e.code)?
+                    .ok_or("CAPTURE_PUBLICATION_MISSING")?;
+                let published: EventRecord = serde_json::from_str(&stored.content).map_err(|_| "CAPTURE_PUBLICATION_MISMATCH")?;
+                if stored.previous.is_some() || published != event.event { return Err("CAPTURE_EVENT_REWRITTEN"); }
+                Some(event.revision)
+            } else if probe {
+                None
+            } else {
+                return Err("CAPTURE_EVENT_MISSING");
+            };
             count += 1;
-            let ack = serde_json::json!({"verified":count,"read_seq":at,"event_sha256":identity,
-                "event_revision":event.revision,"raw_sha256":row.raw_sha256,"text_sha256":row.text_sha256});
+            let ack = if probe {
+                serde_json::json!({"probe":count,"read_seq":at,"event_revision":revision,
+                    "expected_raw_sha256":row.raw_sha256,"expected_text_sha256":row.text_sha256})
+            } else {
+                serde_json::json!({"verified":count,"read_seq":at,"event_sha256":identity,
+                    "event_revision":revision,"raw_sha256":row.raw_sha256,"text_sha256":row.text_sha256})
+            };
             serde_json::to_writer(&mut output, &ack).map_err(|_| "ORACLE_OUTPUT_IO")?;
             output.write_all(b"\n").and_then(|_| output.flush()).map_err(|_| "ORACLE_OUTPUT_IO")?;
         }
@@ -105,28 +121,35 @@ async fn verify(data: &Path, mut input: impl BufRead, mut output: impl Write) ->
     Ok(count)
 }
 
-fn run() -> Result<u64> {
+fn run() -> Result<()> {
     let args = std::env::args_os().skip(1).collect::<Vec<_>>();
-    if args.len() != 1 {
-        return Err("INVALID_ARGUMENT");
-    }
+    const PROBE: &str = "--probe-unacknowledged";
+    let (data, probe) = match args.as_slice() {
+        [data] if data != PROBE => (data, false),
+        [data, flag] if data != PROBE && flag == PROBE => (data, true),
+        _ => return Err("INVALID_ARGUMENT"),
+    };
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .map_err(|_| "RUNTIME_ERROR")?;
-    runtime.block_on(verify(
-        Path::new(&args[0]),
+    let count = runtime.block_on(verify(
+        Path::new(data),
+        probe,
         std::io::stdin().lock(),
         std::io::stdout().lock(),
-    ))
+    ))?;
+    if probe {
+        eprintln!("probed {count} unacknowledged capture events");
+    } else {
+        eprintln!("verified {count} original capture events");
+    }
+    Ok(())
 }
 
 fn main() -> ExitCode {
     match run() {
-        Ok(count) => {
-            eprintln!("verified {count} original capture events");
-            ExitCode::SUCCESS
-        }
+        Ok(()) => ExitCode::SUCCESS,
         Err(code) => {
             eprintln!("{code}");
             ExitCode::FAILURE

@@ -628,7 +628,9 @@ class AdmissionEvidence(unittest.IsolatedAsyncioTestCase):
             verify,
         )
 
-        for case in ("complete", "ambiguous", "duplicate", "wrong_oracle", "missing", "race", "both"):
+        for case in (
+            "complete", "ambiguous", "duplicate", "wrong_oracle", "wrong_hash", "missing", "race", "both"
+        ):
             with self.subTest(case=case), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
                 data = root / "data"
@@ -654,6 +656,8 @@ class AdmissionEvidence(unittest.IsolatedAsyncioTestCase):
                 selected = clients()
                 race = case in ("race", "both")
                 dispatched = {0} if case in ("complete", "race") else {0, 1}
+                if case == "ambiguous":
+                    dispatched.add(2)
                 if race:
                     # Both clients fail their shared snapshot before preparing a patch.
                     dispatched.update((92, 93))
@@ -702,6 +706,8 @@ class AdmissionEvidence(unittest.IsolatedAsyncioTestCase):
                         )
                         if number == 1 and case == "wrong_oracle":
                             oracle["event_id"] = "wrong"
+                        if number == 1 and case == "wrong_hash":
+                            oracle["raw_sha256"] = oracle["text_sha256"] = "0" * 64
                         preparation = dict(identity=key, kind="original_write", oracle=oracle)
                         if fields["kind"] == "original_write" and (number != 1 or case != "missing"):
                             await prep.append(preparation)
@@ -759,19 +765,28 @@ class AdmissionEvidence(unittest.IsolatedAsyncioTestCase):
                     )
                 result_path = root / "result.json"
                 result_path.write_text(json.dumps(result))
-                if case in ("duplicate", "wrong_oracle", "missing"):
+                if case in ("duplicate", "wrong_oracle", "wrong_hash", "missing"):
                     with self.assertRaises(ValueError):
                         verify(root, root / "unused")
                     continue
                 reader = root / "reader"
                 reader.write_text(
                     "#!/usr/bin/env python3\nimport json,sys\n"
+                    "probe = sys.argv[2:] == ['--probe-unacknowledged']\n"
+                    "with open(sys.argv[0]+'.calls','a') as log: print(sys.argv[2:],file=log)\n"
                     "for n,line in enumerate(sys.stdin,1):\n"
                     "    r=json.loads(line)\n"
+                    "    if probe:\n"
+                    "        assert r['source']['thread'] == f'client-{n}'\n"
+                    "        print(json.dumps(dict(probe=n,read_seq=7,event_revision=7 if n==1 else None,"
+                    "expected_raw_sha256=r['raw_sha256'],expected_text_sha256=r['text_sha256'])))\n"
+                    "        continue\n"
                     "    assert r['source']['thread'] == 'client-0'\n"
                     "    print(json.dumps(dict(verified=n,read_seq=7,event_revision=6,"
                     "raw_sha256=r['raw_sha256'],text_sha256=r['text_sha256'])))\n"
                 )
+                if case == "both":
+                    reader.write_text(reader.read_text() + "if probe: sys.exit(1)\n")
                 reader.chmod(0o700)
                 if case == "complete":
                     # A clean replay cannot silently clear a failure recorded in the result.
@@ -817,7 +832,19 @@ class AdmissionEvidence(unittest.IsolatedAsyncioTestCase):
                         self.assertEqual(verified["status"], "UNRECONCILED_ORIGINAL_ADMISSION")
                     if race:
                         self.assertEqual(verified["invalid_corrections"], [dict(pair=0, ordinal=0)])
-                    self.assertEqual(verified["unreconciled_originals"], 0 if case == "race" else 1)
+                    self.assertEqual(
+                        verified["unreconciled_originals"], {"ambiguous": 2, "both": 1, "race": 0}[case]
+                    )
+                    if case == "ambiguous":
+                        events = {
+                            "one/client/1/request/0": dict(observed="original_bytes_present", event_revision=7),
+                            "one/client/2/request/0": dict(observed="event_missing_at_read", event_revision=None),
+                        }
+                        self.assertEqual(verified["unacknowledged_readback"], dict(status="checked", events=events))
+                    elif case == "both":
+                        self.assertEqual(verified["unacknowledged_readback"], dict(status="unavailable"))
+                    calls = ["[]"] if case == "race" else ["[]", "['--probe-unacknowledged']"]
+                    self.assertEqual(reader.with_suffix(".calls").read_text().splitlines(), calls)
                     self.assertFalse(verified["full_native_acceptance"])
                     cli = await asyncio.to_thread(
                         subprocess.run,
@@ -832,11 +859,66 @@ class AdmissionEvidence(unittest.IsolatedAsyncioTestCase):
                         verify(root, reader)
                 else:
                     verified = verify(root, reader)
+                    self.assertEqual(reader.with_suffix(".calls").read_text().splitlines(), ["[]"])
+                if case in ("complete", "race"):
+                    self.assertNotIn("unacknowledged_readback", verified)
                 self.assertEqual(verified["verified_originals"], 1)
                 self.assertEqual(verified["verified_bytes"], 4096)
                 self.assertEqual(verified["read_seq"], 7)
                 self.assertFalse(verified["interval_thresholds_pass"])
                 self.assertEqual(verified["interval_gaps"], result["assessment"]["gaps"])
+
+    def test_failed_probe_discards_even_a_valid_prefix(self):
+        import subprocess
+        from unittest.mock import patch
+        from scripts.native_workload.verify import _probe_unacknowledged
+
+        oracle = dict(raw_sha256="a" * 64, text_sha256="b" * 64)
+        expected = {"first": oracle, "second": oracle}
+        ack = dict(
+            probe=1, read_seq=7, event_revision=1,
+            expected_raw_sha256=oracle["raw_sha256"], expected_text_sha256=oracle["text_sha256"],
+        )
+
+        def line(row):
+            return json.dumps(row).encode() + b"\n"
+
+        second = dict(ack, probe=2)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            def check_failure(output, rows=expected, *, calls=1):
+                def reply(cmd, *, stdin, stdout, check, timeout):
+                    self.assertTrue(check)
+                    self.assertGreater(timeout, 0)
+                    if isinstance(output, Exception):
+                        raise output
+                    stdout.write(output)
+
+                with patch("subprocess.run", side_effect=reply) as run:
+                    result = _probe_unacknowledged(root, root / "reader", root / "data", rows, 7)
+                    self.assertEqual(result, dict(status="unavailable"))
+                    self.assertEqual(run.call_count, calls)
+
+            for changed in (
+                dict(probe=1), dict(probe=2.0), dict(read_seq=8), dict(read_seq=7.0),
+                dict(expected_raw_sha256="wrong"), dict(expected_text_sha256="wrong"),
+                dict(event_revision=False), dict(event_revision=True), dict(event_revision=1.0),
+                dict(event_revision=0), dict(event_revision=8), dict(extra=True),
+            ):
+                with self.subTest(changed=changed):
+                    check_failure(line(ack) + line(second | changed))
+            for tail in (
+                b"", b"{}\n", b"null\n", b"{\n", line(second)[:-1],
+                b" " * 16384 + line(second), line(second) + b"x",
+            ):
+                check_failure(line(ack) + tail)
+            check_failure(line(dict(ack, probe=True)) + line(second))
+            check_failure(line(ack) + b'{"event_revision": null, ' + line(second)[1:])
+            check_failure(subprocess.TimeoutExpired("reader", 600))
+            check_failure(FileNotFoundError())
+            check_failure(b"", {str(i): oracle for i in range(61)}, calls=0)
+            check_failure(b"", {"big": dict(oracle, stream="x" * 16384)}, calls=0)
 
     def test_performance_failure_reaches_journal_integrity_check(self):
         import json

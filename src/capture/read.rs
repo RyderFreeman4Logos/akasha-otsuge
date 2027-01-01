@@ -127,8 +127,25 @@ impl Capture<'_> {
     }
 
     pub fn checkpoint(&self, binding: &CaptureBinding) -> Result<Option<CheckpointView>> {
-        self.storage
-            .current_for_poll(&binding.checkpoint_key()?)?
+        self.checkpoint_after(binding, None)
+    }
+
+    pub(super) fn checkpoint_after(
+        &self,
+        binding: &CaptureBinding,
+        published: Option<&EventRef>,
+    ) -> Result<Option<CheckpointView>> {
+        let key = binding.checkpoint_key()?;
+        let current = if let Some(reference) = published {
+            self.storage.poll_after_check(&key, |point| {
+                Self::event_with(binding, reference, |key| point.get(key))?
+                    .ok_or_else(|| error("CAPTURE_CORRUPT"))?;
+                Ok(())
+            })?
+        } else {
+            self.storage.current_for_poll(&key)?
+        };
+        current
             .map(|v| {
                 let checkpoint: Checkpoint = serde_json::from_str(&v.content)?;
                 validate_advance(

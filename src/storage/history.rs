@@ -399,6 +399,31 @@ impl Storage {
         self.poll_heads()(key)
     }
 
+    /// Check a publication and read its companion head at the same sequence.
+    pub(crate) fn poll_after_check(
+        &self,
+        key: &RecordKey,
+        check: impl FnOnce(&ReadPoint) -> Result<()>,
+    ) -> HeadResult {
+        let before = self.try_poll_state().map(|(_, state)| state.invalidations);
+        let point = self.latest_read_point()?;
+        check(&point)?;
+        let row = point.get(key)?;
+        if let Some(before) = before {
+            self.cache_poll(row.as_ref(), before);
+        }
+        Ok(row)
+    }
+
+    fn cache_poll(&self, row: Option<&Revision>, before: u64) {
+        if let Some(row) = row
+            && let Some((_lease, mut state)) = self.try_poll_state()
+        {
+            let cap = super::head_cache_mib(self.budget_mib()) * super::MIB;
+            state.remember_poll(row, cap, before);
+        }
+    }
+
     /// Poll a bounded group of heads whose updates the caller excludes for this scan.
     /// Reuse a snapshot only while the writer is busy. Never cache those rows.
     pub(crate) fn poll_heads(&self) -> impl FnMut(&RecordKey) -> HeadResult + '_ {
@@ -420,12 +445,7 @@ impl Storage {
             };
             // A cold read must not hold up writers. Only cache it if no commit intervened.
             let row = self.current(key)?;
-            if let Some(row) = &row
-                && let Some((_lease, mut state)) = self.try_poll_state()
-            {
-                let cap = super::head_cache_mib(self.budget_mib()) * super::MIB;
-                state.remember_poll(row, cap, before);
-            }
+            self.cache_poll(row.as_ref(), before);
             Ok(row)
         }
     }
