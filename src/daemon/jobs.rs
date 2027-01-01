@@ -2251,6 +2251,10 @@ mod tests {
             .submit(id.into(), binding, dir.0.join("capture.jsonl"))
             .await
             .unwrap();
+        // A reopened store has neither of the original writer's cached heads.
+        service.close(Ok(())).await.unwrap();
+        drop(service);
+        let (service, _) = service_at(&dir.0, "").await;
         let mut poll = service.storage.poll_heads();
         let mut scan = |expected, state| {
             TRANSACTION_BEGINS.sync_scope(Default::default(), || {
@@ -2285,9 +2289,9 @@ mod tests {
             })
             .await
             .unwrap();
-        // Claim changed only the job. Its new revision must still be cold.
-        assert_eq!(service.storage.head_hits().await, hits + 1);
-        scan(1, "running");
+        // The claim replaced the cached job and retained the active list.
+        assert_eq!(service.storage.head_hits().await, hits + 2);
+        scan(0, "running");
         service.storage.close().await.unwrap();
     }
 
@@ -3212,11 +3216,9 @@ impl Service {
             policy_revision: None,
             changes,
         };
-        if previous.is_some() && (job.terminal() || job.cancel_requested || job.state == "queued") {
-            self.storage.commit_with_reserved_space(request).await?;
-        } else {
-            self.storage.commit_checked(|| Ok(request)).await?;
-        }
+        let reserved =
+            previous.is_some() && (job.terminal() || job.cancel_requested || job.state == "queued");
+        self.storage.commit_job(request, reserved).await?;
         Ok(())
     }
     fn authorize_job(&self, job: &Job) -> Result<()> {
