@@ -42,7 +42,7 @@ pub(super) fn bounded_prefix(
     budget: usize,
 ) -> Box<[(String, u64)]> {
     let prefix = &rows[..first.min(rows.len())];
-    if prefix_bytes(prefix) > budget {
+    if prefix_bytes(prefix) > budget.min(64 * 1024) {
         return Box::default();
     }
     prefix.into()
@@ -97,6 +97,8 @@ fn oversized_prefix_keeps_only_the_row_addresses() {
         prefix: bounded_prefix(&rows, 2, bytes - 1),
     };
     assert!(ranking.prefix.is_empty());
+    let large = [("x".repeat(64 * 1024), 1)];
+    assert!(bounded_prefix(&large, 1, 96 * 1024).is_empty());
     let base = ranking.deep_size_of();
     ranking.prefix = bounded_prefix(&rows, 2, bytes);
     assert_eq!(ranking.prefix.as_ref(), &rows[..2]);

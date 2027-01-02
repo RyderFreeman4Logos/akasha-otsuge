@@ -457,8 +457,8 @@ impl IndexOwner {
         crate::daemon::private_dir(&root).map_err(|e| error(e.0))?;
         let bytes = config.config().runtime.memory_budget_mib as usize * 1024 * 1024;
         let metadata_bytes = bytes / 64;
-        // Keep rankings and FST page hashes available when dictionaries cycle through metadata.
-        let search_bytes = (metadata_bytes / 4).min(2 << 20);
+        // Keep scope bits and FST page hashes together without growing the metadata budget.
+        let search_bytes = (metadata_bytes / 3).min(3 << 20);
         let search_cache =
             LanceCache::with_backend(Arc::new(QuickCacheBackend::with_capacity(search_bytes)));
         // Scope and vector scans otherwise evict the postings before the next snapshot.

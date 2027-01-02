@@ -1787,6 +1787,15 @@ async fn published_and_candidate_share_one_native_session_across_budget_changes(
         &session(published.table.clone()).await,
         &session(candidate.table.clone()).await
     ));
+    let search = published.owner.search_cache.capacity_bytes().unwrap();
+    let files = session(published.table.clone())
+        .await
+        .file_metadata_cache()
+        .capacity_bytes()
+        .unwrap();
+    let metadata = published.budget_mib as usize * 1024 * 1024 / 64;
+    assert_eq!(search + files, metadata);
+    assert_eq!(search, (metadata / 3).min(3 << 20));
     let new_budget = if published.budget_mib == 512 {
         1024
     } else {
@@ -4206,6 +4215,104 @@ tokio::task_local! {
 
 tokio::task_local! {
     pub(super) static SCOPE_LOOKUPS: std::cell::Cell<usize>;
+}
+
+#[tokio::test]
+async fn single_term_reuses_only_complete_paired_scope_intersections() {
+    use lance::index::DatasetIndexExt;
+
+    let fixture = Fixture::new();
+    let config = fixture.config();
+    let store = Storage::open(&config).await.unwrap();
+    let index = Index::open(&config, &store).await.unwrap();
+    let own = scope();
+    let foreign = Scope {
+        project: Some("private".into()),
+        ..scope()
+    };
+    // Two fragments per segment. Only the first segment contains both scopes.
+    for (start, scope) in [(0, &own), (2, &foreign), (4, &own), (6, &own)] {
+        let rows = start..start + 2;
+        let texts = rows.clone().map(|n| match n {
+            4 => "spruce spruce cedar cedar".into(),
+            7 => "cedar".into(),
+            _ => format!("spruce{}", " cedar".repeat(n as usize)),
+        });
+        append_lexical_texts(&index, rows, scope, texts).await;
+    }
+    lexical::ensure_indexes(&index.table, 1, true, true, &|| Ok(()))
+        .await
+        .unwrap();
+    let search = async |scope: &Scope, limit, lookups: usize| {
+        SCOPE_LOOKUPS
+            .scope(std::cell::Cell::new(0), async {
+                let hits = index.keyword("spruce", scope, limit).await.unwrap();
+                assert_eq!(SCOPE_LOOKUPS.with(std::cell::Cell::get), lookups);
+                hits
+            })
+            .await
+    };
+    let native = async || {
+        let mut cold = Index::open(&config, &store).await.unwrap();
+        Arc::get_mut(&mut cold.owner).unwrap().term_rows = LanceCache::no_cache();
+        cold.keyword("spruce", &own, 7).await.unwrap()
+    };
+    assert_eq!(search(&own, 1, 2).await[0].1, 0);
+    let all = search(&own, 7, 0).await;
+    assert_eq!(all.len(), 5);
+    assert_eq!(all, native().await);
+    let cedar = index.keyword("cedar", &own, 7).await.unwrap();
+    assert!(cedar.iter().any(|(_, rev)| *rev == 7));
+    assert_eq!(search(&foreign, 1, 2).await[0].1, 2);
+    assert_eq!(
+        search(&foreign, 2, 0).await,
+        [("member-2".into(), 2), ("member-3".into(), 3)]
+    );
+    assert_eq!(search(&own, 8, 2).await, all);
+    assert_eq!(search(&own, 9, 0).await, all);
+    index.owner.term_rows.clear().await;
+    assert_eq!(search(&own, 10, 2).await, all);
+
+    // Increasing the corpus mean length reverses the order of rows 0 and 4.
+    let tail = [format!("spruce{}", " cedar".repeat(80)), "alder".into()];
+    append_lexical_texts(&index, 8..10, &own, tail.into_iter()).await;
+    lexical::ensure_indexes(&index.table, 1, true, true, &|| Ok(()))
+        .await
+        .unwrap();
+    let added = search(&own, 7, 1).await;
+    assert_eq!(added[0].1, 4);
+    assert_eq!(added, native().await);
+    index.table.delete("revision = 4").await.unwrap();
+    let live = search(&own, 7, 0).await;
+    assert!(!live.contains(&added[0]));
+    assert_eq!(live, native().await);
+
+    // An empty scope never needs the FTS reader, even on a cold cache.
+    let dataset = index.table.dataset().unwrap().get().await.unwrap();
+    let root = fixture
+        .0
+        .join("data/search")
+        .join(format!("{}.lance/_indices", index.table.name()));
+    for s in dataset.load_indices_by_name("body_idx").await.unwrap() {
+        std::fs::rename(
+            root.join(s.uuid.to_string()),
+            root.join(format!("{}.away", s.uuid)),
+        )
+        .unwrap();
+    }
+    let cold = Index::open(&config, &store).await.unwrap();
+    let absent = Scope {
+        project: Some("absent".into()),
+        ..scope()
+    };
+    assert!(cold.keyword("spruce", &absent, 7).await.unwrap().is_empty());
+    assert_eq!(
+        cold.keyword("spruce", &own, 7).await.unwrap_err().code,
+        "INDEX_IO"
+    );
+    drop(cold);
+    drop(index);
+    store.close().await.unwrap();
 }
 
 async fn count_tail_scans<T>(query: impl Future<Output = T>) -> (T, usize) {

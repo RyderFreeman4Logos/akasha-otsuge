@@ -47,7 +47,7 @@ tokio = { version = "1.54.1", features = ["macros", "rt", "test-util"] }
 # Count complete manifests without cloning file metadata for index statistics.
 lance = { git = "https://github.com/RyderFreeman4Logos/akasha-otsuge.git", rev = "c21d2e096f52041a684bf026175ab46e4a2c44d8" }
 # Lance 13.0.0 with verified dictionary pages and bounded exact-term BM25 plans.
-lance-index = { git = "https://github.com/RyderFreeman4Logos/akasha-otsuge.git", rev = "28edd79e659bffd4ef7d689ad096a67ca5f805a0" }
+lance-index = { git = "https://github.com/RyderFreeman4Logos/akasha-otsuge.git", rev = "6df8d2835d8ffb37f7f13c648e91b5d6f271a0a7" }
 
 [workspace]
 members = ["."]
