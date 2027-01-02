@@ -74,6 +74,58 @@ class InstalledFixture(unittest.TestCase):
         self.assertEqual(probe.call_count, 3)
         self.assertEqual(list(self.parent.iterdir()), [])
 
+    def interrupt_install(self, base, mode):
+        self.base = pathlib.Path(base)
+        needed, space, install = self.install_case('overlay')
+        space.return_value.free = needed
+        finished = False
+
+        def finish(argv, **kwargs):
+            nonlocal finished
+            self.assertEqual(argv[:2], ['cargo', 'install'])
+            binary = pathlib.Path(argv[argv.index('--root') + 1]) / 'bin/akasha-otsuge'
+            binary.parent.mkdir(parents=True)
+            shutil.copyfile(self.base / 'candidate', binary)
+            if mode == 'busy':
+                self.enterContext(binary.open('rb'))
+            signal.raise_signal(signal.SIGTERM)
+            finished = True
+            return subprocess.CompletedProcess(argv, 0)
+
+        install.side_effect = finish
+        suite = self.enterContext(patch.object(daemon, 'run_suite'))
+        signal.signal(signal.SIGTERM, signal.SIG_DFL)
+        try:
+            daemon.cli()
+        finally:
+            self.doCleanups()
+            self.assertTrue(finished)
+            suite.assert_not_called()
+            self.assertEqual(signal.getsignal(signal.SIGTERM), signal.SIG_DFL)
+            (self.base / 'checked').touch()
+
+    def test_sigterm_finishes_install_and_retires_only_idle_fixture(self):
+        probe = ('import sys; from test_daemon_command import InstalledFixture; '
+                 'InstalledFixture().interrupt_install(*sys.argv[1:])')
+        for mode in ('idle', 'busy'):
+            with self.subTest(mode=mode):
+                base = self.parent / mode
+                scratch = base / 'tmp'
+                scratch.mkdir(parents=True)
+                result = subprocess.run([sys.executable, '-B', '-c', probe, base, mode],
+                                        cwd=pathlib.Path(__file__).parent, env=dict(os.environ, TMPDIR=str(scratch)),
+                                        capture_output=True, text=True, timeout=10)
+                self.assertTrue((base / 'checked').exists(), (result.returncode, result.stderr))
+                self.assertEqual(result.stdout, '')
+                if mode == 'idle':
+                    self.assertEqual(result.returncode, 128 + signal.SIGTERM, result.stderr)
+                    self.assertEqual(list(scratch.iterdir()), [])
+                else:
+                    self.assertGreater(result.returncode, 0)
+                    [root] = scratch.iterdir()
+                    self.assertIn(str(root), result.stderr)
+                    self.assertEqual((root / 'install/bin/akasha-otsuge').read_bytes(), b'binary')
+
     def test_accessible_cwd_and_cleanup_after_success_or_command_failure(self):
         with daemon.installed_fixture() as (root, _):
             self.assertEqual(root.stat().st_mode & 0o777, 0o755)
@@ -151,6 +203,26 @@ class InstalledFixture(unittest.TestCase):
                 command(['install'])
         self.assertTrue(root.exists())
         self.assertIn(str(root), raised.exception.__notes__[-1])
+
+    def test_stop_during_start_still_collects_the_registered_daemon(self):
+        result = subprocess.CompletedProcess([], 0, '{"data":{"pid":123}}')
+        with patch.object(sys, 'argv', ['check', sys.executable]), \
+                patch.object(daemon, 'command', return_value=result) as launch, \
+                patch.object(daemon, 'identity', side_effect=[(456, 'S'), None]) as identity_check, \
+                patch.object(daemon, 'owned_daemons', side_effect=[[(123, 456)], []]), \
+                patch.object(daemon, 'kill_owned') as kill:
+            self.assertIsNone(daemon.main(lambda: launch.called))
+        launch.assert_called_once()
+        kill.assert_called_once_with(123, 456, timeout=10)
+        self.assertEqual(identity_check.call_count, 2)
+        self.assertEqual(list(self.parent.iterdir()), [])
+
+    def test_stop_during_uid_probe_skips_fallback_and_retires_fixture(self):
+        with daemon.installed_fixture() as (root, _), patch.object(shutil, 'which', return_value=True), \
+                patch.object(daemon, 'command', return_value=subprocess.CompletedProcess([], 1)) as probe:
+            self.assertIsNone(daemon.another_uid(lambda: probe.called))
+            probe.assert_called_once()
+        self.assertFalse(root.exists())
 
     def test_timed_out_start_checks_for_detached_daemon_before_removal(self):
         for remaining in ([], [(124, 457)]):
