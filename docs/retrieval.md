@@ -337,6 +337,10 @@ Maintenance and version cleanup use the same writer table. Switching back
 to a vector generation reuses its live handle, so readers see updates even
 when cleanup must wait. Only the current handle stays cached after its
 last user leaves. Lexical-only synchronization leaves the vector table alone.
+If a reader prevents the final cleanup of a published index, the idle daemon
+retries after readers leave. It checks the active configuration and publication
+before pruning. This retry belongs to the open index. After a restart, a new
+sync, or a configuration change, the next completed sync handles cleanup.
 On Linux, cleanup checks names and file types first for local data directories.
 It skips per-file metadata lookups only if every entry is a regular Lance data
 file retained by a manifest. Unrecognized entries and listing errors fall back

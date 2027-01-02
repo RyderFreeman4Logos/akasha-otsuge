@@ -130,7 +130,9 @@ fn held_query_defers_native_pruning_until_its_index_owner_finishes() {
     std::fs::write(&scope_file, serde_json::to_vec(&scope("alpha")).unwrap()).unwrap();
     daemon.start();
     daemon.cli(&["index", "sync", "--idempotency-key", "initial"]);
-    assert_eq!(finished(&daemon, "initial")["state"], "succeeded");
+    let initial = finished(&daemon, "initial");
+    assert_eq!(initial["state"], "succeeded");
+    let prior = initial["result"]["vector"]["generation"].as_str().unwrap();
     old.pause();
     let initial_requests = old.requests.lock().unwrap().len();
     daemon.cli(&[
@@ -161,20 +163,39 @@ fn held_query_defers_native_pruning_until_its_index_owner_finishes() {
     let read = finished(&daemon, "held-reader");
     assert_eq!(held["state"], "running", "{held}");
     assert_eq!(read["state"], "succeeded", "{read}");
+    assert_ne!(prior, generation);
+    let output: Value = serde_json::from_str(read["result"]["output"].as_str().unwrap()).unwrap();
+    assert_eq!(output["mode"], "hybrid", "{output}");
+    assert_eq!(output["index"]["vector"]["generation"], prior);
     assert!(
         during[1] > 1,
         "pruned native versions while a query owned the shared index"
     );
-    daemon.cli(&["index", "sync", "--idempotency-key", "after-reader"]);
-    let after = finished(&daemon, "after-reader");
-    assert_eq!(after["state"], "succeeded", "{after}");
+    // Wait on manifest names so the observer never opens a version during deletion.
+    let manifests = daemon.root.join(format!(
+        "data/search/memory_vector_{generation}.lance/_versions"
+    ));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while std::fs::read_dir(&manifests)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "manifest"))
+        .count()
+        > 1
+    {
+        assert!(
+            Instant::now() < deadline,
+            "idle daemon did not retry pruning"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
     let versions = native_versions(&daemon, generation, &expected);
     daemon.cli(&["daemon", "stop"]);
     daemon.wait();
     assert_eq!(
         versions,
         [1, 1],
-        "idle successor did not reclaim deferred native versions"
+        "idle daemon did not reclaim deferred native versions"
     );
 }
 

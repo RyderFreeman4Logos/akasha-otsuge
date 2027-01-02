@@ -174,10 +174,9 @@ impl Service {
         &self,
         pause: &std::sync::atomic::AtomicBool,
     ) -> Result<()> {
-        let Some(pending) = crate::retrieval::pending_rebuild(&self.storage)? else {
-            return Ok(());
-        };
-        if !pending.discarding
+        let pending = crate::retrieval::pending_rebuild(&self.storage)?;
+        if let Some(pending) = &pending
+            && !pending.discarding
             && (pending.generation != crate::retrieval::status(&self.storage)?.generation
                 || crate::retrieval::publication(&self.storage, &pending.generation)?.is_none())
         {
@@ -193,7 +192,8 @@ impl Service {
                 return Err(crate::storage::StorageError::new("INDEX_INTERRUPTED"));
             }
             if pause.load(Ordering::Acquire)
-                || (pending.discarding && self.config.pin().generation() != config.generation())
+                || (pending.as_ref().is_none_or(|p| p.discarding)
+                    && self.config.pin().generation() != config.generation())
             {
                 return Err(crate::storage::StorageError::new("RESOURCE_BUSY"));
             }
@@ -212,7 +212,6 @@ impl Service {
             {
                 return Err(Error("RESOURCE_BUSY"));
             }
-            let owner = cache.owner(config.resolved()).await?;
             // Exclude detached old reads at the handover. All later readers open the
             // published generation; the builder guards it until the sweep has finished.
             let _slots = self
@@ -220,6 +219,22 @@ impl Service {
                 .clone()
                 .try_acquire_many_owned(MAX_RUNNING as u32)
                 .map_err(|_| Error("RESOURCE_BUSY"))?;
+            let Some(pending) = &pending else {
+                if let Some(index) = &cache.published {
+                    let context = context()?;
+                    let scope = owner_scope();
+                    index
+                        .prune_deferred(&self.storage, &config, &|| {
+                            authorize()?;
+                            Domain::new(&self.storage)
+                                .permission(&context, Some(&scope))
+                                .map(|_| ())
+                        })
+                        .await?;
+                }
+                return Ok(());
+            };
+            let owner = cache.owner(config.resolved()).await?;
             if pending.discarding {
                 let prior_config = |generation, before| {
                     let key = RecordKey {
@@ -435,6 +450,7 @@ impl Service {
         };
         self.index_epoch.fetch_add(1, Ordering::Release);
         let _epoch = IndexBuild(&self.index_epoch);
+        index.set_deferred_prune(None).await;
         let backlog = Index::remaining_sync(&self.storage, config.resolved(), target, false)?;
         let check = || {
             self.authorize_index_work(id, workflow)?;
@@ -508,6 +524,7 @@ impl Service {
                     .as_ref()
                     .is_none_or(|v| v.watermark >= target);
             windows_since_maintenance = windows_since_maintenance.saturating_add(1);
+            let mut deferred = false;
             if complete || windows_since_maintenance >= 32 {
                 let authorize_native = || {
                     authorize()?;
@@ -531,6 +548,8 @@ impl Service {
                     index
                         .prune_versions(vector, &mut pruned_versions, complete, &authorize_native)
                         .await?;
+                } else {
+                    deferred = complete;
                 }
             }
             if complete {
@@ -561,6 +580,9 @@ impl Service {
                     )
                     .await?;
                     progress = Index::status(&self.storage, config.resolved())?;
+                }
+                if deferred {
+                    index.set_deferred_prune(Some(config.generation())).await;
                 }
                 return Ok(serde_json::to_value(progress)?);
             }
