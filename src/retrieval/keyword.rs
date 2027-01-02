@@ -1,5 +1,6 @@
 use super::ranking::{Projection, Ranking, RankingKey, bounded_prefix, project};
 use super::*;
+mod postings;
 mod tail;
 use lance::{
     Dataset,
@@ -22,6 +23,7 @@ use lance_index::{
 };
 use lance_io::object_store::ObjectStore;
 use lance_select::{NullableRowAddrMask, RowAddrMask, RowAddrTreeMap, RowSetOps};
+use postings::Posting;
 use sha2::{Digest, Sha256};
 
 struct StatsKey(String);
@@ -44,6 +46,7 @@ struct SegmentStats {
     store: std::sync::Weak<ObjectStore>,
     rows: Box<[Counts]>,
     indexed: Option<IndexedScores>,
+    postings: Box<[Posting]>,
 }
 
 // Only the indexed branch uses fixed corpus statistics. The flat tail is
@@ -81,6 +84,7 @@ impl DeepSizeOf for SegmentStats {
         size_of::<ObjectStore>()
             + 2 * size_of::<usize>()
             + size_of_val(&*self.rows)
+            + self.postings.iter().map(Posting::bytes).sum::<usize>()
             + self
                 .indexed
                 .as_ref()
@@ -415,9 +419,69 @@ pub(super) async fn segmented_page(
     let Some(mut missing_scope) = uncovered(&dataset, "scope", &scope_indices) else {
         return Ok(None);
     };
+    // Share detached posting metadata and row IDs within the session's existing byte budget.
+    // Store-bound FTS readers still close after each segment.
+    let cache = dataset
+        .session()
+        .file_metadata_cache()
+        .with_key_prefix("akasha-segmented-fts")
+        .with_key_prefix(dataset.uri());
+    let params = Arc::new(FtsSearchParams::new().with_limit(Some(limit)));
+    // Scope resolution can still return an empty page without a usable FTS index.
+    let tokenized = async {
+        let mut tokenizer = {
+            let (store, _) = body_store(&dataset, &body[0], &cache).await?;
+            InvertedIndex::load_params(store.as_ref())
+                .await
+                .map_err(index_error)?
+                .build()
+                .map_err(index_error)?
+        };
+        let tail_tokenizer = (!missing_body.is_empty()).then(|| tokenizer.clone());
+        let tokens =
+            Arc::new(try_collect_query_tokens(query, &mut tokenizer).map_err(index_error)?);
+        Ok::<_, StorageError>((tokens, tail_tokenizer))
+    }
+    .await;
+    let token_count = tokenized.as_ref().map_or(0, |(tokens, _)| tokens.len());
+    let mut global = MemBM25Scorer::new(0, 0, Default::default());
+    // Store numeric frequencies together per query, without retaining terms or readers.
+    let per_row =
+        size_of::<Counts>().saturating_add(token_count.saturating_mul(size_of::<usize>()));
+    let mut terms: Vec<&String> = Vec::new();
+    let mut previous = None;
+    let mut binding = None;
+    if let Ok((tokens, _)) = &tokenized
+        && !uses_fuzzy_expansion(params.fuzziness)
+        && body.len() <= 128
+        && body.len().saturating_mul(per_row) <= search_cache.capacity_bytes().unwrap_or(0) / 32
+    {
+        terms.extend(tokens.as_ref());
+        terms.sort_unstable();
+        terms.dedup();
+        let key = StatsKey(format!(
+            "{}:{}",
+            dataset.indices_dir(),
+            hash(&serde_json::to_vec(&terms)?)
+        ));
+        let objects = Arc::downgrade(&dataset.object_store(None).await.map_err(index_error)?);
+        previous = search_cache
+            .get_with_key(&key)
+            .await
+            .filter(|s| s.store.ptr_eq(&objects));
+        binding = Some((key, objects));
+    }
+    let mut retained = Vec::new();
+    // Match Lance's sparse dictionary lookup limits before deduplication. Only
+    // document frequencies are shared across different orders and repetitions.
+    let sparse = (1..=16).contains(&token_count) && terms.iter().all(|term| term.len() <= 256);
+    let single = sparse && token_count == 1;
+    let wide = token_count > 16;
+    let projections = index.owner.term_rows.with_key_prefix(dataset.uri());
+
     let equals = SargableQuery::Equals(scope.to_owned().into());
     let mut allowed = RowAddrTreeMap::new();
-    // Only immutable B-tree segments with no TRUE rows can skip a scope lookup.
+    // Restrict scope reuse to immutable local segments with physical addresses.
     let scope_binding = if scope_indices.len() <= 128
         && scope_indices.len() * size_of::<u128>()
             <= search_cache.capacity_bytes().unwrap_or(0) / 32
@@ -439,7 +503,10 @@ pub(super) async fn segmented_page(
         None => None,
     };
     let mut empty = Vec::new();
-    for segment in scope_indices {
+    let mut postings = Vec::new();
+    let mut posting_budget = search_cache.capacity_bytes().unwrap_or(0) / 16;
+    let mut pending = Vec::new();
+    for segment in &scope_indices {
         let id = segment.uuid.as_u128();
         if previous_empty
             .as_ref()
@@ -448,9 +515,40 @@ pub(super) async fn segmented_page(
             empty.push(id);
             continue;
         }
+        // A posting can replace only the matching B-tree segment. Unpaired
+        // fragments, external bases and stable IDs use the normal scope lookup.
+        if single
+            && binding.is_some()
+            && scope_binding.is_some()
+            && let Some(text) = body
+                .iter()
+                .find(|b| b.base_id.is_none() && b.fragment_bitmap == segment.fragment_bitmap)
+        {
+            let uuid = text.uuid.as_u128();
+            if let Some(saved) = previous.as_ref().and_then(|stats| {
+                stats
+                    .postings
+                    .iter()
+                    .find(|p| p.body == uuid && p.tree == id)
+            }) && saved.bytes() <= posting_budget
+                && let Some(ids) = InvertedIndex::cached_single_term_addresses(
+                    body_store(&dataset, text, &cache).await?.0.as_ref(),
+                    &projections.with_key_prefix(&text.uuid.to_string()),
+                    terms[0],
+                )
+                .await
+                .map_err(index_error)?
+                && saved.restore(text, scope, &ids, &mut allowed)
+            {
+                posting_budget -= saved.bytes();
+                postings.push(saved.clone());
+                continue;
+            }
+            pending.push((uuid, id));
+        }
         #[cfg(test)]
         let _ = super::tests::SCOPE_LOOKUPS.try_with(|n| n.set(n.get() + 1));
-        let index = open_scalar_index(&dataset, "scope", &segment, &NoOpMetricsCollector)
+        let index = open_scalar_index(&dataset, "scope", segment, &NoOpMetricsCollector)
             .await
             .map_err(index_error)?;
         let result = index
@@ -503,57 +601,7 @@ pub(super) async fn segmented_page(
         return Ok(Some(Page::default()));
     }
 
-    // Share detached posting metadata and row IDs within the session's existing byte budget.
-    // Store-bound FTS readers still close after each segment.
-    let cache = dataset
-        .session()
-        .file_metadata_cache()
-        .with_key_prefix("akasha-segmented-fts")
-        .with_key_prefix(dataset.uri());
-    let params = Arc::new(FtsSearchParams::new().with_limit(Some(limit)));
-    let mut tokenizer = {
-        let (store, _) = body_store(&dataset, &body[0], &cache).await?;
-        InvertedIndex::load_params(store.as_ref())
-            .await
-            .map_err(index_error)?
-            .build()
-            .map_err(index_error)?
-    };
-    let tail_tokenizer = (!missing_body.is_empty()).then(|| tokenizer.clone());
-    let tokens = Arc::new(try_collect_query_tokens(query, &mut tokenizer).map_err(index_error)?);
-    let mut global = MemBM25Scorer::new(0, 0, Default::default());
-    // Store numeric frequencies together per query, without retaining terms or readers.
-    let per_row =
-        size_of::<Counts>().saturating_add(tokens.len().saturating_mul(size_of::<usize>()));
-    let mut terms: Vec<&String> = Vec::new();
-    let mut previous = None;
-    let mut binding = None;
-    if !uses_fuzzy_expansion(params.fuzziness)
-        && body.len() <= 128
-        && body.len().saturating_mul(per_row) <= search_cache.capacity_bytes().unwrap_or(0) / 32
-    {
-        terms.extend(tokens.as_ref());
-        terms.sort_unstable();
-        terms.dedup();
-        let key = StatsKey(format!(
-            "{}:{}",
-            dataset.indices_dir(),
-            hash(&serde_json::to_vec(&terms)?)
-        ));
-        let objects = Arc::downgrade(&dataset.object_store(None).await.map_err(index_error)?);
-        previous = search_cache
-            .get_with_key(&key)
-            .await
-            .filter(|s| s.store.ptr_eq(&objects));
-        binding = Some((key, objects));
-    }
-    let mut retained = Vec::new();
-    // Match Lance's sparse dictionary lookup limits before deduplication. Only
-    // document frequencies are shared across different orders and repetitions.
-    let sparse = (1..=16).contains(&tokens.len()) && terms.iter().all(|term| term.len() <= 256);
-    let single = sparse && tokens.len() == 1;
-    let wide = tokens.len() > 16;
-    let projections = index.owner.term_rows.with_key_prefix(dataset.uri());
+    let (tokens, tail_tokenizer) = tokenized.as_ref().map_err(index_error)?;
     let mut deleted = None;
     let mut matching = Vec::new();
     // Divide one metadata-cache-sized allowance among the daemon's 16 possible readers.
@@ -678,6 +726,17 @@ pub(super) async fn segmented_page(
         filter.wait_for_ready().await.map_err(index_error)?;
         filter.mask()
     };
+    // Never learn a negative scope bit from a deleted row.
+    if !visible.is_select_all() {
+        pending.retain(|(uuid, _)| {
+            visible.block_list().is_some_and(|blocked| {
+                body.iter()
+                    .find(|b| b.uuid.as_u128() == *uuid)
+                    .and_then(|b| b.fragment_bitmap.as_ref())
+                    .is_some_and(|ids| ids.iter().all(|id| blocked.get(&id).is_none()))
+            })
+        });
+    }
     let filter = Arc::new(ScopeRows::new(allowed, visible));
     let mut best = Vec::new();
     let version = dataset.version().version;
@@ -732,11 +791,12 @@ pub(super) async fn segmented_page(
         let docs = match read {
             SegmentRead::Single(plan) => {
                 let uuid = segment.uuid.to_string();
-                InvertedIndex::search_single_term_segment(
-                    store,
+                let rows = projections.with_key_prefix(&uuid);
+                let docs = InvertedIndex::search_single_term_segment(
+                    store.clone(),
                     &segment_cache,
                     &search_cache.with_key_prefix(&uuid),
-                    &projections.with_key_prefix(&uuid),
+                    &rows,
                     tokens.clone(),
                     plan.as_ref(),
                     limit,
@@ -745,6 +805,20 @@ pub(super) async fn segmented_page(
                     &global,
                 )
                 .await
+                .map_err(index_error)?;
+                if let Some(&(_, tree)) =
+                    pending.iter().find(|(id, _)| *id == segment.uuid.as_u128())
+                    && let Some(ids) =
+                        InvertedIndex::cached_single_term_addresses(store.as_ref(), &rows, terms[0])
+                            .await
+                            .map_err(index_error)?
+                    && let Some(saved) =
+                        Posting::capture(segment, tree, scope, &ids, &filter.0, posting_budget)
+                {
+                    posting_budget -= saved.bytes();
+                    postings.push(saved);
+                }
+                Ok(docs)
             }
             SegmentRead::Counted if !wide => {
                 InvertedIndex::search_segment_with_witness_cache(
@@ -810,6 +884,7 @@ pub(super) async fn segmented_page(
                 Arc::new(SegmentStats {
                     store: objects.clone(),
                     rows: retained.into_boxed_slice(),
+                    postings: postings.into_boxed_slice(),
                     indexed: indexed.map(|binding| IndexedScores {
                         version,
                         missing,

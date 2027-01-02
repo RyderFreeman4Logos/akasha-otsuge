@@ -266,6 +266,16 @@ segments returned no rows for a scope. New segments and gaps in scope coverage
 are checked on the current snapshot. Every search still applies current row
 visibility and uses corpus-wide BM25 statistics.
 
+For a single exact term, the reader can record one scope bit per entry in a
+complete cached posting. The scope and text segments must cover exactly the
+same fragments. Reuse requires the same store, scope, term, segment IDs and
+ordered row addresses. The reader learns bits only from segments unaffected by
+deletions, then applies the current deletion mask and recomputes global scores
+on every new snapshot. Losing the posting restores the B-tree lookup. These
+bits share the search cache, with at most one sixteenth of its budget per query.
+The search cache takes one third of the metadata budget, capped at 3 MiB. The
+rest holds file metadata. Together they use 1/64 of the configured memory budget.
+
 For exact queries with up to 16 tokens of at most 256 bytes each, the search
 cache can reuse document counts for the same set of terms in unchanged segments
 without deleted fragments. Repeated tokens count toward the limit.
