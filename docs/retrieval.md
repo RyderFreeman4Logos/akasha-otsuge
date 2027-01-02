@@ -148,8 +148,8 @@ until the next physical read.
 For a segmented keyword ranking with distinct candidates, the search cache
 can keep the first page of Memory IDs and revisions alongside the row addresses.
 The page contains up to `top_k` rows without fusion or reranking and up to
-`max_candidates` otherwise. If it exceeds 1/32 of the search cache, the
-ranking retains only row addresses. On the same snapshot, a repeat search
+`max_candidates` otherwise. The page is limited to 1/32 of the search cache
+and at most 64 KiB. A larger page retains only row addresses. On the same snapshot, a repeat search
 can use the cached page if it covers the request.
 
 After a sync, search ranks candidates for the current snapshot before it
