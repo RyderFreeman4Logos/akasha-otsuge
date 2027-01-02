@@ -2470,7 +2470,16 @@ async fn single_term_cache_rechecks_store_mask_and_global_statistics() {
                 .unwrap()
             }
         };
+        let addresses = |term: &'static str| {
+            InvertedIndex::cached_single_term_addresses(store.as_ref(), &rows, term)
+        };
+        assert_eq!(addresses("spruce").await.unwrap(), None);
         let initial = search(true, base, first.clone()).await;
+        assert_eq!(addresses("ash").await.unwrap(), None);
+        assert_eq!(
+            addresses("spruce").await.unwrap(),
+            Some(vec![base, base + 7])
+        );
         assert_eq!(initial.len(), 1);
         assert_eq!(initial[0].row_id, base + 7);
         let expected = original

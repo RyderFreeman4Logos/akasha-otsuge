@@ -478,6 +478,25 @@ impl CacheKey for TermKey {
 }
 
 impl InvertedIndex {
+    /// Read a complete cached posting in partition and document order, without I/O.
+    /// Use the same segment cache as `search_single_term_segment`. These addresses
+    /// are unfiltered. The caller must apply scope and current visibility.
+    pub async fn cached_single_term_addresses(
+        store: &dyn IndexStore,
+        row_cache: &LanceCache,
+        term: &str,
+    ) -> Result<Option<Vec<u64>>> {
+        if term.len() > 256 {
+            return Ok(None);
+        }
+        row_cache
+            .get_with_key(&TermKey(term.to_owned()))
+            .await
+            .filter(|hit| hit.binding.matches(store))
+            .map(|hit| hit.rows.addresses())
+            .transpose()
+    }
+
     /// Score one exact term on an immutable row segment. Scope each cache to
     /// the segment and supply the original plan, or None after a counts hit.
     #[allow(clippy::too_many_arguments)]

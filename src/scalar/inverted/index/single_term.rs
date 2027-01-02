@@ -181,6 +181,22 @@ impl SingleTermRows {
         }))
     }
 
+    pub(super) fn addresses(&self) -> Result<Vec<u64>> {
+        let mut bytes = self.rows.as_ref();
+        let mut ids = Vec::with_capacity(self.ends.last().copied().unwrap_or(0) as usize);
+        for &end in &self.ends {
+            let mut previous = 0;
+            for _ in ids.len()..end as usize {
+                previous = decode_row(&mut bytes, previous)?.0;
+                ids.push(previous);
+            }
+        }
+        if !bytes.is_empty() {
+            return Err(Error::index("trailing cached single-term FTS bytes"));
+        }
+        Ok(ids)
+    }
+
     pub(super) fn score(
         &self,
         term: &str,
@@ -283,6 +299,24 @@ mod tests {
             encode_varint(extra, &mut invalid);
             assert!(decode_row(&mut invalid.as_slice(), 0).is_err());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn cached_addresses_reset_deltas_at_each_partition() -> Result<()> {
+        let mut rows = Vec::new();
+        for (previous, row) in [(0, 27), (27, 5), (0, 8)] {
+            assert!(encode_row(&mut rows, 64, previous, row, 1, 1));
+        }
+        let mut cached = SingleTermRows {
+            rows: rows.into_boxed_slice(),
+            ends: Box::new([2, 3]),
+        };
+        assert_eq!(cached.addresses()?, [27, 5, 8]);
+        cached.ends[1] = 2;
+        assert!(cached.addresses().is_err());
+        cached.ends[1] = 4;
+        assert!(cached.addresses().is_err());
         Ok(())
     }
 
