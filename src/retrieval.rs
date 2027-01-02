@@ -326,7 +326,13 @@ pub struct Index {
     table: Table,
     schema: Arc<Schema>,
     maintained_version: std::sync::atomic::AtomicU64,
+    deferred_prune: tokio::sync::Mutex<Option<DeferredPrune>>,
     vector: tokio::sync::Mutex<VectorHandles>,
+}
+
+struct DeferredPrune {
+    config_generation: u64,
+    versions: [Option<(String, u64)>; 2],
 }
 
 #[derive(Default)]
@@ -650,6 +656,7 @@ impl Index {
             table,
             schema,
             maintained_version: std::sync::atomic::AtomicU64::new(0),
+            deferred_prune: Default::default(),
             vector: Default::default(),
         })
     }
@@ -1132,6 +1139,49 @@ impl Index {
                 .map_err(index_error)?;
             Self::record_prune(previous, table.name(), version, stats.prune)?;
         }
+        Ok(())
+    }
+
+    pub(crate) async fn set_deferred_prune(&self, generation: Option<u64>) {
+        *self.deferred_prune.lock().await = generation.map(|config_generation| DeferredPrune {
+            config_generation,
+            versions: [None, None],
+        });
+    }
+
+    pub(crate) async fn prune_deferred(
+        &self,
+        storage: &Storage,
+        snapshot: &crate::config::Snapshot<()>,
+        authorize: &(impl Fn() -> Result<()> + Sync),
+    ) -> Result<()> {
+        let mut pending = self.deferred_prune.lock().await;
+        let Some(work) = pending
+            .as_mut()
+            .filter(|p| p.config_generation == snapshot.generation())
+        else {
+            return Ok(());
+        };
+        let config = snapshot.resolved();
+        let progress = Self::status(storage, config)?;
+        if progress.generation != self.generation {
+            return Err(error("INDEX_INTERRUPTED"));
+        }
+        // An older reader can replace the cached vector after the writer finishes.
+        let vector = if let Some(requested) = progress.vector
+            && requested.watermark > 0
+            && active_vector(storage)?
+                .is_some_and(|active| active.generation == requested.generation)
+        {
+            authorize()?;
+            Some(self.vector_index(storage, config).await?)
+        } else {
+            None
+        };
+        // A pause after the lexical sweep must not starve the vector sweep.
+        self.prune_versions(vector.as_deref(), &mut work.versions, false, authorize)
+            .await?;
+        *pending = None;
         Ok(())
     }
 

@@ -2238,6 +2238,79 @@ fn scoped_vector_config(fixture: &Fixture) -> ResolvedConfig {
 }
 
 #[tokio::test]
+async fn idle_prune_resumes_after_the_lexical_table_without_repeating_it() -> Result<()> {
+    use crate::config::deadline::{Deadline, Layer};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let fixture = Fixture::new();
+    let config = scoped_vector_config(&fixture);
+    let snapshot = crate::config::ConfigManager::new(1, config.clone(), |_| Ok(()))
+        .unwrap()
+        .pin();
+    let store = Storage::open(&config).await?;
+    let index = Index::open(&config, &store).await?;
+    let target = memory(&store, "excluded", "outside beta", None).await;
+    let vector = index.vector_index(&store, &config).await?;
+    let clock = Deadline::start(Layer::Workflow, std::time::Duration::from_secs(30), None).unwrap();
+    vector
+        .sync_batch(
+            &store,
+            target,
+            None,
+            &snapshot,
+            &crate::provider::Client::new().unwrap(),
+            &mut SyncMode::Incremental(&|| Ok(())),
+            &clock,
+            std::future::pending,
+            &|| Ok(()),
+        )
+        .await?;
+    drop(vector);
+    activate_vector(
+        &store,
+        &Index::status(&store, &config)?,
+        &snapshot,
+        0,
+        &|| Ok(()),
+    )
+    .await?;
+    index.set_deferred_prune(Some(1)).await;
+
+    // Open vector, read lexical version, prune lexical. Pause before vector.
+    let checks = AtomicUsize::new(0);
+    let pause = || {
+        if checks.fetch_add(1, Ordering::Relaxed) == 3 {
+            return Err(error("RESOURCE_BUSY"));
+        }
+        Ok(())
+    };
+    assert_eq!(
+        index
+            .prune_deferred(&store, &snapshot, &pause)
+            .await
+            .unwrap_err()
+            .code,
+        "RESOURCE_BUSY"
+    );
+    {
+        let guard = index.deferred_prune.lock().await;
+        let done = &guard.as_ref().unwrap().versions;
+        assert!(done[0].is_some() && done[1].is_none());
+    }
+    // The retry still checks the lexical version, but skips its deletion boundary.
+    checks.store(0, Ordering::Relaxed);
+    index
+        .prune_deferred(&store, &snapshot, &|| {
+            checks.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        })
+        .await?;
+    assert_eq!(checks.load(Ordering::Relaxed), 4);
+    assert!(index.deferred_prune.lock().await.is_none());
+    store.close().await
+}
+
+#[tokio::test]
 async fn index_status_reads_both_watermarks_in_one_snapshot() -> Result<()> {
     use crate::storage::crash_tests::TRANSACTION_BEGINS;
 

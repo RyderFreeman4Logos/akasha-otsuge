@@ -219,7 +219,12 @@ def finish_daemons(base, pid, original):
         raise RuntimeError('detached daemon still running')
 
 
-def another_uid():
+def sha256(path):
+    with path.open('rb') as stream:
+        return hashlib.file_digest(stream, 'sha256').hexdigest()
+
+
+def another_uid(stopping):
     choices = []
     if shutil.which('unshare') and shutil.which('setpriv'):
         choices.append(['unshare', '--map-auto', '--map-root-user', 'setpriv', '--reuid=1',
@@ -230,25 +235,33 @@ def another_uid():
         choices.append(['sudo', '-n', '-u', 'nobody', '--'])
     for prefix in choices:
         result = command([*prefix, sys.executable, '-c', 'import os; print(os.geteuid())'])
+        if stopping():
+            return
         if result.returncode == 0 and int(result.stdout) != os.geteuid():
             return prefix
     raise AssertionError('alternate UID fixture unavailable; no permission acceptance claimed')
 
 
-def main():
+def main(stopping=lambda: False):
     candidate = pathlib.Path(sys.argv[1]).resolve()
     install = '--install' in sys.argv[2:]
     # Keep the same closeout reserve as src/storage/disk.rs on the install volume.
     required = candidate.stat().st_size + 8 * 1024 * 1024 if install else 0
     with installed_fixture(required_bytes=required) as (root, daemons):
+        if stopping():
+            return
         binary = candidate
         if install:
             result = command(['cargo', 'install', '--path', '.', '--locked', '--offline',
                               '--root', str(root / 'install')], timeout=600)
             assert result.returncode == 0, result.stderr
+            if stopping():
+                return
             binary = root / 'install/bin/akasha-otsuge'
-            assert hashlib.sha256(binary.read_bytes()).digest() == hashlib.sha256(candidate.read_bytes()).digest(), 'installed binary differs from release artifact'
+            assert sha256(binary) == sha256(candidate), 'installed binary differs from release artifact'
             environment = dict(os.environ, AKASHA_ACCEPTANCE_BINARY=str(binary))
+            if stopping():
+                return
             run_suite(['cargo', 'test', '--locked', '--test', 'daemon', '--', '--test-threads=1'],
                       environment, sys.stdout.buffer)
         config = root / 'config.toml'
@@ -258,6 +271,8 @@ def main():
         base = [str(binary), '--config', str(config), '--socket', str(endpoint)]
         pid = None
         original = None
+        if stopping():
+            return
         try:
             started = command([*base, 'daemon', 'start'], env=dict(
                 os.environ, MALLOC_ARENA_MAX='8', LANCE_FTS_NUM_SHARDS='7',
@@ -267,6 +282,8 @@ def main():
             pid = status['data']['pid']
             original = identity(pid)
             assert original and original[1] != 'Z'
+            if stopping():
+                return
             owned = owned_daemons(base)
             assert owned == [(pid, original[0])], {'expected': [(pid, original[0])], 'observed': owned}
             assert pathlib.Path(f'/proc/{pid}/exe').resolve() == binary.resolve()
@@ -288,7 +305,11 @@ def main():
             for table in ('tcp', 'tcp6'):
                 for line in pathlib.Path(f'/proc/{pid}/net/{table}').read_text().splitlines()[1:]:
                     assert line.split()[9] not in inodes, 'daemon owns an unexpected TCP socket'
-            prefix = another_uid()
+            if stopping():
+                return
+            prefix = another_uid(stopping)
+            if stopping():
+                return
             control_path = root / 'control.sock'
             with socket.socket(socket.AF_UNIX) as control:
                 control.bind(str(control_path))
@@ -311,17 +332,23 @@ for path,kind in [(endpoint,'socket'),(data,'data')]:
 print(json.dumps({'private_paths_denied':True,'uid':os.geteuid()}))
 '''
                 # Inherit this accessible cwd; TMPDIR's ancestors may be private.
+                if stopping():
+                    return
                 denied = command([*prefix, sys.executable, '-c', script, 'control.sock',
                                   str(endpoint.relative_to(root)),
                                   str((data / 'authority/format.json').relative_to(root))],
                                  cwd=root)
                 assert denied.returncode == 0, denied.stderr
+                if stopping():
+                    return
                 with control.accept()[0] as connection:
                     _, peer_uid, _ = struct.unpack('3i', connection.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
                     assert peer_uid != os.geteuid(), 'control did not reach a different kernel UID'
                     assert connection.recv(7) == b'control'
                 # The same accessible control proves this is the peer-credential check,
                 # after deliberately relaxing only the disposable fixture's socket modes.
+                if stopping():
+                    return
                 endpoint.parent.chmod(0o755)
                 endpoint.chmod(0o666)
                 peer_script = r'''
@@ -331,12 +358,16 @@ with socket.socket(socket.AF_UNIX) as s:
 print('peer_denied')
 '''
                 try:
+                    if stopping():
+                        return
                     peer = command([*prefix, sys.executable, '-c', peer_script,
                                     str(endpoint.relative_to(root))], cwd=root)
                     assert peer.returncode == 0 and peer.stdout.strip() == 'peer_denied', peer.stderr
                 finally:
                     endpoint.chmod(0o600)
                     endpoint.parent.chmod(0o700)
+            if stopping():
+                return
             stopped = command([*base, 'daemon', 'stop'])
             assert stopped.returncode == 0, stopped.stderr
             end = time.monotonic() + 15
@@ -344,16 +375,36 @@ print('peer_denied')
                 assert time.monotonic() < end, 'detached daemon failed to stop'
                 time.sleep(0.02)
             assert not endpoint.exists()
+            if stopping():
+                return
             unavailable = command([*base, 'daemon', 'status'])
             assert unavailable.returncode == 3
             assert json.loads(unavailable.stderr)['error']['code'] == 'DAEMON_UNAVAILABLE'
-            report = {'installed': install, 'binary_sha256': hashlib.sha256(binary.read_bytes()).hexdigest(),
+            report = {'installed': install, 'binary_sha256': sha256(binary),
                       'lifecycle': 'passed', 'private_uid_denial': 'passed', 'peer_uid_denial': 'passed',
                       'tcp_sockets': 0, 'kernel_control_uid': peer_uid}
         finally:
             daemons.append((base, pid, original))
+    return report
+
+
+def cli():
+    # Do not interrupt child collection, daemon registration or fixture retirement.
+    stopping = False
+
+    def stop(_signum, _frame):
+        nonlocal stopping
+        stopping = True
+
+    previous = signal.signal(signal.SIGTERM, stop)
+    try:
+        report = main(lambda: stopping)
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+    if stopping:
+        raise SystemExit(128 + signal.SIGTERM)
     print(json.dumps(report))
 
 
 if __name__ == '__main__':
-    main()
+    cli()

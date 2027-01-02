@@ -43,6 +43,9 @@ the space reported by the mounted volume, even when the upper path is hidden.
 The installation check reports success after the test daemon has stopped and
 its temporary installation has been removed. If it cannot confirm process exit
 or directory ownership, inspect the reported path before reclaiming it.
+On SIGTERM the installation check waits for the current child and cleans up
+before exiting with status 143. Allow for the install timeout (10 minutes)
+or the daemon suite timeout (30 minutes). SIGKILL skips this cleanup.
 Installing into the user's PATH remains a separate action.
 
 The Linux upgrade and Claude Caller checks use the same directory and exit
